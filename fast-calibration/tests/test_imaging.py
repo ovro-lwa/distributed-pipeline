@@ -379,6 +379,57 @@ def test_fit_beam_recovers_elliptical_gaussian():
     assert bpa % 180 == pytest.approx(30.0, abs=0.1)
 
 
+def _sky_subbands(rng, nant=40, nint=2, nchan=8, mhz=(50, 55)):
+    """Synthetic subbands (``_msread.Subband``) of a point source off the phase centre, antennas spread
+    +-15 m in height so that |w| reaches a few wavelengths; returns (subbands, rot)."""
+    from ovro_fastcal._msread import Subband
+    pos = np.c_[rng.uniform(-600, 600, (nant, 2)), rng.uniform(-15, 15, nant)]
+    rot = np.stack([pos + 0.5 * t * np.array([1.0, 0.0, 0.0]) for t in range(nint)])
+    a1, a2 = np.triu_indices(nant, 1)
+    nb = a1.size
+    tidx = np.repeat(np.arange(nint), nb).astype(np.int32)
+    a1, a2 = np.tile(a1, nint).astype(np.int32), np.tile(a2, nint).astype(np.int32)
+    uvw = rot[tidx, a1] - rot[tidx, a2]
+    l, m = math.sin(math.radians(6.0)), math.sin(math.radians(-4.0))
+    n1 = math.sqrt(1 - l * l - m * m) - 1
+    out = []
+    for f0 in mhz:
+        freqs = f0 * 1e6 + 24e3 * np.arange(nchan)
+        lam = freqs / gi.C_LIGHT
+        ph = 2 * np.pi * (uvw[:, :1] * l + uvw[:, 1:2] * m + uvw[:, 2:3] * n1) * lam[None, :]
+        vis = (100.0 * np.exp(1j * ph) + rng.normal(size=ph.shape) + 1j * rng.normal(size=ph.shape))
+        out.append(Subband(path="synthetic", freqs=freqs, chan_width=np.full(nchan, 24e3),
+                           times=np.arange(nint, dtype=float), tidx=tidx, a1=a1, a2=a2, uvw=uvw,
+                           vis=vis.astype(np.complex64), ok=np.ones(vis.shape, bool),
+                           natw=np.ones(uvw.shape[0], np.float32)))
+    return out, rot
+
+
+@gpu
+def test_product_with_w_bins_matches_one_factorisation():
+    """A joined-channel CLEANed product imaged with 4 w bins agrees with the single factorisation (the
+    previous imager) to the gridding accuracy: restored images, beams and model flux."""
+    sbs, rot = _sky_subbands(np.random.default_rng(7))
+    spec = CleanSpec(size=256, scale_deg=0.25, robust=0.0, niter=200, mgain=0.85, gain=0.1, horizon_deg=10.0,
+                     join_channels=True, fit_spectral_pol=2)
+    wmax, uvwmax = gi.max_uvw(sbs, rot)
+    assert wmax > 1.0
+    res = {}
+    for nb in (1, 4):
+        imager = gi.ProductImager(spec, rot, wmax, uvwmax, 1e9, w_bins=nb)
+        res[nb] = imager.image([gi.Channel(sb) for sb in sbs])
+        gi.release_plans(False)
+    a, b = res[1], res[4]
+    assert b.info["w_bins"] == 4 and b.info["w_terms"][0] < a.info["w_terms"][0]
+    peak = float(np.abs(a.mfs).max())
+    assert peak > 10
+    for x, y in zip(a.images + [a.mfs], b.images + [b.mfs]):
+        assert np.abs(x - y).max() < 1e-3 * peak
+    for x, y in zip(a.beams + [a.mfs_beam], b.beams + [b.mfs_beam]):
+        assert np.allclose(x, y, rtol=1e-4, atol=1e-6)
+    assert np.allclose(a.info["model_flux"], b.info["model_flux"], rtol=1e-3)
+
+
 @gpu
 def test_beam_fits_in_worker_processes_match_threads(monkeypatch):
     """The worker-process fits give the same beams as fits in this process."""
