@@ -674,6 +674,9 @@ def run(opts: Options) -> Dict:
     ctx = utils.initialize_context(opts.input_dir, opts.output_base, str(production.VENDOR_DIR))
     _share_production_log_handlers()
     log.info("ovro_fastcal commit %s", commit)
+    casarc = opts.imaging_overrides.get("extra_env", {}).get("CASARCFILES")
+    if casarc:
+        log.info("Imager casarc %s: %s", casarc, open(casarc).read().strip() if os.path.isfile(casarc) else "missing")
     ok = True
     plotter = None
     fv_future = None
@@ -819,6 +822,7 @@ def run(opts: Options) -> Dict:
             fv_pool.shutdown()
             tim["3e_flagversions_wait"] = time.time() - tw
         record = {"commit": commit, "input_dir": opts.input_dir, "working_dir": ctx.get("working_dir"),
+                  "imager_casarc": casarc,
                   "timings": tim, "bad_antennas": bad, "bad_antennas_source": ctx.get("bad_antennas_source"),
                   "model_sources": ctx.get("model_sources"),
                   "subbands": {os.path.basename(s["ms"]): s["timings"] for s in subbands},

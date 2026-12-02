@@ -50,7 +50,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                          "then use the remaining cores")
     ap.add_argument("--gpu-cache-dir", default=None,
                     help="persistent directory for the imager's request files and CuPy kernel cache")
-    ap.add_argument("--casarc", default=None, help="CASARCFILES for the imager environment")
+    ap.add_argument("--casarc", default=None,
+                    help="CASARCFILES for the imager environment (default: a casarc written to the scratch "
+                         f"directory with measures.directory {site_config.MEASURES_DIRECTORY}, the measures data "
+                         "of production's WSClean)")
     ap.add_argument("--gpu-python", default=None, help="Python of the GPU imaging environment")
     ap.add_argument("--qa-workers", type=int, default=16)
     ap.add_argument("--side-nice", type=int, default=9,
@@ -97,6 +100,17 @@ def parse_cpus(spec: str) -> List[int]:
     return out
 
 
+def write_casarc(directory: str, measures: str = site_config.MEASURES_DIRECTORY) -> str:
+    """A casarc in `directory` that points casacore at `measures` (read-only use); returns its path."""
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, "casarc")
+    tmp = path + f".{os.getpid()}"
+    with open(tmp, "w") as f:
+        f.write(f"measures.directory: {measures}\n")
+    os.replace(tmp, path)
+    return path
+
+
 def arrival_options(a: argparse.Namespace) -> pipeline.ArrivalOptions:
     """ArrivalOptions from --watch arguments (--date and --t0 required)."""
     if not a.date or not a.t0:
@@ -118,8 +132,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     cpus = parse_cpus(a.cpus)
     imager_cpus = parse_cpus(a.imager_cpus) if a.imager_cpus else None
     imaging_overrides["cpu_affinity"] = a.imager_cpus or a.cpus
-    if a.casarc:
-        imaging_overrides["extra_env"] = {"CASARCFILES": a.casarc}
+    imaging_overrides["extra_env"] = {"CASARCFILES": a.casarc or write_casarc(a.scratch_dir)}
     if a.gpu_python:
         imaging_overrides["gpu_python"] = a.gpu_python
     run_opts = {"solver": a.solver, "gpu_device": a.gpu_device, "gpu_workers": a.gpu_workers}

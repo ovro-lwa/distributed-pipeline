@@ -20,3 +20,8 @@ AOFLAGGER_PYTHON = DEVELOPMENT_PYTHON
 # RAM-disk scratch directory and the archive polled with --watch
 SCRATCH_DIR = os.environ.get("OVRO_FASTCAL_SCRATCH_DIR", "/dev/shm/fastcal")
 SLOW_DIR = os.environ.get("OVRO_FASTCAL_SLOW_DIR", "/lustre/pipeline/slow")
+
+# casacore measures data (IERS, leap seconds, observatories) for the GPU imager: the directory production's
+# WSClean and chgcentre (/opt/bin, casacore 3.5 in /opt/lib) use, their compiled-in default (no casarc in
+# production's environment).  The CASA environment's own casadata (IERS ending 2023-11) is stale.
+MEASURES_DIRECTORY = os.environ.get("OVRO_FASTCAL_MEASURES_DIRECTORY", "/opt/measures")
