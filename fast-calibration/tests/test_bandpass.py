@@ -1,0 +1,73 @@
+import numpy as np
+import pytest
+
+from ovro_fastcal import bandpass
+
+
+def _synthetic(nant=24, nchan=6, noise=0.01, seed=1, flagged_ant=None):
+    rng = np.random.default_rng(seed)
+    a1, a2 = np.triu_indices(nant, 1)
+    g = (rng.uniform(0.5, 1.5, (nant, nchan, 2)) * np.exp(1j * rng.uniform(-np.pi, np.pi, (nant, nchan, 2))))
+    M = (rng.normal(size=(a1.size, nchan, 1)) + 1j * rng.normal(size=(a1.size, nchan, 1))) * np.ones((1, 1, 2))
+    V = g[a1] * M * np.conj(g[a2])
+    V += noise * (rng.normal(size=V.shape) + 1j * rng.normal(size=V.shape))
+    W = np.full(V.shape, 6.0, np.float32)
+    if flagged_ant is not None:
+        W[(a1 == flagged_ant) | (a2 == flagged_ant)] = 0
+    return g.astype(np.complex64), V.astype(np.complex64), M.astype(np.complex64), W, a1, a2
+
+
+def test_recovers_gains_up_to_refant_phase():
+    g, V, M, W, a1, a2 = _synthetic()
+    sol = bandpass.solve_spw(V, M, W, a1, a2, nant=g.shape[0], refant=3)
+    assert not sol["flag"].any()
+    xyz = np.random.default_rng(0).normal(size=(g.shape[0], 3))
+    cp, used = bandpass.apply_refant(sol["cparam"], sol["flag"], xyz, refant=3)
+    assert used == 3
+    ref = g[3] / np.abs(g[3])
+    # CASA stops after ~6 small chi2 decrements, so high-SNR solutions agree to ~1e-2, not to the noise
+    np.testing.assert_allclose(cp, g / ref[None], atol=2e-2)
+    np.testing.assert_allclose(np.angle(cp[3]), 0.0, atol=1e-6)
+
+
+def test_errors_and_snr_consistent():
+    g, V, M, W, a1, a2 = _synthetic(noise=0.05)
+    sol = bandpass.solve_spw(V, M, W, a1, a2, nant=g.shape[0], refant=0)
+    ok = ~sol["flag"]
+    np.testing.assert_allclose(sol["snr"][ok], np.abs(sol["cparam"][ok]) / sol["paramerr"][ok], rtol=1e-5)
+    assert (sol["paramerr"][ok] > 0).all()
+
+
+def test_flagged_antenna_gets_unit_gain_and_flag():
+    g, V, M, W, a1, a2 = _synthetic(flagged_ant=5)
+    sol = bandpass.solve_spw(V, M, W, a1, a2, nant=g.shape[0], refant=0)
+    assert sol["flag"][5].all()
+    np.testing.assert_allclose(sol["cparam"][5], 1.0)
+    assert not sol["flag"][np.arange(g.shape[0]) != 5].any()
+
+
+def test_snr_threshold_flags_noisy_solutions():
+    g, V, M, W, a1, a2 = _synthetic(noise=50.0)
+    sol = bandpass.solve_spw(V, M, W, a1, a2, nant=g.shape[0], refant=0, minsnr=3.0)
+    assert np.all(sol["snr"][~sol["flag"]] > 3.0)
+    assert sol["flag"].any()
+
+
+def test_refant_fallback_when_refant_flagged():
+    g, V, M, W, a1, a2 = _synthetic(flagged_ant=2)
+    sol = bandpass.solve_spw(V, M, W, a1, a2, nant=g.shape[0], refant=2)
+    xyz = np.zeros((g.shape[0], 3))
+    xyz[:, 0] = np.arange(g.shape[0])
+    _, used = bandpass.apply_refant(sol["cparam"], sol["flag"], xyz, refant=2)
+    assert used in (1, 3)
+
+
+@pytest.mark.parametrize("nbl_keep", [3])
+def test_minblperant(nbl_keep):
+    g, V, M, W, a1, a2 = _synthetic(nant=8)
+    # antenna 7 keeps only nbl_keep baselines (< minblperant=4)
+    sel = (a1 == 7) | (a2 == 7)
+    drop = np.where(sel)[0][nbl_keep:]
+    W[drop] = 0
+    sol = bandpass.solve_spw(V, M, W, a1, a2, nant=8, refant=0, minblperant=4)
+    assert sol["flag"][7].all()

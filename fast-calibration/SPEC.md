@@ -1,0 +1,114 @@
+# What the fast pipeline must reproduce
+
+Reference: production `calibration_master.py` (vendored in `vendor/ovro_lwa_calibration_pipeline`,
+GitHub main 75517ff = production 388734f plus `vendor/production_local_edits.patch`), CASA 6.5.5-21
+(casatools/casatasks in `py38_orca_nkosogor`), AOFlagger 3.2, chgcentre and WSClean from `/opt/bin`.
+CASA source references are to `casatools/src/code/synthesis/MeasurementComponents` and
+`casatools/src/code/msvis/MSVis` of casa6.
+
+## Input
+
+90 MSs = 6 consecutive 10-s integrations x 15 subbands (18-82 MHz, 192 channels of 23.926 kHz,
+2880 channels), one SPW, 352 antennas, 62128 rows (cross + auto), correlations XX XY YX YY,
+DATA only, WEIGHT = 1, SIGMA = 9999, no WEIGHT_SPECTRUM, no flags.  PHASE_DIR = zenith at the
+integration (J2000), TIME = integration start.  Antenna names (LWA266, ...) are not their indices;
+`refant='283'` and `flagdata(antenna='29,...')` select by index (CASA log: refant 'LWA253').
+
+## Step 1: data preparation (`data_preparation.run_data_preparation`)
+
+* `concat(vis=sorted files, dirtol='', copypointing=False)` -> one MS, SPW id = subband in frequency
+  order; then FIELD_ID := 0 for all rows (`fix_ms_field_id`).
+* Phase centre: `pipeline_utils.set_phase_center` -> `chgcentre <ms> <RA> <Dec>` with the zenith at
+  the observation midpoint (from the file names) as `hms`/`dms` strings with 3 decimals.  chgcentre
+  recomputes UVW at each row's TIME and multiplies the visibilities by exp(2 pi i (w_old - w_new)/lambda)
+  using the stored w, so the result does not depend on which FIELD row a row points to.
+* Bad antennas: MNC `anthealth` lookup (live DB, not reproducible) combined with
+  `ADDITIONAL_BAD_ANTENNAS` (MNC failure -> ADDITIONAL only; MNC empty -> FALLBACK list).
+  2026-11-28..12-02 production logs: MNC fails (etcd), so the list is [29, 37, 41, 42, 56, 92].
+  `flagdata(mode='manual', antenna=ids)` flags the cross-correlations of those antennas (CASA's
+  antenna selection does not include their autocorrelations).
+* AOFlagger 3.2 with `/lustre/ghellbourg/AOFlagger_strat_opt/LWA_opt_GH1.lua` on the concatenated MS
+  (amplitude SumThreshold per polarisation, original flags kept).  AOFlagger processes each baseline
+  and band (SPW) as an independent time-frequency image, so per-subband MSs give the same flags.
+
+Fast pipeline: one MS per subband (TaQL concatenation of its 6 files, FIELD_ID = 0), production's
+`set_phase_center` on each, the same antenna flags, AOFlagger per subband; 15 subbands in parallel.
+
+## Step 2: sky model (`add_sky_model.main`)
+
+* Channel frequencies of all SPWs (unique, sorted) and the integration nearest the midpoint of the
+  FIELD 0 times define the epoch; sources above 20 deg elevation; primary calibrators (Cyg A, Cas A,
+  Tau A, Vir A) from `primary_calibrator_flux_models.npz` (Cas A / Tau A secular decay), times the beam
+  power (`OVRO-LWA_MROsoil_updatedheight.h5`, XX+YY normalised at zenith) at the source position;
+  included if the maximum apparent flux >= 1000 Jy.  Written as a component list (point, tabular
+  spectrum, tabularframe='LSRK') and a CSV; `ft(complist, usescratch=True)` fills MODEL_DATA.
+* `ft` result (verified against CASA MODEL_DATA, 2026-12-02 subset): XX = YY = sum_s S_s(nu) exp(+2 pi i
+  nu/c (u l + v m + w (n-1))), XY = YX = 0, with UVW as stored (after chgcentre), (l, m, n) of the
+  J2000 source direction relative to the J2000 phase centre, and S_s sampled at the TOPO channel
+  frequency by linear interpolation of the table (the LSRK label is not applied).  Agreement:
+  median |ratio - 1| = 6e-8, max 5e-5 (float32).
+
+Fast pipeline: production `add_sky_model.main(apply_model=False)` (same CL file, CSV, source list,
+with the MS metadata served from the subband MSs) + numpy prediction.
+
+## Step 3: bandpass (`bandpass_calibration.run_bandpass_calibration`)
+
+`bandpass(vis, caltable, bandtype='B', refant='283', uvrange='>5lambda,<350lambda'
+(Vir A in model: '<185lambda'), solint='inf', combine='obs,scan,field', minsnr=3, gaintable=[])`,
+defaults: solnorm=False, minblperant=4, refantmode='flex', fillgaps=0, parang=False.
+
+* Selection: autocorrelations excluded.  The lambda uvrange does not remove rows (CASA log: only the
+  autocorrelation rows are dropped); see "Open points" for how it acts.
+* Time averaging before the solve (Calibrater::genericGatherAndSolve -> CalSolVi2Organizer::addTimeAve,
+  AveragingTvi2 with AverageCorrected|CorrectedFlagWeightAvgFromWEIGHT|AverageModel): per baseline,
+  SPW, correlation and channel, the unflagged samples of the whole interval are averaged with weights
+  from WEIGHT (here 1); the model is averaged with the same weights; output weight = sum of weights;
+  an element is flagged only if all its samples are.
+* One solution per SPW (15 intervals), solved channel by channel (B: freqDepPar), parallel hands only
+  (SolveDataBuffer::enforceSolveWeights phandonly=true: cross-hand weights 0).
+* Initial guess (GJones::guessPar, once per SPW): last channel; baselines to the refant (or the first
+  antenna with data); g_j = conj(V_ref,j) or V_i,ref divided by sqrt(mean |V|), refant = sqrt(mean |V|),
+  zero entries set to that value.  Channels are solved from the last to the first, each starting
+  from the previous channel's solution (solveCPar is not reset).
+* Per channel (SolvableVisCal::verifyConstraints): antennas with fewer than 4 baselines of positive
+  weight are removed iteratively; their gains are reset to 1 and flagged.
+* Solver (VisCalSolver2::solve): R = g_i M conj(g_j) - V; gradient and diagonal Hessian per parameter,
+  step = -grad/hess/2; optStepSize2 parabolic line search; chi2 = sum w |R|^2; converged after more than
+  5 iterations with chi2 change < 10 % (any decrease counts); maxIter 50 -> "no good solution".
+  Single precision for parameters and residuals, double for the sums.
+* Errors (getErrors): nDOF = max(2 (nWt - nParOK), 1), k2 = chi2/nDOF, err = 1/sqrt(hess/k2/2) at the
+  final parameters; SNR = |g|/err (9999999 if err = 0); flagged if SNR <= minsnr.  A channel whose
+  solve fails keeps the previous channel's PARAMERR and SNR (CASA does not reset them).
+* Refant (SolvableVisJones::applyRefAnt, flex): per SPW, the first of [refant, refant, antennas by
+  distance from the refant] that has unflagged solutions in every polarisation; all gains divided by
+  its unit-amplitude gain per channel and polarisation (flagged/zero refant channels: divisor 1).
+* Table (NewCalTable, VisCal 'B Jones', ParType Complex): one row per SPW and antenna, TIME = solution
+  time, INTERVAL 0, FIELD_ID 0, SCAN_NUMBER 1, OBSERVATION_ID 0, ANTENNA2 = refant, CPARAM/PARAMERR/
+  SNR/FLAG (nchan, 2), WEIGHT empty; subtables OBSERVATION, ANTENNA, FIELD, SPECTRAL_WINDOW (15 rows),
+  HISTORY (empty).
+* `.B.flagged`: `run_bandpass_flagging` (normalisation 40-55 MHz, scatter channels x7, template
+  median filter 51, deviation 7 sigma, antenna gain outliers 7 sigma, iterative 3 sigma x15, channel
+  quorum 50 %) - reused unchanged.
+* `applycal(gaintable=[.B.flagged], interp=['nearest'], calwt=False, flagbackup=True)` ->
+  CORRECTED_DATA = V / (g_ip conj(g_jq)); flags added where solutions are unusable.
+
+Fast pipeline: the averaging and solver replicate the above per SPW in numpy (15 SPWs in parallel),
+the table is written with casacore, `.B.flagged` by the production function, applycal in numpy into
+per-subband calibrated MSs.
+
+## Step 4: delay diagnostic
+
+`gaincal(gaintype='K', scan='1', solint='inf', refant, uvrange, spw >= 41 MHz, minsnr=3)` on DATA
+(with the applycal flags), then `qa.analyze_and_plot_delays` against the reference delay table.
+
+## Step 5/6: imaging and QA
+
+chgcentre to Cyg A / Cas A / zenith, WSClean (spectrum 512^2 Briggs 1 joined channels, scintillation
+with intervals-out 6, 3 full-sky 4096^2 Briggs 0 bands), only SPWs with unflagged data; QA (imstat/
+imfit spectra, scintillation, offsets, 3-colour image, PDF).
+
+## Open points (to be settled against CASA on the 2026-12-02 data)
+
+* How the lambda uvrange enters the solve (no rows are removed; per-channel selection vs none).
+* applycal frequency handling of flagged solution channels with interp=['nearest'].
+* Solution TIME per SPW (CASA: data-weighted time; differs between SPWs by ~0.04 s).

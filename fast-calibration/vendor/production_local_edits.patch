@@ -1,0 +1,248 @@
+388734f06c16d10c7dca099cff74116a111e09e6
+diff --git a/imaging.py b/imaging.py
+index d7465da..a0e484d 100644
+--- a/imaging.py
++++ b/imaging.py
+@@ -78,6 +78,52 @@ def change_phase_center(ms_path, coordinates, source_name="Target"):
+     success = pipeline_utils.run_command(command, task_name=f"chgcentre ({source_name})", logger=logger)
+     return success
+ 
++# --- LIVE SPW DETECTION ---
++def _get_live_spws(ms_path):
++    """Return sorted list of SPW ids that contain at least one unflagged visibility.
++
++    WSClean crashes (std::bad_alloc, exit 255) when asked to image a channel
++    group whose data are entirely flagged (maxuvw=0 -> infinite theoretic
++    beam), so fully-flagged SPWs must be excluded from imaging.
++    """
++    try:
++        from casacore.tables import taql
++        t = taql(
++            'select DATA_DESC_ID as DDID, gsum(ntrue(FLAG)) as NFLAG, '
++            'gsum(nelements(FLAG)) as NTOT from "{}" group by DATA_DESC_ID'.format(ms_path)
++        )
++        try:
++            ddids = t.getcol('DDID')
++            nflag = t.getcol('NFLAG')
++            ntot = t.getcol('NTOT')
++        finally:
++            t.close()
++        return sorted(int(d) for d, f, n in zip(ddids, nflag, ntot) if int(f) < int(n))
++    except ImportError:
++        from casatasks import flagdata
++        summary = flagdata(vis=ms_path, mode='summary')
++        spw_stats = summary.get('spw', {})
++        return sorted(int(s) for s, st in spw_stats.items()
++                      if st['flagged'] < st['total'])
++
++
++def _apply_spw_selection(params, spws):
++    """Restrict a WSClean param dict to the given SPWs.
++
++    Sets -spws and -channels-out accordingly; caps fit-spectral-pol at the
++    number of available channels and drops join-channels/fit-spectral-pol
++    when only one SPW remains.
++    """
++    params['spws'] = ','.join(str(s) for s in spws)
++    params['channels-out'] = len(spws)
++    if 'fit-spectral-pol' in params:
++        params['fit-spectral-pol'] = min(params['fit-spectral-pol'], len(spws))
++    if len(spws) < 2:
++        params.pop('join-channels', None)
++        params.pop('fit-spectral-pol', None)
++    return params
++
++
+ # --- NEW DYNAMIC CHANNEL RANGE FUNCTION ---
+ def _determine_channel_ranges(context):
+     """
+@@ -137,23 +183,23 @@ def _determine_channel_ranges(context):
+     if spws_low:
+         min_spw, max_spw = min(spws_low), max(spws_low)
+         # Use your corrected (inclusive) channel logic
+-        start_chan = min_spw * nchan_per_spw 
++        start_chan = min_spw * nchan_per_spw
+         end_chan = (max_spw + 1) * nchan_per_spw
+-        channel_ranges["18-41MHz"] = (f"{start_chan} {end_chan}", len(spws_low))
+-    
++        channel_ranges["18-41MHz"] = (f"{start_chan} {end_chan}", len(spws_low), sorted(spws_low))
++
+     if spws_mid:
+         min_spw, max_spw = min(spws_mid), max(spws_mid)
+         start_chan = min_spw * nchan_per_spw
+         end_chan = (max_spw + 1) * nchan_per_spw
+-        channel_ranges["41-64MHz"] = (f"{start_chan} {end_chan}", len(spws_mid))
++        channel_ranges["41-64MHz"] = (f"{start_chan} {end_chan}", len(spws_mid), sorted(spws_mid))
+ 
+     if spws_high:
+         min_spw, max_spw = min(spws_high), max(spws_high)
+         start_chan = min_spw * nchan_per_spw
+         end_chan = (max_spw + 1) * nchan_per_spw
+-        channel_ranges["64-82MHz"] = (f"{start_chan} {end_chan}", len(spws_high))
++        channel_ranges["64-82MHz"] = (f"{start_chan} {end_chan}", len(spws_high), sorted(spws_high))
+ 
+-    logger.info(f"Determined channel ranges (Range, N_SPW): {channel_ranges}")
++    logger.info(f"Determined channel ranges (Range, N_SPW, SPWs): {channel_ranges}")
+     return channel_ranges
+ 
+ # ==============================================================================
+@@ -196,6 +242,19 @@ def run_imaging(context):
+         
+     logger.info(f"Using dynamically detected parameters: Intervals Out={intervals_out}, Channels Out (SPWs)={channels_out_spws}")
+ 
++    # --- Exclude fully-flagged SPWs (WSClean crashes on empty channel groups) ---
++    try:
++        live_spws = _get_live_spws(ms_path)
++    except Exception as e:
++        logger.warning(f"Could not determine live SPWs ({e}); assuming all are usable.")
++        live_spws = list(range(channels_out_spws))
++    dead_spws = sorted(set(range(channels_out_spws)) - set(live_spws))
++    if dead_spws:
++        logger.warning(f"SPWs fully flagged, excluded from imaging: {dead_spws}")
++    if not live_spws:
++        logger.error("All SPWs are fully flagged. Imaging cannot proceed.")
++        return False
++
+     # --- Create subdirectories for image products ---
+     spectrum_dir = context['web_spec_dir']
+     scintillation_dir = context['web_scint_dir']
+@@ -223,9 +282,9 @@ def run_imaging(context):
+         logger.info(f"Imaging {source} spectrum...")
+         image_prefix_spec = os.path.join(spectrum_dir, f"{source}_spectrum_{time_identifier}")
+         params_spec = config.WSCLEAN_SPECTRUM_PARAMS.copy()
+-        # --- FIX 1: Set channels-out to number of sub-bands (e.g., 16) ---
+-        params_spec['channels-out'] = channels_out_spws
+-        
++        # Image only SPWs that still contain unflagged data
++        _apply_spw_selection(params_spec, live_spws)
++
+         if not run_wsclean(ms_path, image_prefix_spec, params_spec):
+             logger.warning(f"WSClean (Spectrum) failed for {source}.")
+             overall_success = False
+@@ -235,8 +294,8 @@ def run_imaging(context):
+             image_prefix_scint = os.path.join(scintillation_dir, f"{source}_scintillation_{time_identifier}")
+             params_scint = config.WSCLEAN_SCINTILLATION_PARAMS.copy()
+             params_scint['intervals-out'] = intervals_out
+-            # --- FIX 1: Set channels-out to number of sub-bands (e.g., 16) ---
+-            params_scint['channels-out'] = channels_out_spws
++            # Image only SPWs that still contain unflagged data
++            _apply_spw_selection(params_scint, live_spws)
+             if not run_wsclean(ms_path, image_prefix_scint, params_scint):
+                 logger.warning(f"WSClean (Scintillation) failed for {source}.")
+                 overall_success = False
+@@ -264,47 +323,23 @@ def run_imaging(context):
+                 overall_success = False
+                 channel_ranges = {} # Ensure it's an empty dict to skip loops
+             
+-            # 1. Low Band (18-41 MHz)
+-            if "18-41MHz" in channel_ranges:
+-                ch_range, n_spw = channel_ranges["18-41MHz"]
+-                image_prefix_low = os.path.join(allsky_dir, f"FullSky_zenith_18-41MHz_{time_identifier}")
+-                params_low = config.WSCLEAN_FULLSKY_PARAMS.copy()
+-                # --- FIX 2: Removed .pop('taper-inner-tukey', None) ---
+-                params_low['channel-range'] = ch_range
+-                params_low['channels-out'] = n_spw # Add channels-out
+-                if not run_wsclean(ms_path, image_prefix_low, params_low):
+-                    logger.warning("WSClean (Full Sky, 18-41 MHz) failed.")
+-                    overall_success = False
+-            else:
+-                logger.warning("Skipping 18-41 MHz all-sky image: No sub-bands found in this range.")
+-
+-            # 2. Mid Band (41-64 MHz)
+-            if "41-64MHz" in channel_ranges:
+-                ch_range, n_spw = channel_ranges["41-64MHz"]
+-                image_prefix_mid = os.path.join(allsky_dir, f"FullSky_zenith_41-64MHz_{time_identifier}")
+-                params_mid = config.WSCLEAN_FULLSKY_PARAMS.copy()
+-                # --- FIX 2: Removed .pop('taper-inner-tukey', None) ---
+-                params_mid['channel-range'] = ch_range
+-                params_mid['channels-out'] = n_spw # Add channels-out
+-                if not run_wsclean(ms_path, image_prefix_mid, params_mid):
+-                    logger.warning("WSClean (Full Sky, 41-64 MHz) failed.")
+-                    overall_success = False
+-            else:
+-                logger.warning("Skipping 41-64 MHz all-sky image: No sub-bands found in this range.")
+-
+-            # 3. High Band (64-82 MHz)
+-            if "64-82MHz" in channel_ranges:
+-                ch_range, n_spw = channel_ranges["64-82MHz"]
+-                image_prefix_high = os.path.join(allsky_dir, f"FullSky_zenith_64-82MHz_{time_identifier}")
+-                params_high = config.WSCLEAN_FULLSKY_PARAMS.copy()
+-                # --- FIX 2: Removed .pop('taper-inner-tukey', None) ---
+-                params_high['channel-range'] = ch_range
+-                params_high['channels-out'] = n_spw # Add channels-out
+-                if not run_wsclean(ms_path, image_prefix_high, params_high):
+-                    logger.warning("WSClean (Full Sky, 64-82 MHz) failed.")
++            for band_label in ["18-41MHz", "41-64MHz", "64-82MHz"]:
++                if band_label not in channel_ranges:
++                    logger.warning(f"Skipping {band_label} all-sky image: No sub-bands found in this range.")
++                    continue
++                _, _, band_spws = channel_ranges[band_label]
++                live_band_spws = sorted(set(band_spws) & set(live_spws))
++                if not live_band_spws:
++                    logger.warning(f"Skipping {band_label} all-sky image: all SPWs in this range are fully flagged.")
++                    continue
++                image_prefix_band = os.path.join(allsky_dir, f"FullSky_zenith_{band_label}_{time_identifier}")
++                params_band = config.WSCLEAN_FULLSKY_PARAMS.copy()
++                # Select live SPWs directly instead of a channel range, so a
++                # fully-flagged SPW inside the band cannot crash WSClean.
++                _apply_spw_selection(params_band, live_band_spws)
++                if not run_wsclean(ms_path, image_prefix_band, params_band):
++                    logger.warning(f"WSClean (Full Sky, {band_label}) failed.")
+                     overall_success = False
+-            else:
+-                logger.warning("Skipping 64-82 MHz all-sky image: No sub-bands found in this range.")
+             
+             # --- End of modification ---
+ 
+diff --git a/pipeline_config.py b/pipeline_config.py
+index 72e0ee5..b102c42 100644
+--- a/pipeline_config.py
++++ b/pipeline_config.py
+@@ -14,11 +14,11 @@ config_logger = logging.getLogger('PipelineConfig')
+ # Name of the required conda environment to run the pipeline.
+ # Set to None to disable the check.
+ REQUIRED_CONDA_ENV = 'py38_orca_nkosogor'
+-PARENT_OUTPUT_DIR = '/fast/gh/calibration/'
++PARENT_OUTPUT_DIR = '/fast/pipeline/calibration/'#'/fast/gh/calibration/'
+ # Directory for reference tables (Base path)
+-REFERENCE_CALIBRATION_BASE_DIR = '/lustre/gh/calibration/pipeline/reference'
++REFERENCE_CALIBRATION_BASE_DIR = '/opt/devel/nkosogor/nkosogor/ovro-lwa-calibration-pipeline/reference/'#'/lustre/gh/calibration/pipeline/reference'
+ # Path to the static flux model file (Used in SkyModel and QA)
+-FLUX_MODEL_NPZ_PATH = '/lustre/gh/calibration/pipeline/reference/fluxscale/primary_calibrator_flux_models.npz' 
++FLUX_MODEL_NPZ_PATH = '/opt/devel/nkosogor/nkosogor/ovro-lwa-calibration-pipeline/primary_calibrator_flux_models.npz'#'/lustre/gh/calibration/pipeline/reference/fluxscale/primary_calibrator_flux_models.npz' 
+ 
+ # --- NEW: Data Structure Constants ---
+ # Master list of all possible sub-bands in their canonical frequency order
+@@ -197,14 +197,19 @@ DELAY_DIFF_THRESHOLD_NS = 100.0
+ SNAP2_FAILURE_THRESHOLD_PERCENT = 50.0 
+ WSCLEAN_BASE_PARAMS = {
+     'pol': 'I', 'mgain': 0.85, 'horizon-mask': '10deg', 'taper-inner-tukey': 30,
+-    'no-update-model-required': True, 'quiet': True, 'data-column': 'CORRECTED_DATA'
++    'no-update-model-required': True, 'data-column': 'CORRECTED_DATA'
+ }
+ WSCLEAN_SPECTRUM_PARAMS = {
+     'size': '512 512', 'niter': 100, 'scale': 0.01, 'taper-inner-tukey': 30, 'weight': 'briggs 1',
+     'fit-spectral-pol': 4, 'join-channels': True,
++    # Without -mem, WSClean sizes buffers from TOTAL system memory and dies
++    # with std::bad_alloc when other jobs occupy the node. 10% is ample for
++    # 512x512 imaging.
++    'mem': 10,
+ }
+ WSCLEAN_SCINTILLATION_PARAMS = {
+     'size': '512 512', 'niter': 100, 'scale': 0.01, 'taper-inner-tukey': 30, 'weight': 'briggs 1',
++    'mem': 10,
+ }
+ WSCLEAN_FULLSKY_PARAMS = {
+     'size': '4096 4096', 'scale': 0.03125, 'weight': 'briggs 0',
+diff --git a/pipeline_utils.py b/pipeline_utils.py
+index 1bed1b9..24c05b9 100644
+--- a/pipeline_utils.py
++++ b/pipeline_utils.py
+@@ -116,6 +116,7 @@ def get_logger(name):
+         # Fallback if root logger isn't set up, just get a basic logger
+         # This can happen if utils is imported before main setup
+         basic_logger = logging.getLogger(name)
++        basic_logger.setLevel(logging.INFO)
+         if not basic_logger.hasHandlers():
+             ch = logging.StreamHandler(sys.stdout)
+             ch.setLevel(logging.INFO)

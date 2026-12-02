@@ -1,0 +1,256 @@
+"""Fast calibration pipeline: the steps of calibration_master.py with the slow parts replaced.
+
+Step                      production                         here
+1 data preparation        concat + chgcentre + flagdata +    per-subband MSs in parallel: same
+                          AOFlagger on the full-band MS      chgcentre call, antenna flags, AOFlagger
+2 sky model               add_sky_model.main + ft            add_sky_model.main (component list, CSV,
+                                                             source choice) + numpy prediction
+3 bandpass                CASA bandpass + custom flagging    CASA-replica solver per SPW in parallel,
+                          + applycal                         production .B.flagged logic, numpy applycal
+4 delay (diagnostic)      gaincal K                          ovro_fastcal.delay
+5 imaging                 7 serial WSClean runs              ovro_fastcal.imaging
+6 QA                      qa.run_qa                          ovro_fastcal.qa
+
+The output tree (<output>/<date>/<LST>h/{working,successful}/<stamp>/{tables,QA,ms}) and file
+names are production's (pipeline_utils.initialize_context, calibration_master.finalize_pipeline).
+"""
+from __future__ import annotations
+
+import json
+import logging
+import multiprocessing as mp
+import os
+import time
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Sequence
+
+import numpy as np
+
+from . import applycal, averaging, bandpass, caltable, flagging, model, prepare, production, selection
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class Options:
+    input_dir: str
+    output_base: str
+    scratch_dir: str
+    nproc: int = 15
+    bad_antennas: Optional[List[int]] = None      # None: production MNC lookup
+    skip_mnc_flagging: bool = False
+    single_source: Optional[str] = None
+    freq_interp: str = "linear"                   # see applycal
+    aoflagger_threads: int = 2
+    keep_scratch: bool = False
+    skip_delay: bool = False
+    skip_imaging: bool = False
+    skip_qa: bool = False
+    no_move_results: bool = False
+    timings: Dict[str, float] = field(default_factory=dict)
+
+
+def _pool(n: int):
+    return mp.get_context("spawn").Pool(processes=n)
+
+
+# ---------------------------------------------------------------- step 1: per-subband preparation
+
+def prepare_subband(args) -> Dict:
+    """Build, rotate and flag one subband MS (worker)."""
+    files, out_ms, ctx_obs, bad_ants, aoflagger, strategy, threads = args
+    utils = production.module("pipeline_utils")
+    t0 = time.time()
+    prepare.build_subband_ms(files, out_ms)
+    t1 = time.time()
+    if not utils.set_phase_center(out_ms, {"obs_info": ctx_obs}):
+        raise RuntimeError(f"chgcentre failed for {out_ms}")
+    t2 = time.time()
+    nflag = flagging.flag_antennas(out_ms, bad_ants)
+    t3 = time.time()
+    flagging.run_aoflagger(out_ms, aoflagger, strategy, threads)
+    t4 = time.time()
+    meta = prepare.subband_metadata(out_ms)
+    return {"ms": out_ms, "freqs": meta["freqs"], "times": meta["times"], "n_rows_antflag": nflag,
+            "timings": {"build": t1 - t0, "chgcentre": t2 - t1, "flag_ants": t3 - t2, "aoflagger": t4 - t3}}
+
+
+def resolve_bad_antennas(ctx: Dict, opts: Options) -> List[int]:
+    if opts.bad_antennas is not None:
+        return sorted(set(opts.bad_antennas))
+    if opts.skip_mnc_flagging:
+        return []
+    cfg = production.module("pipeline_config")
+    dp = production.module("data_preparation")
+    return flagging.combine_bad_antennas(dp.identify_bad_antennas_mnc(ctx), cfg.ADDITIONAL_BAD_ANTENNAS,
+                                         cfg.FALLBACK_BAD_ANTENNAS)
+
+
+# ---------------------------------------------------------------- step 2: sky model
+
+def sky_model(ctx: Dict, subbands: Sequence[Dict], single_source: Optional[str]) -> List[model.PointSource]:
+    """Run production add_sky_model.main without ft; return the component-list sources."""
+    asm = production.module("add_sky_model")
+    times = np.unique(np.concatenate([s["times"] for s in subbands]))
+    saved = ctx.get("concat_ms")
+    ctx["concat_ms"] = subbands[0]["ms"]          # only checked for existence by add_sky_model
+    try:
+        with production.msmetadata_from_arrays([s["freqs"] for s in subbands], times):
+            ok = asm.main(ctx, single_source_override=single_source, apply_model=False)
+    finally:
+        ctx["concat_ms"] = saved
+    if not ok or not ctx.get("model_sources"):
+        raise RuntimeError("Sky model step found no calibrator sources")
+    date_str = ctx["obs_info"]["obs_mid_time"].datetime.strftime("%Y%m%d")
+    cl_path = os.path.join(ctx["qa_dir"], f"{date_str}_LST_{ctx['obs_info']['lst_hour']}_model.cl")
+    # add_sky_model names the file from the model epoch (nearest integration to the midpoint)
+    if not os.path.exists(cl_path):
+        cands = [f for f in os.listdir(ctx["qa_dir"]) if f.endswith("_model.cl")]
+        cl_path = os.path.join(ctx["qa_dir"], cands[0])
+    return model.read_component_list(cl_path)
+
+
+# ---------------------------------------------------------------- step 3: bandpass
+
+def solve_subband(args) -> Dict:
+    """Model prediction, time averaging and the CASA-replica solve for one subband (worker)."""
+    ms, sources, uvrange, nant, refant, minsnr, dump = args
+    t0 = time.time()
+    v = prepare.read_visibilities(ms)
+    t1 = time.time()
+    ra0, dec0 = v["phase_dir"]
+    mdl = model.predict(sources, v["uvw"], v["freqs"], ra0, dec0)
+    t2 = time.time()
+    sel = selection.select_rows(v["uvw"], v["ref_freq"], uvrange)
+    flag = v["flag"] | ~sel[:, None, None]
+    av = averaging.time_average(v["data"], mdl, flag, v["weight"], v["antenna1"], v["antenna2"], nant)
+    t3 = time.time()
+    sol = bandpass.solve_spw(av["vis"], av["model"], av["wsum"], av["a1"], av["a2"], nant, refant, minsnr=minsnr)
+    t4 = time.time()
+    if dump:
+        np.savez(dump, model=mdl, **{k: av[k] for k in av})
+    tw = np.where(~flag[:, :, (0, 3)].all(axis=(1, 2)) & (v["antenna1"] != v["antenna2"]))[0]
+    return {"ms": ms, "cparam": sol["cparam"], "flag": sol["flag"], "paramerr": sol["paramerr"], "snr": sol["snr"],
+            "time": float(np.mean(v["time"][tw])) if tw.size else float(np.mean(v["time"])),
+            "ant_xyz": v["ant_xyz"], "info": sol["info"],
+            "timings": {"read": t1 - t0, "model": t2 - t1, "average": t3 - t2, "solve": t4 - t3}}
+
+
+def write_bandpass(ctx: Dict, results: Sequence[Dict], subband_ms: Sequence[str], refant: int) -> str:
+    """Refant phasing per SPW and the .B table (production name and location)."""
+    params, flags, errs, snrs, times, ant2 = [], [], [], [], [], []
+    for r in results:
+        cp, used = bandpass.apply_refant(r["cparam"], r["flag"], r["ant_xyz"], refant)
+        params.append(cp)
+        flags.append(r["flag"])
+        errs.append(r["paramerr"])
+        snrs.append(r["snr"])
+        times.append(r["time"])
+        ant2.append(used)
+    sols = caltable.Solutions(spw_ids=np.arange(len(results)), times=np.array(times), param=np.stack(params),
+                              paramerr=np.stack(errs), snr=np.stack(snrs), flag=np.stack(flags),
+                              antenna2=refant)
+    path = os.path.join(ctx["tables_dir"], f"calibration_{ctx['obs_info']['obs_date']}_{ctx['obs_info']['lst_hour']}.B")
+    caltable.write_caltable(path, sols, subband_ms[0], [os.path.join(m, "SPECTRAL_WINDOW") for m in subband_ms],
+                            "B Jones", os.path.basename(ctx["concat_ms"]))
+    log.info("Wrote %s (refant used per spw: %s)", path, ant2)
+    return path
+
+
+def apply_subband(args) -> Dict:
+    ms, out_ms, table_path, spw, freq_interp = args
+    from casacore.tables import table
+    t = table(table_path, ack=False)
+    q = t.query(f"SPECTRAL_WINDOW_ID=={spw}", sortlist="ANTENNA1")
+    cp, fl = q.getcol("CPARAM"), q.getcol("FLAG")
+    t.close()
+    s = table(os.path.join(table_path, "SPECTRAL_WINDOW"), ack=False)
+    sol_freq = s.getcell("CHAN_FREQ", spw)
+    s.close()
+    freqs = prepare.subband_metadata(ms)["freqs"]
+    J, bad = applycal.jones_at(cp, fl, sol_freq, freqs, freq_interp)
+    t0 = time.time()
+    n = applycal.apply_to_subband(ms, out_ms, J, bad)
+    return {"ms": out_ms, "new_flags": n, "seconds": time.time() - t0}
+
+
+# ---------------------------------------------------------------- driver
+
+def _share_production_log_handlers() -> None:
+    """Send this package's log records to the production pipeline log (QA/pipeline_<id>.log) and console."""
+    pkg = logging.getLogger("ovro_fastcal")
+    for h in logging.getLogger("OVRO_Pipeline").handlers:
+        if h not in pkg.handlers:
+            pkg.addHandler(h)
+    pkg.setLevel(logging.INFO)
+    pkg.propagate = False
+
+
+def run(opts: Options) -> Dict:
+    utils = production.module("pipeline_utils")
+    cfg = production.module("pipeline_config")
+    bpc = production.module("bandpass_calibration")
+    tim = opts.timings
+    ctx = utils.initialize_context(opts.input_dir, opts.output_base, str(production.VENDOR_DIR))
+    _share_production_log_handlers()
+    ok = True
+    try:
+        ctx["antenna_mapping"] = utils.load_antenna_mapping()
+        groups = prepare.group_by_subband(ctx["obs_info"]["ms_files"])
+        scratch = os.path.join(opts.scratch_dir, os.path.basename(ctx["working_dir"]))
+        os.makedirs(scratch, exist_ok=True)
+        bad = resolve_bad_antennas(ctx, opts)
+        log.info("Bad antennas (%d): %s", len(bad), bad)
+        ctx["bad_antennas"] = bad
+
+        t0 = time.time()
+        jobs = [(files, os.path.join(scratch, f"{sb}.ms"), ctx["obs_info"], bad, cfg.AOFLAGGER_EXECUTABLE,
+                 cfg.AOFLAGGER_STRATEGY_PATH, opts.aoflagger_threads) for sb, files in groups.items()]
+        with _pool(min(opts.nproc, len(jobs))) as p:
+            subbands = p.map(prepare_subband, jobs)
+        tim["1_data_preparation"] = time.time() - t0
+
+        t0 = time.time()
+        sources = sky_model(ctx, subbands, opts.single_source)
+        tim["2_sky_model"] = time.time() - t0
+
+        t0 = time.time()
+        uvrange = utils.determine_calibration_uv_range(ctx)
+        refant = int(cfg.CAL_REFANT)
+        nant = len(cfg.ANTENNA_MAPPING)
+        jobs = [(s["ms"], sources, uvrange, nant, refant, cfg.BANDPASS_MIN_SNR,
+                 os.path.join(scratch, os.path.basename(s["ms"]).replace(".ms", "_avg.npz")) if opts.keep_scratch else None)
+                for s in subbands]
+        with _pool(min(opts.nproc, len(jobs))) as p:
+            results = p.map(solve_subband, jobs)
+        ms_list = [s["ms"] for s in subbands]
+        bp_path = write_bandpass(ctx, results, ms_list, refant)
+        tim["3a_bandpass_solve"] = time.time() - t0
+
+        t0 = time.time()
+        flagged = bpc.run_bandpass_flagging(bp_path, ctx["tables_dir"], ctx)
+        table_to_apply = flagged if flagged and os.path.exists(flagged) else bp_path
+        if flagged:
+            ctx["calibration_tables"]["bandpass_flagged"] = flagged
+        ctx["calibration_tables"]["bandpass"] = table_to_apply
+        tim["3b_bandpass_flagging"] = time.time() - t0
+
+        t0 = time.time()
+        cal_ms = [m.replace(".ms", "_cal.ms") for m in ms_list]
+        jobs = [(m, c, table_to_apply, i, opts.freq_interp) for i, (m, c) in enumerate(zip(ms_list, cal_ms))]
+        with _pool(min(opts.nproc, len(jobs))) as p:
+            p.map(apply_subband, jobs)
+        ctx["subband_ms"] = ms_list
+        ctx["calibrated_ms"] = cal_ms
+        tim["3c_applycal"] = time.time() - t0
+        json.dump({"timings": tim, "bad_antennas": bad, "model_sources": ctx.get("model_sources"),
+                   "subbands": {os.path.basename(s["ms"]): s["timings"] for s in subbands},
+                   "solve": {os.path.basename(r["ms"]): r["timings"] for r in results}},
+                  open(os.path.join(ctx["qa_dir"], "fastcal_timings.json"), "w"), indent=1)
+    except Exception:
+        log.exception("Fast calibration failed")
+        ok = False
+    finally:
+        production.finalize(ctx, ok, skip_cleanup=True, no_move_results=opts.no_move_results)
+    ctx["success"] = ok
+    return ctx
