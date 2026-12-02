@@ -411,6 +411,24 @@ class SlotRing:
             self._free.append(path)
             self._cv.notify()
 
+    def detach(self, path: PathLike, dest: PathLike) -> None:
+        """Move the slot file `path` (and its .peelsol) to `dest` on the same filesystem -- the snapshot leaves the
+        ring without a copy -- and put a fresh file of the same allocated size in its place.  The caller still
+        holds the ring slot and releases it as usual; `dest` is the caller's to remove."""
+        path = Path(path)
+        if path not in self.paths:
+            raise ValueError(f"{path} is not a slot of this ring")
+        size = os.stat(path).st_size
+        os.rename(path, dest)
+        sol = Path(f"{path}.peelsol")
+        if sol.is_dir():
+            os.rename(sol, f"{dest}.peelsol")
+        fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            _allocate(fd, max(size, HEADER_ALIGN))
+        finally:
+            os.close(fd)
+
     def _unlink_all(self) -> None:
         for p in self.paths:
             try:

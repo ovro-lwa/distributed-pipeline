@@ -36,6 +36,8 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import numpy as np
 from typing import Dict, List, Optional
 
 from .. import lst
@@ -161,6 +163,8 @@ class V3Batch:
         self.n_ok = self.n_fail = 0
         self.aoflag_stats: Optional[dict] = None     # v3.aoflag: the band-hour flagging statistics
         self._aoflag_proc = None                     # the running flagging subprocess (killed with the budget)
+        self._aofbuf = None                          # v3.aoflag_engine gpu: the band-hour's HourFlagBuffer
+        self._aof_keep_dir: Optional[Path] = None    # v3.aoflag_engine gpu, keep shm: the moved-out peeled slots
         self.n_prep_fail = 0                 # prep errors (not the no-data skips)
         self.failures: Dict[str, dict] = {}  # this attempt: stamp -> {reason, permanent}
         self.given_up: Dict[str, dict] = {}  # inputs failed in max_input_failures attempts (or vanished)
@@ -620,6 +624,13 @@ class V3Batch:
                          wall("uvw"))
 
     def _release(self, slot: Path) -> None:
+        if self._aof_keep_dir is not None and Path(slot).parent == self._aof_keep_dir:
+            try:                                  # a moved-out peeled slot (v3.aoflag_engine gpu): done with it
+                os.unlink(slot)
+            except OSError:
+                pass
+            shutil.rmtree(f"{slot}.peelsol", ignore_errors=True)
+            return
         try:
             self.ring.release(slot)
         except Exception as e:
@@ -1157,15 +1168,19 @@ class V3Batch:
                         self._release(it.slot)
                         self._cleanup_item(it)
                         continue
-                    src, dst, first = it.slot, cdir / f"{len(saved):04d}_{it.stamp}.slot", not saved
+                    if not saved and self.v3.aoflag_engine == "gpu":
+                        self._aofgpu_setup(n, it.slot, cdir)
+                    name = f"{len(saved):04d}_{it.stamp}.slot"
+                    src, first = it.slot, not saved
+                    dst = (self._aof_keep_dir or cdir) / name
                     it.slot = dst
                     saved.append(it)
                     if not self.v3.aoflag_async_io:
-                        self._aoflag_save(it, src, dst, first, n, cdir)
+                        self._aoflag_save(it, src, dst, first, n, cdir, len(saved) - 1)
                         continue
                     # v3.aoflag_async_io: the copy runs while the next snapshot is peeled; at most one more
                     # waits behind it (each holds its ring slot until written); a failed copy aborts here
-                    saves.append(saver.submit(self._aoflag_save, it, src, dst, first, n, cdir))
+                    saves.append(saver.submit(self._aoflag_save, it, src, dst, first, n, cdir, len(saved) - 1))
                     t0 = time.perf_counter()
                     while saves and (saves[0].done() or len(saves) > 1):
                         saves.pop(0).result()
@@ -1181,15 +1196,38 @@ class V3Batch:
                 self.daemon = None
             if not saved:
                 return
-            self.aoflag_stats = self._aoflag_hour(cdir, saved)
+            self.aoflag_stats = self._aoflag_gpu(saved) if self._aofbuf is not None else None
+            if self.aoflag_stats is None:            # cpu engine, or the GPU failed: the CPU flagger on the kept slots
+                self._aofgpu_drop(None)
+                self.aoflag_stats = self._aoflag_hour(cdir, saved)
             self._image_saved(saved)
         finally:
+            self._aofgpu_drop(None)
             shutil.rmtree(cdir, ignore_errors=True)
+            if self._aof_keep_dir is not None:
+                shutil.rmtree(self._aof_keep_dir, ignore_errors=True)
+                self._aof_keep_dir = None
 
-    def _aoflag_save(self, it: Item, src: Path, dst: Path, first: bool, n: int, cdir: Path) -> None:
-        """Pass 1: the peeled ring slot `src` -> its copy `dst` (with its .peelsol), then the ring slot is released."""
+    def _aoflag_save(self, it: Item, src: Path, dst: Path, first: bool, n: int, cdir: Path,
+                     t: Optional[int] = None) -> None:
+        """Pass 1: the peeled ring slot `src` -> `dst` (with its .peelsol), then the ring slot is released.  With
+        v3.aoflag_engine gpu its flagger input goes into the band-hour's flag buffer first, and with the shm keep the
+        slot file itself is moved (no copy)."""
         try:
             t0 = time.perf_counter()
+            buf = self._aofbuf
+            if buf is not None and t is not None:
+                try:
+                    dt = buf.add(t, src)
+                    log.info("timing %sMHz batch%d stamp=%s phase=aoflag_buffer elapsed=%.3f s", self.band,
+                             self.batch, it.stamp, dt)
+                except Exception as e:
+                    self._aofgpu_drop(f"flag buffer: {e}")
+            if self._aof_keep_dir is not None and dst.parent == self._aof_keep_dir:
+                self.ring.detach(src, dst)
+                log.info("timing %sMHz batch%d stamp=%s phase=aoflag_save elapsed=%.3f s (moved)", self.band,
+                         self.batch, it.stamp, time.perf_counter() - t0)
+                return
             try:
                 _copy_slot(src, dst)
             except OSError as e:                  # disk full etc.: not the input's fault
@@ -1208,6 +1246,64 @@ class V3Batch:
         finally:
             self._release(src)
             self._cleanup_item(it)
+
+    def _aofgpu_setup(self, n: int, slot: Path, cdir: Path) -> None:
+        """v3.aoflag_engine gpu, at the first peeled slot: the flag buffer, and where the peeled slots are kept."""
+        from . import aoflag_gpu_path, slots
+        t0 = time.perf_counter()
+        root = Path(slots.SHM_ROOT) / f"gsi_aof_{os.getpid()}_{self.band}_b{self.batch}"
+        shutil.rmtree(root, ignore_errors=True)
+        reserve = self.v3.ram_reserve_gb * 1e9
+        slot_bytes = slots.read_header(slot)["nbytes"]
+        try:
+            hdr = slots.read_header(slot)["arrays"]
+            a1, a2 = (np.asarray(slots.view_slot(slot, writable=False).antenna1),
+                      np.asarray(slots.view_slot(slot, writable=False).antenna2))
+            need_buf = n * int(np.count_nonzero(a1 != a2)) * int(hdr["data"]["shape"][1]) * 17
+            free = shutil.disk_usage(slots.SHM_ROOT).free
+            if free - need_buf < reserve:
+                raise OSError(f"/dev/shm has {free / 1e9:.0f} GB free, the flag buffer needs {need_buf / 1e9:.0f} GB "
+                              f"+ ram_reserve_gb {self.v3.ram_reserve_gb:.0f}")
+            self._aofbuf = aoflag_gpu_path.HourFlagBuffer.for_slot(root, n, slot)
+            free = shutil.disk_usage(slots.SHM_ROOT).free
+            keep = self.v3.aoflag_gpu_keep
+            if keep == "shm" or (keep == "auto" and free - n * slot_bytes > reserve):
+                self._aof_keep_dir = root / "slots"
+                self._aof_keep_dir.mkdir()
+            log.info("V3_AOFLAG_GPU %sMHz batch%d: flag buffer %.1f GB in %s, peeled slots kept in %s (%.1f GB), "
+                     "setup %.2f s", self.band, self.batch, self._aofbuf.nbytes() / 1e9, root,
+                     "shm (moved, no copy)" if self._aof_keep_dir else f"{cdir} (copies)", n * slot_bytes / 1e9,
+                     time.perf_counter() - t0)
+        except Exception as e:
+            log.warning("V3_AOFLAG_GPU %sMHz batch%d: no flag buffer (%s): the CPU flagger runs on the slot copies",
+                        self.band, self.batch, e)
+            self._aofgpu_drop(None)
+            shutil.rmtree(root, ignore_errors=True)
+
+    def _aofgpu_drop(self, why: Optional[str]) -> None:
+        buf, self._aofbuf = self._aofbuf, None
+        if buf is not None:
+            if why:
+                log.warning("V3_AOFLAG_GPU %sMHz batch%d: %s -> the CPU flagger runs on the kept slots", self.band,
+                            self.batch, why)
+            buf.close()
+
+    def _aoflag_gpu(self, saved: List[Item]) -> Optional[dict]:
+        """The band-hour's flag buffer flagged in the engine (op aoflag); None (logged) if that failed."""
+        t0 = time.perf_counter()
+        req = dict(buffer=self._aofbuf.request(len(saved)), module=self.v3.aoflag_gpu_module,
+                   strategy=self.pl.cal.aoflagger_strategy, mem_gb=self.v3.aoflag_gpu_mem_gb)
+        try:
+            r = self.engine.request("aoflag", timeout=self.v3.aoflag_timeout_s, **req)
+        except Exception as e:
+            log.error("V3_AOFLAG_GPU %sMHz batch%d failed: %s", self.band, self.batch, e)
+            return None
+        stats = dict(r.get("stats") or {})
+        stats["strategy"] = self.pl.cal.aoflagger_strategy
+        stats["short_time_axis"] = len(saved) < self.v3.aoflag_min_snaps
+        log.info("V3_AOFLAG %sMHz batch%d: %s", self.band, self.batch, json.dumps(stats))
+        log.info("timing %sMHz batch%d phase=aoflag elapsed=%.2f s", self.band, self.batch, time.perf_counter() - t0)
+        return stats
 
     def _aoflag_hour(self, cdir: Path, saved: List[Item]) -> dict:
         import subprocess
@@ -1263,13 +1359,21 @@ class V3Batch:
         # one once the post threads have freed theirs, else it could wait forever behind the others)
         nload = max(1, min(int(self.v3.aoflag_load_threads), len(self.ring) - 1)) if self.v3.aoflag_async_io else 0
 
+        tindex = {id(x): k for k, x in enumerate(saved)}
+        buf = self._aofbuf
+
         def load(it: Item):
-            """A ring slot with the flagged copy of `it`: (Item, None), or (None, error)."""
-            slot = self.ring.acquire(timeout=None)
+            """A ring slot with the flagged copy of `it`: (Item, None), or (None, error).  With the shm keep the
+            moved-out slot itself; with the GPU flagger its mask is OR-ed in here."""
+            kept = self._aof_keep_dir is not None and it.slot.parent == self._aof_keep_dir
+            slot = it.slot if kept else self.ring.acquire(timeout=None)
             try:
                 t0 = time.perf_counter()
-                _copy_slot(it.slot, slot)
-                log.info("timing %sMHz batch%d stamp=%s phase=aoflag_load elapsed=%.2f s", self.band,
+                if not kept:
+                    _copy_slot(it.slot, slot)
+                if buf is not None:
+                    buf.apply(tindex[id(it)], slot)
+                log.info("timing %sMHz batch%d stamp=%s phase=aoflag_load elapsed=%.3f s", self.band,
                          self.batch, it.stamp, time.perf_counter() - t0)
             except Exception as e:
                 self._release(slot)

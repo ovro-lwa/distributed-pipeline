@@ -642,6 +642,26 @@ class Engine:
                     products={k: [dict(name=o["name"], n_snap=o["n_snap"], beam=o.get("beam")) for o in v]
                               for k, v in s.get("products", {}).items()})
 
+    def op_aoflag(self, q):
+        """v3.aoflag_engine gpu: the bit-exact GPU AOFlagger (q.module, flag_hour_amp) on the band-hour flag buffer
+        the worker filled in pass 1 (v3/aoflag_gpu_path.py); the buffer's mask file becomes the final mask.  The
+        flagger's block and work buffers are freed before the reply, so pass 2 imaging has the memory."""
+        from gpu_subband_imaging.v3 import aoflag_gpu_path as agp
+        self.drain()
+        t0 = time.perf_counter()
+        if q.get("mem_gb"):
+            os.environ["AOFLAG_GPU_MEM_GB"] = str(q["mem_gb"])
+        ag = None
+        try:
+            import cupy as cp
+            cp.get_default_memory_pool().free_all_blocks()
+            ag = agp.load_flagger(q["module"], q.get("strategy"))
+            stats = agp.flag_buffer(ag, q["buffer"], block=int(q.get("block", 2048)))
+        finally:
+            agp.free(ag)
+        stats["engine_s"] = round(time.perf_counter() - t0, 2)
+        return dict(status="ok", stats=stats)
+
     def op_info(self, q):
         import resource
         with self.store_lock:
@@ -727,7 +747,7 @@ def main() -> int:
     out.reply(dict(id=0, status="ready", pid=os.getpid(), backend=backend.name,
                    imager=getattr(ttcalx_imager, "__file__", "?"), host=os.uname().nodename))
     ops = dict(store_open=eng.op_store_open, image_slot=eng.op_image_slot, spill=eng.op_spill,
-               hour=eng.op_hour, info=eng.op_info)
+               hour=eng.op_hour, info=eng.op_info, aoflag=eng.op_aoflag)
     for line in sys.stdin:
         if not line.strip():
             continue

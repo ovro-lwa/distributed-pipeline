@@ -431,6 +431,17 @@ class V3Params:
     aoflag_dir: str = ""              # slot copies (~110 MB per snapshot at 48 channels); "" = the batch work dir
     aoflag_timeout_s: float = 1800.0  # the flagging subprocess is killed (batch fails) after this long
     aoflag_min_snaps: int = 60        # fewer snapshots in one attempt (retries, replays): flagged, but V3_AOFLAG_SMALL
+    # aoflag=hour on the GPU (v3/aoflag_gpu_path.py): "gpu" = pass 1 fills a compact flag buffer in /dev/shm (|V| of
+    # the 4 correlations + the OR of their flags, 17 B per cross sample), the band's imaging engine runs the bit-exact
+    # GPU AOFlagger on it (no flagging process, no read of the slot copies), pass 2 ORs the mask into each slot as
+    # it is imaged.  Any GPU failure falls back to the CPU flagger on the kept slots (same flags).  "cpu" = v5.1.
+    aoflag_engine: str = "cpu"
+    aoflag_gpu_module: str = ""       # GPU flagger module file with flag_hour_amp (TTCalX ttcalx_imager/aoflag_gpu.py)
+    aoflag_gpu_mem_gb: float = 6.0    # its work memory (AOFLAG_GPU_MEM_GB)
+    # where pass 1 keeps the peeled slots for pass 2 with aoflag_engine gpu: "shm" = the ring slot file itself is
+    # moved out of the ring (rename, no copy) and imaged from there; "disk" = copied to aoflag_dir as v5.1;
+    # "auto" = shm when /dev/shm holds the band-hour's slots + flag buffer + ram_reserve_gb, else disk
+    aoflag_gpu_keep: str = "auto"
     peel_timeout_s: float = 600.0     # peel_io=shm: kill + restart the zest daemon after this
     peel_start_timeout_s: float = 600.0   # peel_io=shm: deadline for the daemon's DAEMON_READY
     prep_procs: int = 4
@@ -577,6 +588,12 @@ class V3Params:
             raise ConfigError("v3.zest_persistent_idle_s must be > 0")
         if self.aoflag_load_threads < 1:
             raise ConfigError("v3.aoflag_load_threads must be >= 1")
+        if self.aoflag_engine not in ("cpu", "gpu"):
+            raise ConfigError(f"v3.aoflag_engine must be cpu or gpu, not {self.aoflag_engine!r}")
+        if self.aoflag_engine == "gpu" and (self.aoflag != "hour" or not self.aoflag_gpu_module):
+            raise ConfigError("v3.aoflag_engine gpu needs v3.aoflag=hour and v3.aoflag_gpu_module")
+        if self.aoflag_gpu_keep not in ("auto", "shm", "disk"):
+            raise ConfigError(f"v3.aoflag_gpu_keep must be auto, shm or disk, not {self.aoflag_gpu_keep!r}")
         if self.aoflag_async_io and self.aoflag != "hour":
             raise ConfigError("v3.aoflag_async_io needs v3.aoflag=hour (it only acts in the aoflag passes)")
         if self.prefetch and self.hour_source != "memory":
