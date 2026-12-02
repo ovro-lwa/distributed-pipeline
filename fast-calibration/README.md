@@ -197,10 +197,22 @@ raw V with an empirical PARAMERR) the same comparison gave: main `.B` max z 59 (
 21.92 MHz spw 0 ch 164: +2.2 %); PARAMERR biased by -0.2 ... +0.7 % per SPW, 365 (main) and 198
 (backup) raw `.B` flag flips at SNR ~3, solution TIME off by 103 ms (main) and 6 ms (backup).
 
-With the live MNC list (`deployment` env, 57 antennas for 2026-12-02 02:09) the products differ
-from production's by design (more antennas flagged: 120 instead of 51 antenna-polarisations fully
-flagged in `.B.flagged`, Cyg A / Cas A fluxes -0.9 to +1.7 %, image rms 0-16 %; measured with commit
-0c7e67b, before the solve-data fix, and not re-validated since).
+With the live MNC list (default lookup, `deployment` env: 57 antennas for 2026-12-02 02:09; run of
+commit 26665692f0, 3:08) the products differ from the replay run by design: 120 instead of 51
+antenna-polarisations without any solution in `.B.flagged` (raw `.B`: 114 instead of 22; flagged
+solutions 19.3 % instead of 10.7 %).  On the solutions present in both, the gains change by a median
+0.15 sigma (p99 0.95 sigma, combined errors), median amplitude ratio 1.000-1.004 per SPW (largest
+at the highest SPWs).  QA: Cyg A / Cas A beam-corrected fluxes change by -0.9 to +1.5 % and -0.5 to
++1.7 %, spectrum-image rms by -0.4 to +4 % (Cyg A) and +0.4 to +16 % (Cas A), full-sky image rms by
+-13 to +10 % (fewer baselines).
+
+Image noise, worst case (main, Cas A scintillation snapshot t0004, +4.4 % in `QA.image_noise`): the
+pixel values agree with WSClean's to 0.04-0.2 Jy (noise ~11 Jy, Cas A sidelobes up to ~4.5 kJy)
+everywhere except near the image edge: the excess is confined to radii > 230 pixels of the 512-pixel
+image (rms ratio 1.05 at 230-256 px, up to 1.37 in the corners), where the validator's noise region
+(everything outside 3 beams of Cas A) lies.  It is an edge (aliasing / gridding-correction)
+difference of the small-inversion imager, not CLEAN component placement: these snapshots clean 100
+components with mgain 0.85 and no auto-threshold, and the restored beams agree to 5e-5.
 
 Wall time (lwacalim01, 2 x A4000, cores 0-23; production 178 min):
 
@@ -218,9 +230,11 @@ Wall time (lwacalim01, 2 x A4000, cores 0-23; production 178 min):
 The node was shared with other work during these runs (another agent's benchmarks between them);
 earlier runs of the same code took 3:54-4:11.
 
-With `--watch` (replay of the 2026-12-02 main archive arrival, commit 0c7e67b, not re-measured)
-all subbands were ready at t0 + 101 s, prepared at t0 + 200 s, and the results complete at
-t0 + 367 s; production starts staging at t0 + 749 s.
+With `--watch` (replay of the 2026-12-02 main archive arrival from the real file mtimes, t0 = 02:09:00,
+every file final 94 s after t0, 2-s polls; commit 26665692f0, `--replay-production-badants`) all
+subbands are ready at t0 + 102 s, prepared at t0 + 195 s, and the products are complete at
+t0 + 333 s (production starts staging at t0 + 749 s).  Its tables validate like the staged run
+(`.B` max z 0.023, no flag disagreements, file tree identical).
 
 `validate --only B,B.flagged,K,QA,inventory,flagversions,pdf` restricts the comparison to some
 sections.
