@@ -262,38 +262,36 @@ def read_and_rephase(files: Sequence[str], out_ms: str, data_dir: str, ctx_obs: 
     """The direct preparation's input: the subband's input MSs read into `data_dir` (prepare.read_raw_subband)
     and rotated to the phase centre production's set_phase_center would give chgcentre (rephase).
 
-    The small columns are read first; the phase centre and the new UVW (chgcentre -only-uvw, a subprocess)
-    are then computed in a thread while DATA and FLAG are read.  opts: read_threads, uvw_engine
-    ("chgcentre" or "measures"), rotate_threads."""
-    from concurrent.futures import ThreadPoolExecutor
+    The small columns are read first and chgcentre -only-uvw is launched on them; it runs (in its own
+    process) while DATA and FLAG are read.  opts: chgcentre (the command production would run, computed
+    once by the main process; computed here if absent), read_threads, uvw_engine ("chgcentre" or
+    "measures"), rotate_threads."""
     from . import rephase
     lap = lap or (lambda _name: None)
     engine = opts.get("uvw_engine", "chgcentre")
+    t0 = time.time()
+    cmd = opts.get("chgcentre") or production.chgcentre_command(ctx_obs, out_ms)
     small = prepare.read_raw_small(files)
-
-    def uvw_job():
-        t0 = time.time()
-        cmd = production.chgcentre_command(ctx_obs, out_ms)
-        if cmd is None:
-            return None, None, time.time() - t0
-        extra = {}
-        if engine == "measures":
-            extra = dict(telescope=prepare.read_telescope_name(files[0]),
-                         antenna_xyz=prepare.read_antenna_positions(files[0]))
-        uvw = rephase.new_uvw(small, cmd[2], cmd[3], files[0], engine=engine, chgcentre=cmd[0],
-                              work_ms=out_ms.replace(".ms", "_uvw.ms"), **extra)
-        return cmd, uvw, time.time() - t0
-
-    with ThreadPoolExecutor(max_workers=1) as ex:
-        fut = ex.submit(uvw_job)
-        cols = prepare.read_raw_subband(files, data_dir, threads=opts.get("read_threads", 1), small=small)
-        lap("read")
-        cmd, uvw, t_uvw = fut.result()
+    job = None
+    if cmd is not None and engine == "chgcentre":
+        job = rephase.ChgcentreUvw(cmd[0], files[0], small["antenna1"], small["antenna2"], small["time"],
+                                   small["uvw"], cmd[2], cmd[3], out_ms.replace(".ms", "_uvw.ms")).start()
+    t_start = time.time() - t0
+    cols = prepare.read_raw_subband(files, data_dir, threads=opts.get("read_threads", 1), small=small)
+    lap("read")
     t0 = time.time()
     if cmd is not None:
+        if job is not None:
+            uvw = job.result()
+        else:
+            uvw = rephase.new_uvw(small, cmd[2], cmd[3], files[0], engine=engine,
+                                  telescope=prepare.read_telescope_name(files[0]),
+                                  antenna_xyz=prepare.read_antenna_positions(files[0]))
+        t1 = time.time()
         rephase.apply_rephase(cols, uvw, cmd[2], cmd[3], threads=opts.get("rotate_threads", 1))
-    if tim is not None:
-        tim.update(rephase_uvw_thread=round(t_uvw, 3), rephase_rotate=round(time.time() - t0, 3))
+        if tim is not None:
+            tim.update(rephase_uvw_start=round(t_start, 3), rephase_uvw_wait=round(t1 - t0, 3),
+                       rephase_rotate=round(time.time() - t1, 3))
     lap("rephase")
     return cols
 
@@ -766,25 +764,31 @@ def _prepare_jobs(groups: Dict[str, List[str]], scratch: str, obs: Dict, bad, op
     """prepare_subband arguments per subband (SPW id = position in frequency order); `bad` is the
     bad-antenna list or the file the main process will write it to."""
     bad = bad if isinstance(bad, str) else list(bad)
-    return [(files, os.path.join(scratch, f"{sb}.ms"), i, obs, bad, _flagger(opts, cfg))
+    flagger = _flagger(opts, cfg, obs)
+    return [(files, os.path.join(scratch, f"{sb}.ms"), i, obs, bad, flagger)
             for i, (sb, files) in enumerate(groups.items())]
 
 
-def _flagger(opts: Options, cfg) -> Dict:
-    """AOFlagger settings for prepare_subband (production executable and strategy from pipeline_config)."""
+def _flagger(opts: Options, cfg, obs: Optional[Dict] = None) -> Dict:
+    """Preparation settings for prepare_subband: AOFlagger (production executable and strategy from
+    pipeline_config) and, for the direct preparation, its options with the chgcentre command of `obs`."""
     return {"executable": cfg.AOFLAGGER_EXECUTABLE, "strategy": cfg.AOFLAGGER_STRATEGY_PATH,
             "threads": opts.aoflagger_threads, "python": opts.aoflagger_python,
             "gpu_queue": getattr(opts, "_aoflag_queue", None), "gpu_timeout": opts.aoflag_gpu_timeout,
-            "direct": _direct_options(opts)}
+            "direct": _direct_options(opts, obs)}
 
 
-def _direct_options(opts: Options) -> Optional[Dict]:
+def _direct_options(opts: Options, obs: Optional[Dict] = None) -> Optional[Dict]:
     """Settings of the direct preparation (prepare_subband_direct), or None for the MS path.  The direct path
     needs the array-based AOFlagger (Python bindings or GPU servers); with the aoflagger executable, which
-    works on an MS, the MS path is used."""
+    works on an MS, the MS path is used.  With `obs` the chgcentre command production would run is computed
+    here once (it depends only on the observation) instead of in every worker."""
     if opts.prepare_mode != "direct" or not opts.aoflagger_python:
         return None
-    return {"uvw_engine": opts.uvw_engine, "read_threads": opts.read_threads, "rotate_threads": opts.rotate_threads}
+    out = {"uvw_engine": opts.uvw_engine, "read_threads": opts.read_threads, "rotate_threads": opts.rotate_threads}
+    if obs is not None:
+        out["chgcentre"] = production.chgcentre_command(obs)
+    return out
 
 
 class GpuFlaggers:
@@ -905,12 +909,13 @@ def prepare_on_arrival(opts: Options, scratch: str, pool) -> Dict:
                 pkg.removeHandler(buf)
             state["bad_log"] = buf.records
             state["t_flagdata"] = time.time()
+            state["flagger"] = _flagger(opts, cfg, state["obs"])
             log.info("Arrival: provisional midpoint %s from %d MHz; bad antennas (%d): %s",
                      state["obs"]["obs_mid_time"].isot, band, len(state["bad"]), state["bad"])
         expected = watcher.expected_bands()
         spw = sorted(expected).index(band) if band in expected else len(expected)
         job = ([str(f) for f in files], opts.input_dir, os.path.join(scratch, f"{band}MHz.ms"), spw, state["obs"],
-               state["bad"], _flagger(opts, cfg))
+               state["bad"], state["flagger"])
         pending[band] = pool.apply_async(stage_and_prepare_subband, (job,))
 
     watcher = arrival.ArrivalWatcher(a.slow_dir, a.date, a.t0, on_ready, poll_seconds=a.poll_seconds,

@@ -109,45 +109,69 @@ def rotate(vis: np.ndarray, uvw_new: np.ndarray, uvw_old: np.ndarray, freqs: np.
 METADATA_SUBTABLES = ("ANTENNA", "FIELD", "OBSERVATION", "SPECTRAL_WINDOW", "DATA_DESCRIPTION", "POLARIZATION")
 
 
+class ChgcentreUvw:
+    """New UVW of a subband's rows computed by chgcentre itself (``-only-uvw``) on a metadata-only MS.
+
+    start() writes the MS `work_ms` (the rows' ANTENNA1, ANTENNA2, TIME and UVW, FIELD_ID = DATA_DESC_ID = 0,
+    and the subtables chgcentre reads, copied from `template_ms`, one of the input MSs; no visibilities) and
+    launches chgcentre on it; result() waits, reads the new UVW (nrow, 3) and removes `work_ms`.  In between
+    the caller can read the visibilities: chgcentre runs in its own process."""
+
+    def __init__(self, chgcentre: str, template_ms: str, antenna1: np.ndarray, antenna2: np.ndarray,
+                 time: np.ndarray, uvw: np.ndarray, ra_str: str, dec_str: str, work_ms: str):
+        self.args = (chgcentre, template_ms, antenna1, antenna2, time, uvw, ra_str, dec_str)
+        self.work_ms = work_ms
+        self.proc: Optional[subprocess.Popen] = None
+
+    def start(self) -> "ChgcentreUvw":
+        from casacore.tables import default_ms, table
+        chgcentre, template_ms, antenna1, antenna2, time, uvw, ra_str, dec_str = self.args
+        work_ms = self.work_ms
+        shutil.rmtree(work_ms, ignore_errors=True)
+        default_ms(work_ms).close()
+        try:
+            for sub in METADATA_SUBTABLES:
+                shutil.rmtree(os.path.join(work_ms, sub))
+                shutil.copytree(os.path.join(template_ms, sub), os.path.join(work_ms, sub))
+            n = int(time.size)
+            t = table(work_ms, readonly=False, ack=False)
+            try:
+                t.addrows(n)
+                t.putcol("ANTENNA1", np.asarray(antenna1, np.int32))
+                t.putcol("ANTENNA2", np.asarray(antenna2, np.int32))
+                t.putcol("TIME", np.asarray(time, np.float64))
+                t.putcol("UVW", np.asarray(uvw, np.float64))
+                t.putcol("FIELD_ID", np.zeros(n, np.int32))
+                t.putcol("DATA_DESC_ID", np.zeros(n, np.int32))
+            finally:
+                t.close()
+            self.proc = subprocess.Popen([chgcentre, "-only-uvw", work_ms, ra_str, dec_str], stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, text=True)
+        except BaseException:
+            shutil.rmtree(work_ms, ignore_errors=True)
+            raise
+        return self
+
+    def result(self) -> np.ndarray:
+        from casacore.tables import table
+        if self.proc is None:
+            self.start()
+        try:
+            out, _ = self.proc.communicate()
+            if self.proc.returncode != 0:
+                raise RuntimeError(f"chgcentre -only-uvw failed (exit {self.proc.returncode}): {out[-2000:]}")
+            if "WARNING" in out:
+                log.warning("chgcentre: %s", out.strip().splitlines()[-1])
+            with table(self.work_ms, ack=False) as t:
+                return t.getcol("UVW")
+        finally:
+            shutil.rmtree(self.work_ms, ignore_errors=True)
+
+
 def uvw_with_chgcentre(chgcentre: str, template_ms: str, antenna1: np.ndarray, antenna2: np.ndarray,
                        time: np.ndarray, uvw: np.ndarray, ra_str: str, dec_str: str, work_ms: str) -> np.ndarray:
-    """New UVW of the given rows computed by chgcentre itself (``-only-uvw``) on a metadata-only MS.
-
-    The MS `work_ms` gets the rows' ANTENNA1, ANTENNA2, TIME and UVW, FIELD_ID = DATA_DESC_ID = 0 and the
-    subtables chgcentre reads from `template_ms` (one of the input MSs); it has no visibility columns
-    with data, so chgcentre only computes UVW.  `work_ms` is removed afterwards.  Returns (nrow, 3)."""
-    from casacore.tables import default_ms, table
-    shutil.rmtree(work_ms, ignore_errors=True)
-    default_ms(work_ms).close()
-    try:
-        for sub in METADATA_SUBTABLES:
-            shutil.rmtree(os.path.join(work_ms, sub))
-            shutil.copytree(os.path.join(template_ms, sub), os.path.join(work_ms, sub))
-        n = int(time.size)
-        t = table(work_ms, readonly=False, ack=False)
-        try:
-            t.addrows(n)
-            t.putcol("ANTENNA1", np.asarray(antenna1, np.int32))
-            t.putcol("ANTENNA2", np.asarray(antenna2, np.int32))
-            t.putcol("TIME", np.asarray(time, np.float64))
-            t.putcol("UVW", np.asarray(uvw, np.float64))
-            t.putcol("FIELD_ID", np.zeros(n, np.int32))
-            t.putcol("DATA_DESC_ID", np.zeros(n, np.int32))
-        finally:
-            t.close()
-        res = subprocess.run([chgcentre, "-only-uvw", work_ms, ra_str, dec_str], stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True)
-        if res.returncode != 0:
-            raise RuntimeError(f"chgcentre -only-uvw failed (exit {res.returncode}): {res.stdout[-2000:]}")
-        if "WARNING" in res.stdout:
-            log.warning("chgcentre: %s", res.stdout.strip().splitlines()[-1])
-        t = table(work_ms, ack=False)
-        try:
-            return t.getcol("UVW")
-        finally:
-            t.close()
-    finally:
-        shutil.rmtree(work_ms, ignore_errors=True)
+    """New UVW of the given rows computed by chgcentre itself (ChgcentreUvw, synchronously).  Returns (nrow, 3)."""
+    return ChgcentreUvw(chgcentre, template_ms, antenna1, antenna2, time, uvw, ra_str, dec_str, work_ms).start().result()
 
 
 def array_position_itrf(telescope: str, antenna_xyz: np.ndarray, dm=None) -> np.ndarray:
