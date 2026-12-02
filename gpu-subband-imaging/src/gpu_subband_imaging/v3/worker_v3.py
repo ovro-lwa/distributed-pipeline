@@ -165,6 +165,7 @@ class V3Batch:
         self._aoflag_proc = None                     # the running flagging subprocess (killed with the budget)
         self._aofbuf = None                          # v3.aoflag_engine gpu: the band-hour's HourFlagBuffer
         self._aof_keep_dir: Optional[Path] = None    # v3.aoflag_engine gpu, keep shm: the moved-out peeled slots
+        self._aof_root: Optional[Path] = None        # v3.aoflag_engine gpu: /dev/shm directory of both
         self.n_prep_fail = 0                 # prep errors (not the no-data skips)
         self.failures: Dict[str, dict] = {}  # this attempt: stamp -> {reason, permanent}
         self.given_up: Dict[str, dict] = {}  # inputs failed in max_input_failures attempts (or vanished)
@@ -1207,6 +1208,9 @@ class V3Batch:
             if self._aof_keep_dir is not None:
                 shutil.rmtree(self._aof_keep_dir, ignore_errors=True)
                 self._aof_keep_dir = None
+            if self._aof_root is not None:
+                shutil.rmtree(self._aof_root, ignore_errors=True)
+                self._aof_root = None
 
     def _aoflag_save(self, it: Item, src: Path, dst: Path, first: bool, n: int, cdir: Path,
                      t: Optional[int] = None) -> None:
@@ -1253,6 +1257,7 @@ class V3Batch:
         t0 = time.perf_counter()
         root = Path(slots.SHM_ROOT) / f"gsi_aof_{os.getpid()}_{self.band}_b{self.batch}"
         shutil.rmtree(root, ignore_errors=True)
+        self._aof_root = root
         reserve = self.v3.ram_reserve_gb * 1e9
         slot_bytes = slots.read_header(slot)["nbytes"]
         try:
