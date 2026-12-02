@@ -18,24 +18,35 @@ observation metadata and output tree, bad-antenna lookup, source selection and f
 |---|---|---|
 | 1 concat + FIELD_ID + chgcentre | CASA `concat` of 90 files, chgcentre | `prepare`: one MS per subband (TaQL), same `set_phase_center` |
 | 1 antenna flags | MNC + config lists, `flagdata` | `flagging`: same list rule, numpy flags |
-| 1 AOFlagger | full-band MS | `flagging`: same strategy per subband MS, in parallel |
+| 1 AOFlagger | full-band MS | `flagging`: same strategy per subband MS, 15 in parallel |
 | 2 sky model | `add_sky_model.main` + `ft` | production `add_sky_model.main(apply_model=False)` + `model.predict` |
-| 3 bandpass | CASA `bandpass` (98 min) | `averaging` + `bandpass` (CASA VisCalSolver2 replica), `caltable` |
-| 3 `.B.flagged` | `run_bandpass_flagging` | unchanged production function |
-| 3 applycal | CASA `applycal` | `applycal` (numpy) into per-subband calibrated MSs |
-| 4 delay K | CASA `gaincal` | `delay` |
-| 5 imaging | 7 serial WSClean runs | `imaging` |
-| 6 QA | `qa.run_qa` | `qa` (production QA, parallel) |
+| 3 bandpass | CASA `bandpass` (98 min) | `solvedata` + `gpu_bandpass` (CASA iteration scheme, all SPWs batched per channel on the GPU, `gpu_worker`); `bandpass` + `cpu_kernels` CPU fallback; `caltable` |
+| 3 `.B.flagged` | `run_bandpass_flagging` | unchanged production function; its plots drawn in parallel in the background |
+| 3 applycal | CASA `applycal` | `applycal` (numpy) into in-memory `data.SubbandData` (optionally calibrated MSs) |
+| 4 delay K | CASA `gaincal` | `delay` (replica of gaincal K), concurrent with imaging |
+| 5 imaging | 7 serial WSClean runs | `imaging` (GPU imager, one process per GPU) |
+| 6 QA | `qa.run_qa` | `qa` (production QA, per-image work in parallel) |
+
+Two processes and environments are involved: the pipeline runs in the CASA environment
+(`py38_orca_nkosogor`); the GPU bandpass solver (`gpu_worker`) and the imager run in a CuPy
+environment (`--gpu-python`, e.g. the gsi venv).  Data pass between them as `.npy` files on the RAM
+disk (`--scratch-dir`).
 
 ## Running
 
 In the `py38_orca_nkosogor` environment (CASA 6.5, python-casacore, AOFlagger, chgcentre):
 
 ```
-PYTHONPATH=fast-calibration/src taskset -c 0-23 python -m ovro_fastcal <input_dir> \
+PYTHONPATH=fast-calibration/src taskset -c 0-23 nice -n 10 python -m ovro_fastcal <input_dir> \
     --output-dir <parent_output_dir> --scratch-dir /dev/shm/fastcal \
-    [--bad-antennas 29,37,41,42,56,92] [--no_move_results] [--keep-scratch]
+    --gpu-python /opt/devel/pipeline/gsi-v5/venv/bin/python --gpu-device 0 --gpus 0,1 --cpus 0-23 \
+    --gpu-cache-dir <persistent dir> --casarc /opt/devel/pipeline/gsi-v2/casarc \
+    [--bad-antennas 29,37,41,42,56,92] [--no_move_results] [--keep-scratch] [--write-calibrated-ms]
 ```
+
+`--solver cpu` runs the CASA-replica solver with numba on the CPU (about 10 min); `--gpu-mode
+converged` minimises chi2 to convergence instead of following CASA's iteration scheme (differs from
+CASA by up to a few sigma on some solutions; not the default).
 
 `<input_dir>` holds the 90 calibration MSs as staged by `run_daily_cal_lst.py`.  Results go to
 `<parent_output_dir>/<date>/<LST>h/successful/<stamp>/{tables,QA,ms}` as in production.  The
@@ -54,4 +65,22 @@ on a small real-data subset with the production CASA steps on the same subset.
 
 ## Validation
 
-See `SPEC.md` (behaviour) and the validation summary below (filled from the 2026-12-02 runs).
+`python -m ovro_fastcal.validate REF CAND [--json out.json] [--plots DIR]` compares a candidate result
+directory with a CASA reference (production layout) and prints PASS/FAIL per criterion (thresholds at
+the top of `validate.py`).
+
+2026-12-02, main input (02:09 UTC, LST 23h), production result vs fast result (same input files and
+bad-antenna list):
+
+| table | gain z p99 | z > 3 | block z p99 | amp bias | flag disagreement | SNR bias |
+|---|---|---|---|---|---|---|
+| .B | 0.047 | 1.3e-4 | 0.47 | -3e-9 | 1.8e-4 | -0.04 % |
+| .B.flagged | 0.0057 | 2.7e-5 | 0.16 | -3e-9 | 1.2e-4 | -0.04 % |
+
+K delays: |dtau| p99 0.0017 ns, identical flags.  QA: identical image geometry, Cyg A / Cas A fluxes
+within 2 % or 1 sigma in all 48 image measurements and 240 CSV rows, full-sky image noise within
+0.7-1.7 %.  The Cas A scintillation snapshot images differ in rms by up to 15 % (GPU imager vs WSClean,
+under investigation in `imaging`).
+
+Wall time for the same night (production 178 min): about 7.5 min on one node with two A4000 GPUs
+(prep 2 min, bandpass 1.3 min, applycal 0.6 min, imaging 2 min, QA 0.6 min).

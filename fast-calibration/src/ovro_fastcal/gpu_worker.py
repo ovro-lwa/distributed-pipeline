@@ -24,21 +24,11 @@ log = logging.getLogger("ovro_fastcal.gpu_worker")
 
 
 def host_weights(x: Dict, uvrange: str) -> np.ndarray:
-    """(nchan, nrow, 2) float32 solve weights: WEIGHT of the parallel hands, 0 where flagged or deselected."""
+    """(nchan, nrow, 2) float32 solve weights: exported weights, 0 for rows outside the uvrange selection."""
     sel = selection.select_rows(np.asarray(x["uvw"]), x["ref_freq"], uvrange)
-    w = np.asarray(x["weight"], np.float32)[None, :, :]
-    return np.where(np.asarray(x["flag"]) | ~sel[None, :, None], np.float32(0), w).astype(np.float32)
-
-
-def solution_time(x: Dict, W: np.ndarray) -> float:
-    """SDBList::aggregateTimeCentroid (see solvedata.solve_rows)."""
-    times = np.asarray(x["time"])
-    nchan = W.shape[0]
-    wh = W.sum(axis=(0, 2), dtype=np.float64)
-    n_ok = (W > 0).any(axis=2).sum(axis=0)
-    keep_tc = 2 * n_ok >= nchan if nchan % 2 == 0 else 2 * n_ok > nchan
-    tc = np.where(keep_tc, np.asarray(x["time_centroid"]), times)
-    return float(np.sum(wh * tc) / wh.sum()) if wh.sum() > 0 else float(np.mean(times))
+    if sel.all():                       # production's OR-ed uvrange selects every row
+        return x["w"]
+    return (np.asarray(x["w"]) * sel[None, :, None]).astype(np.float32)
 
 
 def device_inputs(cp, x: Dict, sources, uvrange: str, tim: Dict) -> Dict:
@@ -47,7 +37,7 @@ def device_inputs(cp, x: Dict, sources, uvrange: str, tim: Dict) -> Dict:
     W_h = host_weights(x, uvrange)
     W = cp.asarray(W_h)
     V = cp.asarray(np.asarray(x["vis"]))
-    V *= (W > 0)
+    V *= W > 0
     cp.cuda.Device().synchronize()
     tim["host_to_device"] = time.time() - t0
     t0 = time.time()
@@ -64,7 +54,7 @@ def device_inputs(cp, x: Dict, sources, uvrange: str, tim: Dict) -> Dict:
     times = np.asarray(x["time"])
     return {"V": V, "M": M, "W": W, "a1": cp.asarray(np.asarray(x["antenna1"])),
             "a2": cp.asarray(np.asarray(x["antenna2"])), "first": cp.asarray(times == times.min()),
-            "time": solution_time(x, W_h)}
+            "time": x["solution_time"]}
 
 
 def _load(path: str, uvrange: str) -> Dict:
@@ -72,7 +62,7 @@ def _load(path: str, uvrange: str) -> Dict:
     t0 = time.time()
     x = prepare.load_solve_inputs(path)
     x["W"] = host_weights(x, uvrange)
-    x["time_sol"] = solution_time(x, x["W"])
+    x["time_sol"] = x["solution_time"]
     x["load_s"] = time.time() - t0
     return x
 

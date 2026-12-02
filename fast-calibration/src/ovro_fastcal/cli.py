@@ -39,7 +39,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--qa-workers", type=int, default=24)
     ap.add_argument("--solver", default="gpu", choices=["gpu", "cpu"],
                     help="gpu: converged solve on the GPU; cpu: replica of CASA's iteration scheme")
-    ap.add_argument("--gpu-device", default="0", help="CUDA_VISIBLE_DEVICES for the GPU solver and imager")
+    ap.add_argument("--gpu-device", default="0", help="GPU id(s) for the bandpass solver, e.g. 0,1 (one solver process per GPU)")
     ap.add_argument("--gpu-workers", type=int, default=1, help="concurrent GPU solver processes")
     ap.add_argument("--gpu-mode", default="casa", choices=["casa", "converged"],
                     help="casa: CASA's iteration scheme (matches production); converged: chi2 minimum (StefCal)")

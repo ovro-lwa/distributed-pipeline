@@ -73,7 +73,105 @@ void coherent_residual(const float2* V, const float2* M, const float* W, const l
     atomicAdd(&acc[k + 1], (double)(w * ri));
 }
 """
+_BATCH_SRC = r"""
+// One thread per (request j, row r, pol p); request j evaluates SPW sidx[j] with gains P[j].
+__device__ __forceinline__ void resid(const float2* V, const float2* M, const long long* a1, const long long* a2,
+                                      const float2* P, const int* sidx, long long nrow, int nant, long long t,
+                                      int& j, int& spw, long long& r, int& p, float2& g1, float2& g2,
+                                      float2& m, float2& v) {
+    p = (int)(t % 2);
+    r = (t / 2) % nrow;
+    j = (int)(t / (2 * nrow));
+    spw = sidx[j];
+    long long row = (long long)spw * nrow + r;
+    g1 = P[((long long)j * nant + a1[row]) * 2 + p];
+    g2 = P[((long long)j * nant + a2[row]) * 2 + p];
+    m = M[row];
+    v = V[row * 2 + p];
+}
+
+extern "C" __global__
+void batch_chisq(const float2* V, const float2* M, const float* W, const long long* a1, const long long* a2,
+                 const float2* P, const int* sidx, double* chi, long long nrow, int nant, int k)
+{
+    long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    double acc = 0.0;
+    int j = -1;
+    if (t < (long long)k * nrow * 2) {
+        int spw, p; long long r; float2 g1, g2, m, v;
+        resid(V, M, a1, a2, P, sidx, nrow, nant, t, j, spw, r, p, g1, g2, m, v);
+        float w = W[((long long)spw * nrow + r) * 2 + p];
+        if (w > 0.f) {
+            float z1r = m.x * g2.x + m.y * g2.y, z1i = m.y * g2.x - m.x * g2.y;   // M conj(g2)
+            float rr = g1.x * z1r - g1.y * z1i - v.x, ri = g1.x * z1i + g1.y * z1r - v.y;
+            acc = (double)(w * (rr * rr + ri * ri));
+        }
+    }
+    // rows of one request are contiguous in t; reduce per warp when the warp has one request
+    unsigned mask = 0xffffffffu;
+    int j0 = __shfl_sync(mask, j, 0);
+    bool same = __all_sync(mask, j == j0);
+    if (same) {
+        for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(mask, acc, o);
+        if ((threadIdx.x & 31) == 0 && j0 >= 0) atomicAdd(&chi[j0], acc);
+    } else if (j >= 0 && acc != 0.0) {
+        atomicAdd(&chi[j], acc);
+    }
+}
+
+extern "C" __global__
+void batch_gradhess(const float2* V, const float2* M, const float* W, const long long* a1, const long long* a2,
+                    const float2* P, const int* sidx, double* grad, double* hess, long long nrow, int nant, int k)
+{
+    long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (long long)k * nrow * 2) return;
+    int j, spw, p; long long r; float2 g1, g2, m, v;
+    resid(V, M, a1, a2, P, sidx, nrow, nant, t, j, spw, r, p, g1, g2, m, v);
+    long long row = (long long)spw * nrow + r;
+    float w = W[row * 2 + p];
+    if (w <= 0.f) return;
+    float d1r = m.x * g2.x + m.y * g2.y, d1i = m.y * g2.x - m.x * g2.y;   // dV/dg1 = M conj(g2)
+    float d2r = g1.x * m.x - g1.y * m.y, d2i = g1.x * m.y + g1.y * m.x;   // dV/dg2* = g1 M
+    float rr = g1.x * d1r - g1.y * d1i - v.x, ri = g1.x * d1i + g1.y * d1r - v.y;
+    long long i1 = ((long long)j * nant + a1[row]) * 2 + p, i2 = ((long long)j * nant + a2[row]) * 2 + p;
+    // grad1 += w R conj(d1); grad2 += w d2 conj(R)
+    atomicAdd(&grad[2 * i1], (double)(w * (rr * d1r + ri * d1i)));
+    atomicAdd(&grad[2 * i1 + 1], (double)(w * (ri * d1r - rr * d1i)));
+    atomicAdd(&hess[i1], (double)(w * (d1r * d1r + d1i * d1i)));
+    atomicAdd(&grad[2 * i2], (double)(w * (d2r * rr + d2i * ri)));
+    atomicAdd(&grad[2 * i2 + 1], (double)(w * (d2i * rr - d2r * ri)));
+    atomicAdd(&hess[i2], (double)(w * (d2r * d2r + d2i * d2i)));
+}
+
+extern "C" __global__
+void batch_coherent(const float2* V, const float2* M, const float* W, const long long* a1, const long long* a2,
+                    const long long* pair, const float2* P, const int* sidx, double* acc, long long nrow, int nant,
+                    int npair, int k)
+{
+    long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (long long)k * nrow * 2) return;
+    int j, spw, p; long long r; float2 g1, g2, m, v;
+    resid(V, M, a1, a2, P, sidx, nrow, nant, t, j, spw, r, p, g1, g2, m, v);
+    long long row = (long long)spw * nrow + r;
+    float w = W[row * 2 + p];
+    if (w <= 0.f) return;
+    float z1r = m.x * g2.x + m.y * g2.y, z1i = m.y * g2.x - m.x * g2.y;
+    float rr = g1.x * z1r - g1.y * z1i - v.x, ri = g1.x * z1i + g1.y * z1r - v.y;
+    long long q = (((long long)j * npair + pair[row]) * 2 + p) * 2;
+    atomicAdd(&acc[q], (double)(w * rr));
+    atomicAdd(&acc[q + 1], (double)(w * ri));
+}
+"""
 _kernels: Dict[str, object] = {}
+_batch_kernels: Dict[str, object] = {}
+
+
+def _batch_kernel(name: str):
+    if not _batch_kernels:
+        mod = _cp().RawModule(code=_BATCH_SRC)
+        for n in ("batch_chisq", "batch_gradhess", "batch_coherent"):
+            _batch_kernels[n] = mod.get_function(n)
+    return _batch_kernels[name]
 
 
 def _cp():
@@ -285,63 +383,49 @@ class GpuBackend:
 
 
 class _Batch:
-    """Device data of one channel for several SPWs (rows padded to a common length are not needed:
-    every subband has the same row structure).  V, W (nspw, nrow, 2), M (nspw, nrow)."""
+    """Device data of one channel for several SPWs, evaluated with fused kernels (_BATCH_SRC).
+
+    V, W (nspw, nrow, 2), M (nspw, nrow), a1, a2, pair (nspw, nrow); every subband has the same nrow."""
 
     def __init__(self, cp, V, M, W, a1, a2, pair, npair: int, nant: int):
         self.cp, self.V, self.M, self.W, self.a1, self.a2 = cp, V, M, W, a1, a2
         self.pair, self.npair, self.nant = pair, npair, nant
+        self.nrow = V.shape[1]
         self.nwt = cp.asnumpy((W > 0).sum(axis=(1, 2)))
 
-    def _resid(self, s, P):
-        cp = self.cp
-        k = cp.arange(len(s))[:, None]
-        a1, a2 = self.a1[s], self.a2[s]
-        g1 = P[k, a1]
-        g2c = cp.conj(P[k, a2])
-        M = self.M[s][:, :, None]
-        return a1, a2, g1, g2c, M, (g1 * M) * g2c - self.V[s]
+    def _launch(self, name, k, args):
+        n = k * self.nrow * 2
+        _batch_kernel(name)(((n + 255) // 256,), (256,), args)
 
     def chisq(self, s, P):
-        _, _, _, _, _, R = self._resid(s, P)
-        chi = self.cp.sum(self.W[s] * (R.real * R.real + R.imag * R.imag), axis=(1, 2), dtype=self.cp.float64)
-        return [(float(c), int(self.nwt[i])) for c, i in zip(self.cp.asnumpy(chi), s)]
-
-    def _bincount2(self, idx1, idx2, x1, x2, size):
         cp = self.cp
-        return (cp.bincount(idx1, weights=x1.ravel().astype(cp.float64), minlength=size)
-                + cp.bincount(idx2, weights=x2.ravel().astype(cp.float64), minlength=size))
+        sidx = cp.asarray(np.asarray(s, np.int32))
+        chi = cp.zeros(len(s), cp.float64)
+        self._launch("batch_chisq", len(s), (self.V, self.M, self.W, self.a1, self.a2, P, sidx, chi,
+                                             np.int64(self.nrow), np.int32(self.nant), np.int32(len(s))))
+        return [(float(c), int(self.nwt[i])) for c, i in zip(cp.asnumpy(chi), s)]
 
     def gradhess(self, s, P):
         cp = self.cp
-        a1, a2, g1, g2c, M, R = self._resid(s, P)
-        W = self.W[s]
-        d1 = M * g2c
-        d2 = g1 * M
-        t1 = W * (R * cp.conj(d1))
-        t2 = W * (d2 * cp.conj(R))
         k = len(s)
-        base = (cp.arange(k)[:, None, None] * self.nant) * 2 + cp.arange(2)[None, None, :]
-        i1 = (base + 2 * a1[:, :, None]).ravel()
-        i2 = (base + 2 * a2[:, :, None]).ravel()
-        size = k * self.nant * 2
-        grad = self._bincount2(i1, i2, t1.real, t2.real, size) + 1j * self._bincount2(i1, i2, t1.imag, t2.imag, size)
-        hess = self._bincount2(i1, i2, W * (d1.real ** 2 + d1.imag ** 2), W * (d2.real ** 2 + d2.imag ** 2), size)
-        grad = cp.asnumpy(grad.reshape(k, self.nant, 2))
-        hess = cp.asnumpy(hess.reshape(k, self.nant, 2))
-        return [(grad[j], hess[j]) for j in range(k)]
+        sidx = cp.asarray(np.asarray(s, np.int32))
+        grad = cp.zeros(k * self.nant * 2 * 2, cp.float64)
+        hess = cp.zeros(k * self.nant * 2, cp.float64)
+        self._launch("batch_gradhess", k, (self.V, self.M, self.W, self.a1, self.a2, P, sidx, grad, hess,
+                                           np.int64(self.nrow), np.int32(self.nant), np.int32(k)))
+        g = cp.asnumpy(grad).reshape(k, self.nant, 2, 2)
+        h = cp.asnumpy(hess).reshape(k, self.nant, 2)
+        return [(g[j, ..., 0] + 1j * g[j, ..., 1], h[j]) for j in range(k)]
 
     def coherent(self, s, P):
         cp = self.cp
-        _, _, _, _, _, R = self._resid(s, P)
-        WR = self.W[s] * R
         k = len(s)
-        idx = ((cp.arange(k)[:, None, None] * self.npair + self.pair[s][:, :, None]) * 2
-               + cp.arange(2)[None, None, :]).ravel()
-        size = k * self.npair * 2
-        re = cp.bincount(idx, weights=WR.real.ravel().astype(cp.float64), minlength=size)
-        im = cp.bincount(idx, weights=WR.imag.ravel().astype(cp.float64), minlength=size)
-        chi = (re * re + im * im).reshape(k, -1).sum(axis=1)
+        sidx = cp.asarray(np.asarray(s, np.int32))
+        acc = cp.zeros(k * self.npair * 2 * 2, cp.float64)
+        self._launch("batch_coherent", k, (self.V, self.M, self.W, self.a1, self.a2, self.pair, P, sidx, acc,
+                                           np.int64(self.nrow), np.int32(self.nant), np.int32(self.npair),
+                                           np.int32(k)))
+        chi = (acc.reshape(k, -1) ** 2).sum(axis=1)
         return [float(c) for c in cp.asnumpy(chi)]
 
 
@@ -417,7 +501,7 @@ def solve_spws_casa(subbands, sources, nant: int, refant: int, minblperant: int 
             for kind in ("chisq", "gradhess", "coherent"):
                 s = [i for i, (k, _) in pending.items() if k == kind]
                 if s:
-                    P = cp.asarray(np.stack([pending[i][1] for i in s]))
+                    P = cp.asarray(np.ascontiguousarray(np.stack([pending[i][1] for i in s]), np.complex64))
                     for i, r in zip(s, getattr(batch, kind)(s, P)):
                         replies[i] = r
             nxt = {}

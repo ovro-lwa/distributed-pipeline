@@ -19,6 +19,8 @@ from typing import Dict, List, Sequence
 
 import numpy as np
 
+from . import solvedata
+
 log = logging.getLogger(__name__)
 _NAME = re.compile(r"(\d{8})_(\d{6})_(\d+)MHz(?:|_averaged)\.ms$")
 
@@ -98,13 +100,14 @@ def read_antenna_positions(ms: str) -> np.ndarray:
     return out
 
 
-SOLVE_INPUT_ARRAYS = ("vis", "flag", "weight", "uvw", "antenna1", "antenna2", "time", "time_centroid")
+SOLVE_INPUT_ARRAYS = ("vis", "w", "uvw", "antenna1", "antenna2", "time", "time_centroid")
 
 
 def export_solve_inputs(ms: str, out_dir: str) -> str:
     """Write the bandpass solve inputs of a subband MS as .npy files (cross-correlations, XX/YY).
 
-    vis and flag are stored channel-major, (nchan, nrow, 2), the layout the GPU solver uses.
+    vis (complex64) and the solve weights w (float32: WEIGHT, 0 where flagged) are stored channel-major,
+    (nchan, nrow, 2), the layout the GPU solver uses; flagged visibilities are zeroed.
 
     Done by the preparation worker right after flagging, so the solver (another process, possibly on
     the GPU) memory-maps them instead of reading the MS again.  Returns out_dir."""
@@ -112,25 +115,31 @@ def export_solve_inputs(ms: str, out_dir: str) -> str:
     from casacore.tables import table
     os.makedirs(out_dir, exist_ok=True)
     t = table(ms, ack=False)
-    cross = t.query("ANTENNA1 != ANTENNA2")
+    a1, a2 = t.getcol("ANTENNA1"), t.getcol("ANTENNA2")
+    rows = np.nonzero(a1 != a2)[0]
+    nchan = t.getcell("FLAG", 0).shape[0]
+    hands = ([0, 0], [nchan - 1, 3], [1, 3])          # XX and YY only (correlation stride 3)
+    flag = t.getcolslice("FLAG", *hands)[rows].transpose(1, 0, 2)
+    weight = t.getcol("WEIGHT")[rows][:, (0, 3)].astype(np.float32)
+    w = np.where(flag, np.float32(0), weight[None, :, :]).astype(np.float32)
+    vis = t.getcolslice("DATA", *hands)[rows].transpose(1, 0, 2)
     arrays = {
-        "vis": cross.getcol("DATA")[:, :, (0, 3)],
-        "flag": cross.getcol("FLAG")[:, :, (0, 3)],
-        "weight": cross.getcol("WEIGHT")[:, (0, 3)].astype(np.float32),
-        "uvw": cross.getcol("UVW"),
-        "antenna1": cross.getcol("ANTENNA1").astype(np.int64),
-        "antenna2": cross.getcol("ANTENNA2").astype(np.int64),
-        "time": cross.getcol("TIME"),
-        "time_centroid": cross.getcol("TIME_CENTROID"),
+        "vis": np.where(w > 0, vis, 0).astype(np.complex64),
+        "w": w,
+        "uvw": t.getcol("UVW")[rows],
+        "antenna1": a1[rows].astype(np.int64),
+        "antenna2": a2[rows].astype(np.int64),
+        "time": t.getcol("TIME")[rows],
+        "time_centroid": t.getcol("TIME_CENTROID")[rows],
     }
-    cross.close()
     t.close()
     for k, v in arrays.items():
         np.save(os.path.join(out_dir, f"{k}.npy"), np.ascontiguousarray(v))
     meta = subband_metadata(ms)
     with open(os.path.join(out_dir, "meta.json"), "w") as f:
         json.dump({"freqs": meta["freqs"].tolist(), "ref_freq": meta["ref_freq"],
-                   "phase_dir": read_phase_centre(ms).tolist()}, f)
+                   "phase_dir": read_phase_centre(ms).tolist(),
+                   "solution_time": solvedata.solution_time(arrays["w"], arrays["time"], arrays["time_centroid"])}, f)
     return out_dir
 
 
@@ -143,4 +152,5 @@ def load_solve_inputs(in_dir: str) -> Dict[str, np.ndarray]:
     out["freqs"] = np.asarray(meta["freqs"])
     out["ref_freq"] = float(meta["ref_freq"])
     out["phase_dir"] = np.asarray(meta["phase_dir"])
+    out["solution_time"] = float(meta["solution_time"])
     return out

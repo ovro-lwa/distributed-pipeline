@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
@@ -52,7 +53,7 @@ class Options:
     write_calibrated_ms: bool = False             # also write <subband>_cal.ms (DATA calibrated)
     solver: str = "gpu"                           # "gpu" (gpu_worker, converged) or "cpu" (CASA iteration replica)
     gpu_python: str = sys.executable              # Python with CuPy for the GPU solver
-    gpu_device: str = "0"                         # CUDA_VISIBLE_DEVICES for the GPU solver
+    gpu_device: str = "0"                         # GPU(s) for the solver, e.g. "0,1" (one worker per GPU)
     gpu_workers: int = 1                          # concurrent GPU solver processes
     gpu_mode: str = "casa"                        # "casa": CASA's iteration scheme; "converged": StefCal minimum
     skip_delay: bool = False
@@ -169,30 +170,50 @@ def bandpass_flagging(ctx: Dict, bp_path: str) -> Optional[str]:
         bpc.PLOTTING_AVAILABLE = saved
 
 
-def bandpass_plots(bp_path: str, flagged_path: str, ctx: Dict) -> None:
-    """The plots run_bandpass_flagging makes (flag summary PNG, per-antenna PDF and PNGs), same code."""
+def _antenna_pages(args) -> str:
+    """Per-antenna bandpass plots (production generate_per_antenna_bpplots_pdf) for a subset of antennas."""
+    bp_path, flagged_path, idx, pdf, png_dir = args
     bpc = production.module("bandpass_calibration")
     gains, flags0, freqs, ants = bpc.load_bandpass_data(bp_path)
     _, flags1, _, _ = bpc.load_bandpass_data(flagged_path)
-    bpc.summarize_and_plot_flags(flagged_path, flags0, flags1, freqs, ants, ctx)
+    sub = [ants[i] for i in idx]
+    bpc.generate_per_antenna_bpplots_pdf(gains[:, idx], flags0[:, idx], flags1[:, idx], freqs, sub,
+                                         pdf_output_path=pdf, png_output_dir=png_dir)
+    return pdf
+
+
+def bandpass_plots(bp_path: str, flagged_path: str, ctx: Dict, nproc: int = 12) -> None:
+    """The plots run_bandpass_flagging makes (flag summary PNG, per-antenna PDF and PNGs), with the
+    production plotting functions; the per-antenna pages are drawn in parallel and joined with pdfunite."""
+    bpc = production.module("bandpass_calibration")
+    gains, flags0, freqs, ants = bpc.load_bandpass_data(bp_path)
+    _, flags1, _, _ = bpc.load_bandpass_data(flagged_path)
     pdf = os.path.join(ctx["ood_dir"], f"bp_solutions_per_antenna_{ctx.get('time_identifier', 'unknown')}.pdf")
-    bpc.generate_per_antenna_bpplots_pdf(gains, flags0, flags1, freqs, ants, pdf_output_path=pdf,
-                                         png_output_dir=ctx["web_bp_dir"])
+    chunks = [list(c) for c in np.array_split(np.arange(len(ants)), nproc) if len(c)]
+    parts = [f"{pdf}.part{i:02d}" for i in range(len(chunks))]
+    with _pool(len(chunks)) as p:
+        res = p.map_async(_antenna_pages, [(bp_path, flagged_path, c, part, ctx["web_bp_dir"])
+                                           for c, part in zip(chunks, parts)])
+        bpc.summarize_and_plot_flags(flagged_path, flags0, flags1, freqs, ants, ctx)
+        res.get()
+    subprocess.run(["pdfunite", *parts, pdf], check=True)
+    for part in parts:
+        os.remove(part)
 
 
 def solve_on_gpu(ms_list: Sequence[str], solve_dirs: Sequence[str], sources: Sequence[model.PointSource],
                  uvrange: str, nant: int, refant: int, minsnr: float, scratch: str, opts: Options) -> List[Dict]:
-    """Run opts.gpu_workers gpu_worker processes (GPU environment) on interleaved subsets of the subbands.
-
-    The CASA-scheme solve is bound by per-channel Python control flow, so several worker processes on
-    one GPU overlap well.  Returns per-subband results like solve_subband, in subband order."""
-    n = max(1, min(opts.gpu_workers, len(solve_dirs)))
+    """Run gpu_worker processes (GPU environment) on interleaved subsets of the subbands, one per device of
+    opts.gpu_device ("0" or "0,1") or opts.gpu_workers if larger.  Returns per-subband results like
+    solve_subband, in subband order."""
+    devices = [d.strip() for d in str(opts.gpu_device).split(",") if d.strip()]
+    n = max(1, min(max(opts.gpu_workers, len(devices)), len(solve_dirs)))
     src = [{"name": s.name, "ra": s.ra, "dec": s.dec, "freqs_hz": s.freqs_hz.tolist(), "flux_jy": s.flux_jy.tolist(),
             "frame": s.frame} for s in sources]
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES=opts.gpu_device,
-               PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), **WORKER_ENV)
     procs = []
     for k in range(n):
+        env = dict(os.environ, CUDA_VISIBLE_DEVICES=devices[k % len(devices)],
+                   PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), **WORKER_ENV)
         idx = list(range(k, len(solve_dirs), n))
         req = {"inputs": [solve_dirs[i] for i in idx], "uvrange": uvrange, "mode": opts.gpu_mode, "nant": nant,
                "refant": refant, "minblperant": 4, "minsnr": minsnr, "sources": src,
@@ -364,15 +385,21 @@ def run(opts: Options) -> Dict:
         ctx["calibrated_data"] = cal_data
         tim["3c_applycal"] = time.time() - t0
 
-        if not opts.skip_delay:
-            t0 = time.time()
-            delay_step(ctx, sources, ms_list, nant)
-            tim["4_delay"] = time.time() - t0
-        if not opts.skip_imaging:
-            t0 = time.time()
-            if not imaging_step(ctx, cal_data, ms_list[0], opts):
+        # delay (CPU, MS reads) and imaging (GPU subprocesses) are independent: run them concurrently
+        def timed(name, fn, *args):
+            t = time.time()
+            r = fn(*args)
+            tim[name] = time.time() - t
+            return r
+
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            fut_delay = None if opts.skip_delay else ex.submit(timed, "4_delay", delay_step, ctx, sources, ms_list, nant)
+            fut_img = None if opts.skip_imaging else ex.submit(timed, "5_imaging", imaging_step, ctx, cal_data,
+                                                                ms_list[0], opts)
+            if fut_delay is not None:
+                fut_delay.result()
+            if fut_img is not None and not fut_img.result():
                 log.warning("Imaging step failed, but calibration tables may still be valid.")
-            tim["5_imaging"] = time.time() - t0
         if plotter is not None:
             tw = time.time()
             plotter.join()
