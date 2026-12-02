@@ -27,8 +27,15 @@ def test_linear_interpolation_fills_flagged_channels():
     fl = np.zeros((1, 3, 2), bool)
     fl[0, 1, :] = True
     f = np.array([1.0, 2.0, 3.0])
-    J, bad = applycal.jones_at(cp, fl, f, f, "linear")
+    J, bad = applycal.jones_at(cp, fl, f, f)
     np.testing.assert_allclose(np.abs(J[0, :, 0]), [1, 2, 3], rtol=1e-6)
     assert not bad.any()
-    J, bad = applycal.jones_at(cp, fl, f, f, "exact")
-    assert bad[0, 1].all() and not bad[0, 0].any()
+
+
+def test_fully_flagged_antenna_pol_flags_data():
+    cp = np.ones((2, 3, 2), np.complex64)
+    fl = np.zeros((2, 3, 2), bool)
+    fl[1, :, 1] = True
+    f = np.array([1.0, 2.0, 3.0])
+    _, bad = applycal.jones_at(cp, fl, f, f)
+    assert bad[1, :, 1].all() and bad.sum() == 3

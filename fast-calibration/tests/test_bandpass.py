@@ -19,7 +19,7 @@ def _synthetic(nant=24, nchan=6, noise=0.01, seed=1, flagged_ant=None):
 
 def test_recovers_gains_up_to_refant_phase():
     g, V, M, W, a1, a2 = _synthetic()
-    sol = bandpass.solve_spw(V, M, W, a1, a2, nant=g.shape[0], refant=3)
+    sol = bandpass.solve_spw(V, M, W, a1, a2, chunk=np.zeros(a1.size, int), nant=g.shape[0], refant=3)
     assert not sol["flag"].any()
     xyz = np.random.default_rng(0).normal(size=(g.shape[0], 3))
     cp, used = bandpass.apply_refant(sol["cparam"], sol["flag"], xyz, refant=3)
@@ -32,7 +32,7 @@ def test_recovers_gains_up_to_refant_phase():
 
 def test_errors_and_snr_consistent():
     g, V, M, W, a1, a2 = _synthetic(noise=0.05)
-    sol = bandpass.solve_spw(V, M, W, a1, a2, nant=g.shape[0], refant=0)
+    sol = bandpass.solve_spw(V, M, W, a1, a2, chunk=np.zeros(a1.size, int), nant=g.shape[0], refant=0)
     ok = ~sol["flag"]
     np.testing.assert_allclose(sol["snr"][ok], np.abs(sol["cparam"][ok]) / sol["paramerr"][ok], rtol=1e-5)
     assert (sol["paramerr"][ok] > 0).all()
@@ -40,7 +40,7 @@ def test_errors_and_snr_consistent():
 
 def test_flagged_antenna_gets_unit_gain_and_flag():
     g, V, M, W, a1, a2 = _synthetic(flagged_ant=5)
-    sol = bandpass.solve_spw(V, M, W, a1, a2, nant=g.shape[0], refant=0)
+    sol = bandpass.solve_spw(V, M, W, a1, a2, chunk=np.zeros(a1.size, int), nant=g.shape[0], refant=0)
     assert sol["flag"][5].all()
     np.testing.assert_allclose(sol["cparam"][5], 1.0)
     assert not sol["flag"][np.arange(g.shape[0]) != 5].any()
@@ -48,14 +48,14 @@ def test_flagged_antenna_gets_unit_gain_and_flag():
 
 def test_snr_threshold_flags_noisy_solutions():
     g, V, M, W, a1, a2 = _synthetic(noise=50.0)
-    sol = bandpass.solve_spw(V, M, W, a1, a2, nant=g.shape[0], refant=0, minsnr=3.0)
+    sol = bandpass.solve_spw(V, M, W, a1, a2, chunk=np.zeros(a1.size, int), nant=g.shape[0], refant=0, minsnr=3.0)
     assert np.all(sol["snr"][~sol["flag"]] > 3.0)
     assert sol["flag"].any()
 
 
 def test_refant_fallback_when_refant_flagged():
     g, V, M, W, a1, a2 = _synthetic(flagged_ant=2)
-    sol = bandpass.solve_spw(V, M, W, a1, a2, nant=g.shape[0], refant=2)
+    sol = bandpass.solve_spw(V, M, W, a1, a2, chunk=np.zeros(a1.size, int), nant=g.shape[0], refant=2)
     xyz = np.zeros((g.shape[0], 3))
     xyz[:, 0] = np.arange(g.shape[0])
     _, used = bandpass.apply_refant(sol["cparam"], sol["flag"], xyz, refant=2)
@@ -69,5 +69,32 @@ def test_minblperant(nbl_keep):
     sel = (a1 == 7) | (a2 == 7)
     drop = np.where(sel)[0][nbl_keep:]
     W[drop] = 0
-    sol = bandpass.solve_spw(V, M, W, a1, a2, nant=8, refant=0, minblperant=4)
+    sol = bandpass.solve_spw(V, M, W, a1, a2, chunk=np.zeros(a1.size, int), nant=8, refant=0, minblperant=4)
     assert sol["flag"][7].all()
+
+
+def test_integrations_are_summed_not_averaged():
+    """Two integrations with different model phases: solving them jointly recovers the gains."""
+    g, V1, M1, W, a1, a2 = _synthetic(seed=4, noise=0.001)
+    rng = np.random.default_rng(9)
+    M2 = (M1 * np.exp(1j * rng.uniform(-3, 3, M1.shape[:2]))[:, :, None]).astype(np.complex64)
+    V2 = (g[a1] * M2 * np.conj(g[a2])).astype(np.complex64)
+    V = np.concatenate([V1, V2])
+    M = np.concatenate([M1, M2])
+    sol = bandpass.solve_spw(V, M, np.concatenate([W, W]), np.r_[a1, a1], np.r_[a2, a2],
+                             chunk=np.r_[np.zeros(a1.size, int), np.ones(a1.size, int)], nant=g.shape[0], refant=0)
+    cp, _ = bandpass.apply_refant(sol["cparam"], sol["flag"], np.zeros((g.shape[0], 3)), 0)
+    ref = g[0] / np.abs(g[0])
+    np.testing.assert_allclose(cp, g / ref[None], atol=2e-2)
+
+
+def test_errors_do_not_average_down_for_identical_integrations():
+    """CASA behaviour: duplicating an integration leaves PARAMERR unchanged (coherent chi2)."""
+    g, V, M, W, a1, a2 = _synthetic(noise=0.05)
+    one = bandpass.solve_spw(V, M, W, a1, a2, chunk=np.zeros(a1.size, int), nant=g.shape[0], refant=0)
+    two = bandpass.solve_spw(np.concatenate([V, V]), np.concatenate([M, M]), np.concatenate([W, W]),
+                             np.r_[a1, a1], np.r_[a2, a2], chunk=np.r_[np.zeros(a1.size, int), np.ones(a1.size, int)],
+                             nant=g.shape[0], refant=0)
+    ok = ~one["flag"] & ~two["flag"]
+    # equal up to the nDOF term 2(n - npar) vs 2(2n - npar), 2 % for this small array
+    np.testing.assert_allclose(two["paramerr"][ok], one["paramerr"][ok], rtol=3e-2)

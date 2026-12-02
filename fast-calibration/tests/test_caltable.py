@@ -17,7 +17,7 @@ def _template_ms(path, nant=4, nchan=3, nspw=2):
     a.putcol("NAME", [f"LWA{i:03d}" for i in range(nant)])
     a.putcol("POSITION", np.arange(nant * 3, dtype=float).reshape(nant, 3))
     a.close()
-    for sub in ("FIELD", "OBSERVATION"):
+    for sub in ("FIELD", "OBSERVATION", "HISTORY"):
         s = casacore_tables.table(os.path.join(path, sub), readonly=False, ack=False)
         s.addrows(1)
         s.close()
@@ -59,3 +59,5 @@ def test_bandpass_table_round_trip(tmp_path):
     assert t.info()["subType"] == "B Jones"
     assert set(t.getcol("ANTENNA2")) == {2}
     np.testing.assert_allclose(back["chan_freq"][1], 1e6 * (10 + np.arange(3)))
+    assert casacore_tables.table(os.path.join(path, "HISTORY"), ack=False).nrows() == 0
+    assert casacore_tables.table(os.path.join(path, "ANTENNA"), ack=False).colnames() == caltable.SUBTABLE_COLUMNS["ANTENNA"]

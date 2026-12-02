@@ -57,40 +57,56 @@ with the MS metadata served from the subband MSs) + numpy prediction.
 (Vir A in model: '<185lambda'), solint='inf', combine='obs,scan,field', minsnr=3, gaintable=[])`,
 defaults: solnorm=False, minblperant=4, refantmode='flex', fillgaps=0, parang=False.
 
-* Selection: autocorrelations excluded.  The lambda uvrange does not remove rows (CASA log: only the
-  autocorrelation rows are dropped); see "Open points" for how it acts.
-* Time averaging before the solve (Calibrater::genericGatherAndSolve -> CalSolVi2Organizer::addTimeAve,
-  AveragingTvi2 with AverageCorrected|CorrectedFlagWeightAvgFromWEIGHT|AverageModel): per baseline,
-  SPW, correlation and channel, the unflagged samples of the whole interval are averaged with weights
-  from WEIGHT (here 1); the model is averaged with the same weights; output weight = sum of weights;
-  an element is flagged only if all its samples are.
+* Selection: autocorrelations excluded.  uvrange is a CASA MSSelection list whose comma-separated
+  ranges are OR-ed (wavelengths via the SPW REF_FREQUENCY, row-wise): '>5lambda,<350lambda' (and the
+  Vir A form '>5lambda,<185lambda') therefore select every row - CASA log "By selection 5591520 rows
+  are reduced to 5559840" (= the 90 x 352 autocorrelations).  The intended cut would be
+  '5~350lambda'.  This production behaviour (probably unintended) is reproduced deliberately
+  (`selection.py`).
+* No averaging across integrations: Calibrater::genericGatherAndSolve gathers one solution interval
+  per SPW (combine='obs,scan,field') from several VI2 chunks; after concat every 10-s integration
+  has its own OBSERVATION_ID/SCAN_NUMBER, i.e. is its own chunk and SolveDataBuffer.  The
+  time-averaging layer (AveragingTvi2) averages only within a chunk, so chi2, gradient and Hessian
+  sum over the 6 integrations separately (verified: the solution with time-averaged data differs
+  from CASA by up to ~1 sigma, the per-integration one agrees to 1e-3 sigma).
 * One solution per SPW (15 intervals), solved channel by channel (B: freqDepPar), parallel hands only
   (SolveDataBuffer::enforceSolveWeights phandonly=true: cross-hand weights 0).
-* Initial guess (GJones::guessPar, once per SPW): last channel; baselines to the refant (or the first
+* Initial guess (GJones::guessPar, once per SPW): first SolveDataBuffer (first integration), last
+  channel; baselines to the refant (or the first
   antenna with data); g_j = conj(V_ref,j) or V_i,ref divided by sqrt(mean |V|), refant = sqrt(mean |V|),
   zero entries set to that value.  Channels are solved from the last to the first, each starting
   from the previous channel's solution (solveCPar is not reset).
-* Per channel (SolvableVisCal::verifyConstraints): antennas with fewer than 4 baselines of positive
-  weight are removed iteratively; their gains are reset to 1 and flagged.
+* Per channel (SolvableVisCal::verifyConstraints): antennas with fewer than 4 baselines (antenna
+  pairs with positive summed weight over the integrations) are removed iteratively; their gains are
+  reset to 1 and flagged.
 * Solver (VisCalSolver2::solve): R = g_i M conj(g_j) - V; gradient and diagonal Hessian per parameter,
   step = -grad/hess/2; optStepSize2 parabolic line search; chi2 = sum w |R|^2; converged after more than
   5 iterations with chi2 change < 10 % (any decrease counts); maxIter 50 -> "no good solution".
   Single precision for parameters and residuals, double for the sums.
 * Errors (getErrors): nDOF = max(2 (nWt - nParOK), 1), k2 = chi2/nDOF, err = 1/sqrt(hess/k2/2) at the
-  final parameters; SNR = |g|/err (9999999 if err = 0); flagged if SNR <= minsnr.  A channel whose
+  final parameters.  Empirically CASA's PARAMERR for a multi-integration interval behave as if chi2
+  were sum_baseline |sum_integration w R|^2: duplicating an integration as a second chunk leaves
+  CASA's PARAMERR unchanged (a plain chi2 would give 1/sqrt(2)), and with this chi2 the fast errors
+  match CASA's to 0.2-1 % (median; plain chi2: 2.0-2.3x smaller) with SNR flags differing in 4 of
+  270336 solutions (2 SPWs of the 2026-12-02 01:40 data).  The mechanism in the CASA code was not
+  identified; SNR = |g|/err (9999999 if err = 0); flagged if SNR <= minsnr.  A channel whose
   solve fails keeps the previous channel's PARAMERR and SNR (CASA does not reset them).
 * Refant (SolvableVisJones::applyRefAnt, flex): per SPW, the first of [refant, refant, antennas by
   distance from the refant] that has unflagged solutions in every polarisation; all gains divided by
   its unit-amplitude gain per channel and polarisation (flagged/zero refant channels: divisor 1).
 * Table (NewCalTable, VisCal 'B Jones', ParType Complex): one row per SPW and antenna, TIME = solution
-  time, INTERVAL 0, FIELD_ID 0, SCAN_NUMBER 1, OBSERVATION_ID 0, ANTENNA2 = refant, CPARAM/PARAMERR/
+  time (SDBList::aggregateTimeCentroid: TIME_CENTROID weighted by the rows' summed weights; rows with
+  more than half of the channels flagged contribute TIME), INTERVAL 0, FIELD_ID 0, SCAN_NUMBER 1, OBSERVATION_ID 0, ANTENNA2 = refant, CPARAM/PARAMERR/
   SNR/FLAG (nchan, 2), WEIGHT empty; subtables OBSERVATION, ANTENNA, FIELD, SPECTRAL_WINDOW (15 rows),
   HISTORY (empty).
 * `.B.flagged`: `run_bandpass_flagging` (normalisation 40-55 MHz, scatter channels x7, template
   median filter 51, deviation 7 sigma, antenna gain outliers 7 sigma, iterative 3 sigma x15, channel
   quorum 50 %) - reused unchanged.
 * `applycal(gaintable=[.B.flagged], interp=['nearest'], calwt=False, flagbackup=True)` ->
-  CORRECTED_DATA = V / (g_ip conj(g_jq)); flags added where solutions are unusable.
+  CORRECTED_DATA = V / (g_ip conj(g_jq)).  'nearest' is the time interpolation; in frequency CASA's
+  default 'linear' fills flagged solution channels by amplitude/phase interpolation, so data are
+  flagged only for antenna-polarisations without any unflagged solution (verified: identical flags,
+  |dV|/|V| 1e-7 on 2026-12-02 data).
 
 Fast pipeline: the averaging and solver replicate the above per SPW in numpy (15 SPWs in parallel),
 the table is written with casacore, `.B.flagged` by the production function, applycal in numpy into
@@ -107,8 +123,9 @@ chgcentre to Cyg A / Cas A / zenith, WSClean (spectrum 512^2 Briggs 1 joined cha
 with intervals-out 6, 3 full-sky 4096^2 Briggs 0 bands), only SPWs with unflagged data; QA (imstat/
 imfit spectra, scintillation, offsets, 3-colour image, PDF).
 
-## Open points (to be settled against CASA on the 2026-12-02 data)
+## Not reproduced exactly
 
-* How the lambda uvrange enters the solve (no rows are removed; per-channel selection vs none).
-* applycal frequency handling of flagged solution channels with interp=['nearest'].
-* Solution TIME per SPW (CASA: data-weighted time; differs between SPWs by ~0.04 s).
+* The B solution TIME can differ from CASA's by a few ms (row-weight details); it is not used by
+  applycal (single solution, nearest).
+* Subtable contents differ where CASA concat merges metadata: FIELD and OBSERVATION have one row (the
+  first integration's) instead of one per input file.

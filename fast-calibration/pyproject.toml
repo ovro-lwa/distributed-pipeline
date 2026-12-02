@@ -15,6 +15,7 @@ dependencies = [
     "h5py",
     "matplotlib",
     "tqdm",
+    "numba>=0.55",
     # CASA 6.5 modular (casatools, casatasks) is required by the production modules reused here
     # (component lists, imstat/imfit in QA); it is provided by the py38_orca_nkosogor environment.
 ]

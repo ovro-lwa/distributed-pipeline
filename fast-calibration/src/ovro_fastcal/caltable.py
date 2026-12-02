@@ -62,27 +62,29 @@ def _main_desc(partype: str):
 
 
 def _copy_subtable(src: str, dest: str, columns: Sequence[str], keep_rows: bool = True) -> None:
-    from casacore.tables import table
-    t = table(src, ack=False)
-    t.copy(dest, deep=True, valuecopy=True).close()
-    t.close()
-    d = table(dest, readonly=False, ack=False)
-    extra = [c for c in d.colnames() if c not in columns]
-    if extra:
-        d.removecols(extra)
-    if not keep_rows and d.nrows():
-        d.removerows(list(range(d.nrows())))
+    """New table `dest` with `columns` of `src` in that order (CASA's layout) and, if keep_rows, its rows."""
+    from casacore.tables import makecoldesc, maketabdesc, table
+    s = table(src, ack=False)
+    cols = [c for c in columns if c in s.colnames()]
+    desc = maketabdesc([makecoldesc(c, s.getcoldesc(c)) for c in cols])
+    nrow = s.nrows() if keep_rows else 0
+    d = table(dest, desc, nrow=nrow, readonly=False, ack=False)
+    for k, v in s.getkeywords().items():
+        d.putkeyword(k, v)
+    if nrow:
+        for c in cols:
+            if s.iscelldefined(c, 0):
+                d.putcol(c, s.getcol(c))
     d.close()
+    s.close()
 
 
 def _write_spw_subtable(spw_tables: Sequence[str], dest: str) -> None:
     """SPECTRAL_WINDOW with one row per input (one per SPW id, in order)."""
     from casacore.tables import table
-    _copy_subtable(spw_tables[0], dest, SPW_COLUMNS)
+    _copy_subtable(spw_tables[0], dest, SPW_COLUMNS, keep_rows=False)
     d = table(dest, readonly=False, ack=False)
-    if d.nrows() > 1:
-        d.removerows(list(range(1, d.nrows())))
-    for src in spw_tables[1:]:
+    for src in spw_tables:
         s = table(src, ack=False)
         row = d.nrows()
         d.addrows(1)

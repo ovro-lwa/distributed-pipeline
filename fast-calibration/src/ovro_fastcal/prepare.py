@@ -67,7 +67,8 @@ def read_visibilities(ms: str) -> Dict[str, np.ndarray]:
     """Columns needed by the solve, plus the phase centre (after chgcentre)."""
     from casacore.tables import table
     t = table(ms, ack=False)
-    out = {c.lower(): t.getcol(c) for c in ("ANTENNA1", "ANTENNA2", "TIME", "UVW", "FLAG", "WEIGHT", "DATA")}
+    out = {c.lower(): t.getcol(c) for c in ("ANTENNA1", "ANTENNA2", "TIME", "TIME_CENTROID", "UVW", "FLAG",
+                                         "WEIGHT", "DATA")}
     t.close()
     out.update(subband_metadata(ms))
     f = table(os.path.join(ms, "FIELD"), ack=False)
@@ -76,4 +77,13 @@ def read_visibilities(ms: str) -> Dict[str, np.ndarray]:
     a = table(os.path.join(ms, "ANTENNA"), ack=False)
     out["ant_xyz"] = a.getcol("POSITION")
     a.close()
+    return out
+
+
+def read_phase_centre(ms: str) -> np.ndarray:
+    """(ra, dec) [rad] of FIELD 0 PHASE_DIR."""
+    from casacore.tables import table
+    f = table(os.path.join(ms, "FIELD"), ack=False)
+    out = f.getcol("PHASE_DIR")[0, 0]
+    f.close()
     return out

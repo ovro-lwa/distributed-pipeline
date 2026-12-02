@@ -1,18 +1,23 @@
 """Replica of CASA 6.5 `bandpass(bandtype='B', solint='inf', combine=...)` for one SPW.
 
 Follows casatools/src/code/synthesis/MeasurementComponents (CASA 6.5.5):
-  * Calibrater::genericGatherAndSolve: one solution interval per SPW; data time-averaged first
-    (AveragingTvi2, weights from WEIGHT; flagged samples skipped; model averaged with the same
-    weights) -> inputs of solve_spw are those averages and the summed weights.
+  * Calibrater::genericGatherAndSolve: one solution interval per SPW made of one SolveDataBuffer per
+    integration (see solvedata.py); chi2, gradient and Hessian sum over all of them.
   * SolveDataBuffer::enforceSolveWeights(phandonly=True): cross-hand weights 0, flagged weights 0.
-  * GJones::guessPar(SDBList): initial guess from the LAST channel's refant baselines, once per
-    SPW; the channels are then solved from last to first, each starting from the previous
+  * GJones::guessPar(SDBList): initial guess from the first SolveDataBuffer (first integration),
+    LAST channel, refant baselines, once per SPW; the channels are then solved from last to first, each starting from the previous
     channel's solution (warm start; solveCPar is not reset between channels).
   * SolvableVisCal::verifyConstraints: per channel, antennas with < minblperant baselines
-    (weight > 0) removed iteratively; their parameters reset to 1 and flagged.
+    (antenna pairs with summed weight > 0 over all integrations) removed iteratively; their
+    parameters reset to 1 and flagged.
   * VisCalSolver2::solve: diagonal-Hessian gradient steps (lmfact = 2) + optStepSize2 parabolic
     line search; converged() after > 5 "small" chi2 changes; maxIter 50 -> not good.
-  * getErrors: nDOF = max(2 (nWt - nParOK), 1), k2 = chi2/nDOF, err = 1/sqrt(hess/k2/2).
+  * getErrors: nDOF = max(2 (nWt - nParOK), 1), k2 = chi2/nDOF, err = 1/sqrt(hess/k2/2), with one
+    empirical difference: for a multi-integration interval CASA's errors behave as if chi2 were
+    sum_baseline |sum_integration w R|^2 (residuals added coherently in time).  Evidence: an
+    integration duplicated as a second chunk leaves CASA's PARAMERR unchanged, and with this chi2
+    the fast PARAMERR match CASA's to 0.2-1 % (median) on 2026-12-02 data, SNR flags differing in
+    4 of 270336 solutions (the plain chi2 gives errors 2-2.3x smaller).
   * formSolveSNR / applySNRThreshold: SNR = |g|/err (9999999 if err == 0); OK &= SNR > minsnr.
   * keep1: CPARAM/FLAG/PARAMERR/SNR stored per channel; PARAMERR and SNR are NOT reset for a
     channel whose solve fails (they keep the previous channel's values, as in CASA).
@@ -25,6 +30,7 @@ from __future__ import annotations
 
 from typing import Dict, Tuple
 
+import numba
 import numpy as np
 
 DBL_MAX = np.finfo(np.float64).max
@@ -32,48 +38,77 @@ FLT_EPSILON = np.finfo(np.float32).eps
 
 
 class _Chan:
-    """Data of one channel: rows (baselines) x 2 parallel-hand correlations."""
+    """Data of one channel: rows (baseline x integration) x 2 parallel-hand correlations."""
 
-    def __init__(self, V, M, W, a1, a2):
-        self.V = V          # (nbl, 2) complex64, zero where flagged
-        self.M = M          # (nbl, 2) complex64
-        self.W = W          # (nbl, 2) float32, 0 where flagged / not used
+    def __init__(self, V, M, W, a1, a2, pair, npair):
+        self.V = V          # (nrow, 2) complex64, zero where flagged
+        self.M = M          # (nrow, 2) complex64
+        self.W = W          # (nrow, 2) float32, 0 where flagged / not used
         self.a1 = a1
         self.a2 = a2
+        self.pair = pair
+        self.npair = npair
 
 
-def _residual(par: np.ndarray, c: _Chan):
-    """R = J1 M J2^H - V for the diagonal parallel hands; par (nant, 2) complex64."""
-    g1 = par[c.a1]
-    g2c = np.conj(par[c.a2])
-    R = (g1 * c.M) * g2c - c.V
-    return R, g1, g2c
+@numba.njit(cache=True)
+def _chisq_kernel(par, V, M, W, a1, a2):
+    """chi2 = sum w |g1 M conj(g2) - V|^2 (VisCalSolver2::chiSquare2) and the number of weighted samples."""
+    chi = 0.0
+    nwt = 0
+    for i in range(V.shape[0]):
+        for p in range(2):
+            w = W[i, p]
+            if w > 0:
+                r = (par[a1[i], p] * M[i, p]) * np.conj(par[a2[i], p]) - V[i, p]
+                chi += np.float64(w * (r.real * r.real + r.imag * r.imag))
+                nwt += 1
+    return chi, nwt
 
 
-def _chisq(R: np.ndarray, W: np.ndarray) -> Tuple[float, int]:
-    m = W > 0
-    chi = np.sum((W * (R.real * R.real + R.imag * R.imag))[m], dtype=np.float64)
-    return float(chi), int(np.count_nonzero(m))
-
-
-def _gradhess(R, g1, g2c, c: _Chan, nant: int):
-    W = c.W
-    dR1 = c.M * g2c                      # dV/dg1
-    dR2 = g1 * c.M                       # dV/dg2*
-    t1 = W * (R * np.conj(dR1))
-    t2 = W * (dR2 * np.conj(R))
-    h1 = W * (dR1.real ** 2 + dR1.imag ** 2)
-    h2 = W * (dR2.real ** 2 + dR2.imag ** 2)
+@numba.njit(cache=True)
+def _gradhess_kernel(par, V, M, W, a1, a2, nant):
+    """Gradient and diagonal Hessian per parameter (VisCalSolver2::accGradHess2)."""
     grad = np.zeros((nant, 2), np.complex128)
     hess = np.zeros((nant, 2), np.float64)
-    for p in range(2):
-        grad[:, p].real = (np.bincount(c.a1, t1[:, p].real.astype(np.float64), nant)
-                           + np.bincount(c.a2, t2[:, p].real.astype(np.float64), nant))
-        grad[:, p].imag = (np.bincount(c.a1, t1[:, p].imag.astype(np.float64), nant)
-                           + np.bincount(c.a2, t2[:, p].imag.astype(np.float64), nant))
-        hess[:, p] = (np.bincount(c.a1, h1[:, p].astype(np.float64), nant)
-                      + np.bincount(c.a2, h2[:, p].astype(np.float64), nant))
+    for i in range(V.shape[0]):
+        for p in range(2):
+            w = W[i, p]
+            if w > 0:
+                g1 = par[a1[i], p]
+                g2c = np.conj(par[a2[i], p])
+                r = (g1 * M[i, p]) * g2c - V[i, p]
+                d1 = M[i, p] * g2c
+                d2 = g1 * M[i, p]
+                grad[a1[i], p] += w * (r * np.conj(d1))
+                hess[a1[i], p] += np.float64(w * (d1.real * d1.real + d1.imag * d1.imag))
+                grad[a2[i], p] += w * (d2 * np.conj(r))
+                hess[a2[i], p] += np.float64(w * (d2.real * d2.real + d2.imag * d2.imag))
     return grad, hess
+
+
+@numba.njit(cache=True)
+def _coherent_chisq_kernel(par, V, M, W, a1, a2, pair, npair):
+    """sum over baselines of |sum over integrations of w R|^2 (residuals added coherently in time)."""
+    acc = np.zeros((npair, 2), np.complex128)
+    for i in range(V.shape[0]):
+        for p in range(2):
+            w = W[i, p]
+            if w > 0:
+                r = (par[a1[i], p] * M[i, p]) * np.conj(par[a2[i], p]) - V[i, p]
+                acc[pair[i], p] += w * r
+    chi = 0.0
+    for j in range(npair):
+        for p in range(2):
+            chi += acc[j, p].real ** 2 + acc[j, p].imag ** 2
+    return chi
+
+
+def _chisq(par: np.ndarray, c: _Chan) -> Tuple[float, int]:
+    return _chisq_kernel(par, c.V, c.M, c.W, c.a1, c.a2)
+
+
+def _gradhess(par: np.ndarray, c: _Chan, nant: int) -> Tuple[np.ndarray, np.ndarray]:
+    return _gradhess_kernel(par, c.V, c.M, c.W, c.a1, c.a2, nant)
 
 
 def guess_par(Vlast: np.ndarray, Flast: np.ndarray, a1, a2, nant: int, refant: int) -> np.ndarray:
@@ -108,13 +143,15 @@ def guess_par(Vlast: np.ndarray, Flast: np.ndarray, a1, a2, nant: int, refant: i
     return par
 
 
-def _verify_constraints(W: np.ndarray, a1, a2, nant: int, minblperant: int):
-    blw = W.sum(axis=1)                   # (nbl,) cross-hand weights already 0
-    good_bl = blw > 0
+def _verify_constraints(W: np.ndarray, pair: np.ndarray, pa1: np.ndarray, pa2: np.ndarray, nant: int,
+                        minblperant: int) -> np.ndarray:
+    """Antennas kept for this channel. W (nrow, 2) channel weights; pair: row -> antenna-pair index."""
+    blw = np.bincount(pair, W.sum(axis=1, dtype=np.float64), minlength=pa1.size)
+    good_pair = blw > 0
     antok = np.ones(nant, bool)
     while True:
-        gb = good_bl & antok[a1] & antok[a2]
-        nbl = np.bincount(a1[gb], minlength=nant) + np.bincount(a2[gb], minlength=nant)
+        gp = good_pair & antok[pa1] & antok[pa2]
+        nbl = np.bincount(pa1[gp], minlength=nant) + np.bincount(pa2[gp], minlength=nant)
         bad = antok & (nbl < minblperant)
         if not bad.any():
             break
@@ -125,11 +162,10 @@ def _verify_constraints(W: np.ndarray, a1, a2, nant: int, minblperant: int):
 def _opt_step(chi0: float, lastpar, dpar, c: _Chan) -> np.ndarray:
     """VisCalSolver2::optStepSize2; returns the rescaled dpar (par is reset to lastpar)."""
     def chi_at(f):
-        p = (dpar * np.complex64(f)) + lastpar
-        return _chisq(_residual(p, c)[0], c.W)[0]
+        return _chisq((dpar * np.complex64(f)) + lastpar, c)[0]
     step = 1.0
     x0 = chi0
-    x1 = _chisq(_residual(lastpar + dpar, c)[0], c.W)[0]
+    x1 = _chisq(lastpar + dpar, c)[0]
     if x1 < x0:
         x2 = chi_at(2.0 * step)
         while x2 < x1:
@@ -145,7 +181,8 @@ def _opt_step(chi0: float, lastpar, dpar, c: _Chan) -> np.ndarray:
             x1 = chi_at(step)
     optn = x2 - x1
     optd = x0 - 2 * x1 + x2
-    optfactor = step * (1.5 - optn / optd) if abs(optd) > 0.0 else 0.0
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):   # CASA: double overflow -> inf
+        optfactor = step * (1.5 - np.float64(optn) / np.float64(optd)) if abs(optd) > 0.0 else 0.0
     if optfactor > 0.0:
         dpar = (dpar * np.complex64(np.float32(optfactor))).astype(np.complex64)
     return dpar
@@ -162,8 +199,7 @@ def _solve_channel(par, parok, parerr, c: _Chan, nant: int, maxiter: int = 50):
     lastpar = par.copy()
     chi = 0.0
     while True:
-        R, g1, g2c = _residual(par, c)
-        chi, nwt = _chisq(R, c.W)
+        chi, nwt = _chisq(par, c)
         if chi == 0.0:
             return False, {"iter": it, "why": "chi0"}
         dchi = chi - lastchi
@@ -183,7 +219,7 @@ def _solve_channel(par, parok, parerr, c: _Chan, nant: int, maxiter: int = 50):
         if not conv:
             if dchi <= 0.0:
                 lastchi = chi
-                grad, hess = _gradhess(R, g1, g2c, c, nant)
+                grad, hess = _gradhess(par, c, nant)
             else:
                 par[:] = lastpar           # revert (grad/hess stay from the last good point)
             # solveGradHess
@@ -201,8 +237,9 @@ def _solve_channel(par, parok, parerr, c: _Chan, nant: int, maxiter: int = 50):
             dpar[~parok] = 0
             par += dpar
         else:
-            grad, hess = _gradhess(R, g1, g2c, c, nant)
+            grad, hess = _gradhess(par, c, nant)
             ndof = max(2 * (nwt - int(np.count_nonzero(parok))), 1)
+            chi = _coherent_chisq_kernel(par, c.V, c.M, c.W, c.a1, c.a2, c.pair, c.npair)
             k2 = chi / ndof
             parerr[:] = 0.0
             m = hess > 0.0
@@ -213,39 +250,43 @@ def _solve_channel(par, parok, parerr, c: _Chan, nant: int, maxiter: int = 50):
         it += 1
 
 
-def solve_spw(V: np.ndarray, M: np.ndarray, W: np.ndarray, a1: np.ndarray, a2: np.ndarray,
+def solve_spw(V: np.ndarray, M: np.ndarray, W: np.ndarray, a1: np.ndarray, a2: np.ndarray, chunk: np.ndarray,
               nant: int, refant: int, minblperant: int = 4, minsnr: float = 3.0,
-              maxiter: int = 50, warm_start: bool = True) -> Dict[str, np.ndarray]:
-    """Solve one SPW. V, M: (nbl, nchan, 2) complex64 time-averaged parallel hands; W (nbl, nchan, 2)
-    float32 summed weights (0 = flagged). Rows must be cross-correlations.
+              maxiter: int = 50) -> Dict[str, np.ndarray]:
+    """Solve one SPW.
 
-    Returns cparam (nant, nchan, 2) complex64, flag, paramerr, snr (before refant phasing)."""
-    nbl, nchan, _ = V.shape
+    V, M: (nrow, nchan, 2) complex64 parallel hands of the cross-correlation rows of all integrations;
+    W: (nrow, nchan, 2) float32 weights (0 = flagged); chunk: (nrow,) integration index (0 = first).
+    Returns cparam (nant, nchan, 2) complex64, flag, paramerr, snr (before refant phasing) and
+    per-channel solver info.
+    """
+    nrow, nchan, _ = V.shape
     a1 = a1.astype(np.int64)
     a2 = a2.astype(np.int64)
     W = W.astype(np.float32)
     V = np.where(W > 0, V, 0).astype(np.complex64)
+    pairs, pair = np.unique(a1 * nant + a2, return_inverse=True)
+    pa1, pa2 = pairs // nant, pairs % nant
     cpar = np.ones((nant, nchan, 2), np.complex64)
     ok_all = np.zeros((nant, nchan, 2), bool)
     err_all = np.zeros((nant, nchan, 2), np.float32)
     snr_all = np.zeros((nant, nchan, 2), np.float32)
     info = []
-    par = guess_par(V[:, nchan - 1], W[:, nchan - 1] <= 0, a1, a2, nant, refant)
+    first = chunk == 0
+    par = guess_par(V[first, nchan - 1], W[first, nchan - 1] <= 0, a1[first], a2[first], nant, refant)
     parerr = np.zeros((nant, 2), np.float32)
     snr = np.zeros((nant, 2), np.float32)
     for ich in range(nchan - 1, -1, -1):
-        if not warm_start:
-            par = guess_par(V[:, ich], W[:, ich] <= 0, a1, a2, nant, refant)
         Wc = np.ascontiguousarray(W[:, ich])
-        antok = _verify_constraints(Wc, a1, a2, nant, minblperant)
+        antok = _verify_constraints(Wc, pair, pa1, pa2, nant, minblperant)
         parok = np.repeat(antok[:, None], 2, axis=1)
         par[~antok] = 1.0
         if antok.any():
             Wc = Wc * (antok[a1] & antok[a2])[:, None]
-            c = _Chan(np.ascontiguousarray(V[:, ich]), np.ascontiguousarray(M[:, ich]), Wc, a1, a2)
+            c = _Chan(np.ascontiguousarray(V[:, ich]), np.ascontiguousarray(M[:, ich]), Wc, a1, a2, pair, pa1.size)
             good, inf = _solve_channel(par, parok, parerr, c, nant, maxiter)
         else:
-            good, inf = False, {"why": "no ants"}
+            good, inf = False, {"why": "no antennas"}
         if good:
             snr = np.zeros((nant, 2), np.float32)
             m = parok & (parerr > 0)
@@ -258,8 +299,7 @@ def solve_spw(V: np.ndarray, M: np.ndarray, W: np.ndarray, a1: np.ndarray, a2: n
         ok_all[:, ich] = parok
         err_all[:, ich] = parerr
         snr_all[:, ich] = snr
-    return {"cparam": cpar, "flag": ~ok_all, "paramerr": err_all, "snr": snr_all,
-            "info": info[::-1]}
+    return {"cparam": cpar, "flag": ~ok_all, "paramerr": err_all, "snr": snr_all, "info": info[::-1]}
 
 
 def refant_choices(ant_xyz: np.ndarray, refant: int) -> np.ndarray:
