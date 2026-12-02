@@ -25,7 +25,7 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 log = logging.getLogger(__name__)
 
@@ -173,7 +173,7 @@ class ImagingConfig:
     source_accuracy: float = 1e-5              # scintillation (snapshot) source images
     spectrum_accuracy: float = 1e-5            # source spectrum images
     fullsky_accuracy: float = 1e-4
-    shm_dir: Optional[str] = "/dev/shm"        # RAM disk for the shared Stokes-I set (None: system temp)
+    shm_dir: Optional[str] = None              # directory for the shared Stokes-I set (None: in the run's scratch)
     cpu_affinity: Optional[str] = None         # taskset -c list for the imager processes
     nice: int = 0
     scratch_dir: Optional[str] = None          # request/summary files and the CuPy kernel cache
@@ -357,6 +357,21 @@ def _start_imager(config: ImagingConfig, gpu: int, targets: List[TargetRequest],
     return proc, th, sum_path
 
 
+@contextlib.contextmanager
+def _set_dir(given: Optional[str], shm_dir: Optional[str], tmp: str) -> Iterator[str]:
+    """The Stokes-I set directory: the caller's, a temporary one in shm_dir, or <tmp>/stokes_i (removed
+    with the run's scratch directory)."""
+    if given:
+        yield given
+    elif shm_dir:
+        with tempfile.TemporaryDirectory(prefix="fastcal_stokes_i_", dir=shm_dir) as d:
+            yield d
+    else:
+        d = os.path.join(tmp, "stokes_i")
+        os.makedirs(d)
+        yield d
+
+
 def run_imaging(calibrated: Sequence[Any], out_dir: Path, *, date_str: str, lst_str: str,
                 config: ImagingConfig, sources: Optional[Sequence[str]] = None,
                 metadata_ms: Optional[str] = None, stokes_i_set: Optional[str] = None) -> Dict:
@@ -364,8 +379,8 @@ def run_imaging(calibrated: Sequence[Any], out_dir: Path, *, date_str: str, lst_
 
     calibrated: per-subband calibrated data, preferably in memory as ``data.SubbandData`` (or its saved
     directory), else subband MS paths (DATA column, config.data_column).  They are converted once into a
-    Stokes-I set on the RAM disk, shared by one imager process per GPU (started at once, so their CUDA
-    start-up overlaps the conversion).  out_dir: the run's QA_website directory (production
+    Stokes-I set in the run's scratch directory (config.scratch_dir, a RAM disk in the pipeline), shared
+    by one imager process per GPU (started at once, so their CUDA start-up overlaps the conversion).  out_dir: the run's QA_website directory (production
     context['website_dir']); the products go to its spectrum_images, scintillation_images and
     all_sky_images subdirectories with production's names (time identifier <date_str>_<lst_str>).
     sources: the modelled sources to image (production context['model_sources']), default all of
@@ -397,9 +412,8 @@ def run_imaging(calibrated: Sequence[Any], out_dir: Path, *, date_str: str, lst_
     for d in (config.scratch_dir, config.shm_dir):
         if d:
             os.makedirs(d, exist_ok=True)
-    set_ctx = (contextlib.nullcontext(stokes_i_set) if stokes_i_set else
-               tempfile.TemporaryDirectory(prefix="fastcal_stokes_i_", dir=config.shm_dir))
-    with tempfile.TemporaryDirectory(prefix="fastcal_imaging_", dir=config.scratch_dir) as tmp, set_ctx as set_dir:
+    with tempfile.TemporaryDirectory(prefix="fastcal_imaging_", dir=config.scratch_dir) as tmp, \
+            _set_dir(stokes_i_set, config.shm_dir, tmp) as set_dir:
         claim_dir = os.path.join(tmp, "claims") if claim else None
         if claim_dir:
             os.makedirs(claim_dir)

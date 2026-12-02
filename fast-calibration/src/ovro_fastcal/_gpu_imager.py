@@ -39,13 +39,14 @@ import sys
 import threading
 import time
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import cufinufft
 import cupy as cp
+import cupyx
 import numpy as np
 from astropy.io import fits
 
@@ -130,12 +131,14 @@ def plans(N: int, eps: float = NUFFT_EPS, pruned: bool = True) -> list:
     return _PLANS[key]
 
 
-def release_plans() -> None:
-    """Drop the NUFFT plans, the pruned-FFT buffers and CuPy's cached cuFFT plans of the finished product."""
+def release_plans(large: bool) -> None:
+    """Drop the NUFFT plans and CuPy's cached cuFFT plans of the finished product; after a large image also
+    the pruned-FFT buffers and kernel calibrations (kept after small images: the next small product
+    reuses their calibrations, ~0.1-0.2 s per size)."""
     _PLANS.clear()
     cp.fft.config.get_plan_cache().clear()
     pruned = sys.modules.get("ttcalx_imager.pruned")
-    if pruned is not None:
+    if pruned is not None and large:
         pruned.clear()
 
 
@@ -285,25 +288,139 @@ _rephase = cp.ElementwiseKernel(
     "fastcal_rephase")
 
 
+def _take(src: np.ndarray, rows, pinned: bool) -> np.ndarray:
+    """src[rows] (a copy), in page-locked memory when pinned (fast, asynchronous-capable upload)."""
+    if not pinned:
+        return np.ascontiguousarray(src[rows])
+    view = src[rows] if isinstance(rows, slice) else None
+    n = view.shape[0] if view is not None else len(rows)
+    out = cupyx.empty_pinned((n,) + src.shape[1:], src.dtype)
+    if view is not None:
+        np.copyto(out, view)
+    else:
+        np.take(src, rows, axis=0, out=out)
+    return out
+
+
+@dataclass
+class HostRows:
+    """Host-side inputs of Samples for one subband's rows: the per-row target-frame uvw [m] and w change,
+    the flags, natural weights and (optionally) visibilities, as read from the Stokes-I set."""
+
+    uvw: np.ndarray
+    dw: np.ndarray
+    ok: np.ndarray
+    natw: np.ndarray
+    vis: Optional[np.ndarray]
+
+    @classmethod
+    def read(cls, sb: Subband, rows, rot: np.ndarray, with_vis: bool, pinned: bool = False) -> "HostRows":
+        ti = sb.tidx[rows]
+        uvw = rot[ti, sb.a1[rows]] - rot[ti, sb.a2[rows]]
+        dw = sb.uvw[rows, 2] - uvw[:, 2]
+        return cls(uvw, dw, _take(sb.ok, rows, pinned), _take(sb.natw, rows, pinned),
+                   _take(sb.vis, rows, pinned) if with_vis else None)
+
+
+def host_uvmax(sb: Subband, host: HostRows, chan_avg: int = 1) -> float:
+    """Estimate of Samples(...).uvmax from the rows' host inputs (largest |uvw| times the highest unflagged
+    frequency, or channel group, of each row), to choose a channel's small-inversion size before its
+    samples are on the GPU; only exact to float32 rounding, which moves the size only at a boundary
+    (then it is made later)."""
+    ok, lamf = host.ok, sb.freqs / C_LIGHT
+    if chan_avg > 1 and ok.shape[1] % chan_avg == 0:
+        nr, nc = ok.shape
+        ok = ok.reshape(nr, nc // chan_avg, chan_avg).any(axis=2)
+        lamf = lamf.reshape(nc // chan_avg, chan_avg).mean(axis=1)
+    used = ok.any(axis=1)
+    if not used.any():
+        return 0.0
+    last = ok.shape[1] - 1 - np.argmax(ok[used, ::-1], axis=1)
+    return float((np.sqrt((host.uvw[used] ** 2).sum(axis=1)) * lamf[last]).max())
+
+
+class HostPrefetch:
+    """Reads the HostRows of the channel expected next (the next one of the image's channel list, cyclically:
+    the order of the dirty-image and major-cycle passes) in a background thread into page-locked memory,
+    while the GPU works on the current one.  The data are the same as a direct read; only the timing
+    changes."""
+
+    _pool: Optional[ThreadPoolExecutor] = None
+    _tables: Optional[ThreadPoolExecutor] = None
+
+    def __init__(self, rot: np.ndarray, on_read: Optional[Callable[["Channel", HostRows], None]] = None):
+        """on_read(channel, host_rows): further preparation in the background thread after a read."""
+        self.rot = rot
+        self.on_read = on_read
+        self.order: List[Channel] = []
+        self.pending: Optional[Tuple[Tuple[int, int, bool], Future]] = None
+
+    @classmethod
+    def background(cls, fn: Callable, *args) -> Future:
+        """Run fn(*args) in the prefetch thread."""
+        if cls._pool is None:
+            cls._pool = ThreadPoolExecutor(1, thread_name_prefix="host-prefetch")
+        return cls._pool.submit(fn, *args)
+
+    @classmethod
+    def tables(cls, fn: Callable, *args) -> Future:
+        """Run fn(*args) in the thread that makes w-term tables ahead (not to delay the reads)."""
+        if cls._tables is None:
+            cls._tables = ThreadPoolExecutor(1, thread_name_prefix="tables-ahead")
+        return cls._tables.submit(fn, *args)
+
+    def _read(self, ch: "Channel", with_vis: bool) -> HostRows:
+        host = HostRows.read(ch.subband, ch.rows, self.rot, with_vis, True)
+        if self.on_read is not None:
+            self.on_read(ch, host)
+        return host
+
+    @staticmethod
+    def _key(ch: "Channel", with_vis: bool) -> Tuple[int, int, bool]:
+        return id(ch.subband), ch.interval, with_vis
+
+    def _submit(self, ch: "Channel", with_vis: bool) -> None:
+        self.pending = (self._key(ch, with_vis), self.background(self._read, ch, with_vis))
+
+    def get(self, ch: "Channel", with_vis: bool) -> HostRows:
+        key = self._key(ch, with_vis)
+        host = None
+        if self.pending is not None and self.pending[0] == key:
+            host = self.pending[1].result()
+        self.pending = None
+        if host is None:
+            host = HostRows.read(ch.subband, ch.rows, self.rot, with_vis, True)
+        keys = [self._key(c, with_vis) for c in self.order]
+        if key in keys:
+            i = keys.index(key)
+            if i + 1 < len(self.order):
+                self._submit(self.order[i + 1], with_vis)
+            elif not with_vis or len(self.order) > 1:      # the weights pass is followed by the dirty pass
+                self._submit(self.order[0], True)
+        return host
+
+
 class Samples:
     """The unflagged Stokes-I samples of one subband (all or one integration) on the GPU, in the target frame."""
 
     def __init__(self, sb: Subband, rows, rot: np.ndarray, scale_rad: float, with_vis: bool = True,
-                 chan_avg: int = 1):
+                 chan_avg: int = 1, host: Optional[HostRows] = None):
         """chan_avg > 1: groups of that many channels averaged after the phase rotation (unflagged samples, weights
-        summed) and placed at the group's mean frequency (small fields only: bandwidth smearing)."""
-        ti = sb.tidx[rows]
-        uvw_new = rot[ti, sb.a1[rows]] - rot[ti, sb.a2[rows]]
-        ok = cp.asarray(sb.ok[rows])
+        summed) and placed at the group's mean frequency (small fields only: bandwidth smearing).  host: the
+        rows' host inputs if already read (HostPrefetch), else they are read here."""
+        if host is None:
+            host = HostRows.read(sb, rows, rot, with_vis)
+        uvw_new = host.uvw
+        ok = cp.asarray(host.ok)
         lamf = cp.asarray(sb.freqs / C_LIGHT)
-        natw = cp.asarray(sb.natw[rows])
-        dw = cp.asarray(sb.uvw[rows, 2] - uvw_new[:, 2])
+        natw = cp.asarray(host.natw)
+        dw = cp.asarray(host.dw)
         vis = None
         if chan_avg > 1 and ok.shape[1] % chan_avg == 0:
             nr, nc = ok.shape
             count = ok.reshape(nr, nc // chan_avg, chan_avg).sum(axis=2)
             if with_vis:
-                vis = _rephase(cp.asarray(sb.vis[rows]), dw[:, None], lamf[None, :])
+                vis = _rephase(cp.asarray(host.vis), dw[:, None], lamf[None, :])
                 vis = cp.where(ok, vis, 0).reshape(nr, nc // chan_avg, chan_avg).sum(axis=2)
                 vis = (vis / cp.maximum(count, 1)).astype(cp.complex64)
             ok = count > 0
@@ -321,11 +438,13 @@ class Samples:
         self.vis = None
         if with_vis:
             if vis is None:
-                vis = _rephase(cp.asarray(sb.vis[rows]).ravel()[flat], dw[r], lf)
+                vis = _rephase(cp.asarray(host.vis).ravel()[flat], dw[r], lf)
             else:
                 vis = vis.ravel()[flat]
             self.vis = vis
         del flat, r, lf, uvw, dw, natw
+        cp.cuda.get_current_stream().synchronize()      # the uploads from the host buffers are complete
+        del host
         self.npts = int(w.size)
         self.uvmax = float(cp.sqrt(self.u ** 2 + self.v ** 2 + w ** 2).max()) if self.npts else 0.0
         self.flip = w < 0
@@ -676,6 +795,15 @@ class ProductImager:
         self._coarse: Dict[Tuple[int, float], WGridder] = {}
         self._full: Optional[WGridder] = None
         self._last: Optional[Tuple[int, float]] = None
+        # w-term tables (CPU SVD) of the sizes expected next, made in a background thread: of the shared
+        # size of a large image at once, of each channel's size when its rows have been prefetched
+        self._ahead: Dict[Tuple[int, float], Future] = {}
+        shared = spec.size >= SHARED_INVERSION_MIN_SIZE
+        self._prefetch = HostPrefetch(rot, None if shared else self._tables_ahead_for)
+        if shared and uvwmax > 0:
+            fut = self._reserve(self._layout(uvwmax))
+            if fut is not None:
+                HostPrefetch.tables(self._make_tables, fut, self._layout(uvwmax))
 
     @property
     def G(self) -> WGridder:
@@ -686,12 +814,39 @@ class ProductImager:
                                       self.pruned)
         return self._full
 
+    def _layout(self, uvmax: float) -> Optional[Tuple[int, int, int, float]]:
+        return inversion_layout(self.spec.size, self.sc, 1.0 / uvmax) if uvmax > 0 else None
+
+    def _reserve(self, lay: Optional[Tuple[int, int, int, float]]) -> Optional[Future]:
+        """A future for the coarse gridder of a layout that neither exists nor is being made, else None."""
+        if lay is None or (lay[2], lay[3]) in self._coarse or (lay[2], lay[3]) in self._ahead:
+            return None
+        fut: Future = Future()
+        self._ahead[(lay[2], lay[3])] = fut
+        return fut
+
+    def _make_tables(self, fut: Future, lay: Tuple[int, int, int, float]) -> None:
+        try:
+            fut.set_result(WGridder(lay[2], lay[3], self.wmax, self.accuracy, self.accuracy, self.pruned))
+        except Exception as e:                  # raised in the imaging thread if it needs this gridder
+            fut.set_exception(e)
+
+    def _tables_ahead_for(self, ch: Channel, host: HostRows) -> None:
+        """Speculative: the layout the channel's samples will have; a different one is simply made later."""
+        try:
+            lay = self._layout(host_uvmax(ch.subband, host, self.chan_avg))
+        except Exception:
+            log.debug("No layout ahead for %.0f MHz", ch.subband.mhz, exc_info=True)
+            return
+        fut = self._reserve(lay)
+        if fut is not None:
+            HostPrefetch.tables(self._make_tables, fut, lay)
+
     def _inversion(self, s: Samples):
         """(Np, Nc, T, coarse gridder) of WSClean's small inversion for these samples, or None."""
         # large images: one inversion size for all channels (that of the highest frequency), so that one set
         # of NUFFT plans stays on the GPU (WSClean sizes each channel; full-sky noise and fluxes unchanged)
-        uvmax = self.uvwmax if self.spec.size >= SHARED_INVERSION_MIN_SIZE else s.uvmax
-        lay = inversion_layout(self.spec.size, self.sc, 1.0 / uvmax) if uvmax > 0 else None
+        lay = self._layout(self.uvwmax if self.spec.size >= SHARED_INVERSION_MIN_SIZE else s.uvmax)
         if lay is None:
             return None
         Np, Nc, T, sc_c = lay
@@ -701,7 +856,9 @@ class ProductImager:
         self._last = key
         if key not in self._coarse:
             with self.stages("w-term tables"):
-                self._coarse[key] = WGridder(T, sc_c, self.wmax, self.accuracy, self.accuracy, self.pruned)
+                ahead = self._ahead.pop(key, None)
+                self._coarse[key] = (ahead.result() if ahead is not None else
+                                     WGridder(T, sc_c, self.wmax, self.accuracy, self.accuracy, self.pruned))
         return Np, Nc, T, self._coarse[key]
 
     def grid(self, s: Samples, vis: cp.ndarray) -> cp.ndarray:
@@ -732,9 +889,14 @@ class ProductImager:
         return G.degrid(s, cp.ascontiguousarray(fourier_resample(padded, Nc)[d:d + T, d:d + T]))
 
     def image(self, channels: Sequence[Channel]) -> Restored:
-        """Joined channels share weights and CLEAN; otherwise each channel is an independent image.  If the GPU
-        runs out of memory, the run is repeated without keeping samples across major cycles (same result)."""
+        """Joined channels share weights and CLEAN; otherwise each channel is an independent image."""
+        return self.restore(self.clean(channels))
+
+    def clean(self, channels: Sequence[Channel]) -> Cleaned:
+        """Weights, dirty images, PSFs and CLEAN of one run.  If the GPU runs out of memory, the run is repeated
+        without keeping samples across major cycles (same result)."""
         cleaned = None
+        self._prefetch.order = list(channels)
         try:
             cleaned = self._clean_all(channels)
         except cp.cuda.memory.OutOfMemoryError:
@@ -745,7 +907,7 @@ class ProductImager:
             self.cache_bytes = 0
             cp.get_default_memory_pool().free_all_blocks()
             cleaned = self._clean_all(channels)
-        return self._restore_all(cleaned)
+        return cleaned
 
     def _clean_all(self, channels: Sequence[Channel]) -> Cleaned:
         if self.spec.join_channels:
@@ -766,7 +928,8 @@ class ProductImager:
             if N > CACHE_MAX_SIZE:
                 cp.get_default_memory_pool().free_all_blocks()
             with st("rotate + upload samples"):
-                return Samples(ch.subband, ch.rows, self.rot, self.sc, with_vis=vis, chan_avg=self.chan_avg)
+                return Samples(ch.subband, ch.rows, self.rot, self.sc, with_vis=vis, chan_avg=self.chan_avg,
+                               host=self._prefetch.get(ch, vis))
 
         shared = None
         if len(channels) > 1:              # -join-channels: MF weighting over all output channels
@@ -865,9 +1028,10 @@ class ProductImager:
         cv = Convolver(self.spec.size, 2 * h + 1, extra=1)
         return cp.asnumpy(R + cv(M, cv.kfft(k)))
 
-    def _restore_all(self, c: Cleaned) -> Restored:
+    def restore(self, c: Cleaned, stages: Optional[Stages] = None) -> Restored:
         """Channel images with their own fitted beams; MFS = weighted channel averages, MFS beam.  The beam
-        fits (CPU) run in parallel threads."""
+        fits (CPU) run in parallel threads.  stages: timing record when run in another thread."""
+        st = stages or self.stages
         N, scale = self.spec.size, self.spec.scale_deg
         live = [i for i, w in enumerate(c.sumw) if w > 0]
         jobs = [(c.psf[i], c.theo[i]) for i in live]
@@ -877,14 +1041,14 @@ class ProductImager:
             cw = cp.asarray(wts / wts.sum(), cp.float32)
             avg = (lambda X: cp.tensordot(cw, cp.stack([X[i] for i in live]), axes=1))
             jobs.append((avg(c.psf), min(c.theo[i] for i in live)))
-        with self.stages("restoring beam fit (CPU)"):
+        with st("restoring beam fit (CPU)"):
             host = [(cp.asnumpy(p), theo) for p, theo in jobs]
             with ThreadPoolExecutor(min(BEAM_FIT_THREADS, len(host)) or 1) as pool:
                 fitted = list(pool.map(lambda j: fit_beam(j[0], scale, j[1]), host))
         beam = dict(zip(live, fitted))
         images = [np.zeros((N, N), np.float32)] * len(c.sumw)
         beams = [(0.0, 0.0, 0.0)] * len(c.sumw)
-        with self.stages("restore"):
+        with st("restore"):
             for i in live:
                 images[i] = self._restore(c.residual[i], c.model[i], beam[i])
                 beams[i] = beam[i]
@@ -932,6 +1096,14 @@ def write_fits(path: str, image: np.ndarray, header: fits.Header) -> str:
     return path
 
 
+def wsclean_crval(h: fits.Header, ra: float, dec: float) -> None:
+    """CRVAL1/2 as WSClean writes them: the phase centre's angles in degrees as stored in the MS (RA in
+    (-180, 180], e.g. -9.15 for Cas A, not 350.85), with CFITSIO's 15 significant digits."""
+    ra = math.remainder(ra, 2 * math.pi)
+    h["CRVAL1"] = float(f"{ra * 180.0 / math.pi:.15g}")
+    h["CRVAL2"] = float(f"{dec * 180.0 / math.pi:.15g}")
+
+
 def write_horizon_mask(prefix: str, spec: CleanSpec) -> str:
     """<prefix>-horizon-mask.fits as WSClean writes it (1 where cleaning is allowed)."""
     N = spec.size
@@ -950,9 +1122,11 @@ def write_product(prefix: str, res: Restored, channels: Sequence[Channel], spec:
     tstart = min(float(ch.subband.times[max(ch.interval, 0)]) for ch in channels)
 
     def header(freqs, widths, beam):
-        return make_header(spec.size, spec.scale_deg, ra, dec, freqs, widths, tstart, beam=beam,
-                           telescope=info.telescope, observer=info.observer, obj=info.field_name,
-                           history=[history], extra={"ORIGIN": "ovro_fastcal"})
+        h = make_header(spec.size, spec.scale_deg, ra, dec, freqs, widths, tstart, beam=beam,
+                        telescope=info.telescope, observer=info.observer, obj=info.field_name,
+                        history=[history], extra={"ORIGIN": "ovro_fastcal"})
+        wsclean_crval(h, ra, dec)
+        return h
 
     if len(channels) == 1:
         sb = channels[0].subband
@@ -1060,7 +1234,10 @@ def run(req: ImagingRequest) -> Dict:
             log.info("Imaging %s at %s", req.targets[ti].name, req.targets[ti].radec)
         return rotations[ti]
 
-    with ThreadPoolExecutor(1) as writer:
+    def write_restored(prefix, restored, channels, spec, ra, dec, hist) -> List[str]:
+        return write(prefix, restored.result(), channels, spec, ra, dec, hist)
+
+    with ThreadPoolExecutor(1) as writer, ThreadPoolExecutor(1) as restorer:
         for ti, prod in (product_order(req) if live else []):
             if req.claim_dir and not claim(req.claim_dir, prod.prefix):
                 continue
@@ -1082,15 +1259,30 @@ def run(req: ImagingRequest) -> Dict:
                                    req.nufft_pruned, prod.chan_avg, prod.accuracy)
             futures = [writer.submit(write_horizon_mask, prod.prefix, spec)]
             pinfo: Dict = {}
+            # small images: each interval's restoration (CPU beam fits) runs in a thread while the GPU
+            # cleans the next interval; large ones are restored in turn (GPU memory)
+            overlap = spec.size <= CACHE_MAX_SIZE
+            restores: List[Tuple[Stages, Future]] = []
             for t in (range(nint) if prod.per_interval else [-1]):
                 channels = [Channel(sb, t) for sb in chans]
-                res = imager.image(channels)
+                cleaned = imager.clean(channels)
                 prefix = prod.prefix if t < 0 else f"{prod.prefix}-t{t:04d}"
                 hist = wsclean_history(spec, len(channels), nint if prod.per_interval else 1)
-                futures.append(writer.submit(write, prefix, res, channels, spec, ra, dec, hist))
-                pinfo[f"t{t:04d}" if t >= 0 else "all"] = res.info
-            del imager
-            release_plans()
+                if overlap:
+                    rst = Stages()
+                    restored = restorer.submit(imager.restore, cleaned, rst)
+                    restores.append((rst, restored))
+                    futures.append(writer.submit(write_restored, prefix, restored, channels, spec, ra, dec, hist))
+                else:
+                    futures.append(writer.submit(write, prefix, imager.restore(cleaned), channels, spec, ra, dec,
+                                                 hist))
+                pinfo[f"t{t:04d}" if t >= 0 else "all"] = cleaned.info
+                del cleaned
+            for rst, restored in restores:
+                restored.result()
+                pst.merge(rst)
+            del imager, restores
+            release_plans(spec.size > CACHE_MAX_SIZE)
             cp.get_default_memory_pool().free_all_blocks()
             writes.append((prod.prefix, futures))
             summary["products"][prod.prefix] = dict(info=pinfo, phase_centre=radec,

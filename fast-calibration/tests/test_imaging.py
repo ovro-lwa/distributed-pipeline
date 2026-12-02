@@ -112,6 +112,17 @@ def test_imager_command_and_env(tmp_path):
     assert env["PYTHONPATH"].split(os.pathsep)[0].endswith("src")
 
 
+def test_stokes_i_set_in_the_run_scratch(tmp_path):
+    with imaging._set_dir(None, None, str(tmp_path)) as d:
+        assert d == str(tmp_path / "stokes_i") and os.path.isdir(d)
+    (tmp_path / "shm").mkdir()
+    with imaging._set_dir(None, str(tmp_path / "shm"), str(tmp_path)) as d:
+        assert os.path.dirname(d) == str(tmp_path / "shm")
+    assert not os.path.exists(d)
+    with imaging._set_dir("/given", None, str(tmp_path)) as d:
+        assert d == "/given"
+
+
 def test_stokes_i_set_from_subband_data(tmp_path):
     from types import SimpleNamespace
     from ovro_fastcal import _msread
@@ -326,6 +337,57 @@ def test_write_product_names(tmp_path):
     assert [os.path.basename(f) for f in one] == ["Y-image.fits"]
     mask = gi.write_horizon_mask(str(tmp_path / "X"), CleanSpec(size=16, scale_deg=5.0, robust=0.0, horizon_deg=10))
     assert os.path.basename(mask) == "X-horizon-mask.fits"
+    assert not list(tmp_path.glob("*.part"))                     # written under a temporary name, then renamed
+
+
+@gpu
+def test_crval_as_wsclean_writes_it():
+    from astropy.io import fits
+    h = fits.Header()
+    ra, dec = gi.phase_centre("23h23m24s +58d48m54s")                # production's Cas A
+    gi.wsclean_crval(h, ra, dec)
+    assert h["CRVAL1"] == -9.15000000000001 and h["CRVAL2"] == 58.815          # WSClean's values in production
+    ra, dec = gi.phase_centre("19h59m28.356s +40d44m02.09s")
+    gi.wsclean_crval(h, ra, dec)
+    assert h["CRVAL1"] == -60.13185 and h["CRVAL2"] == 40.7339138888889
+
+
+def _random_subband(rng, nrow=60, nchan=8, nint=3):
+    from types import SimpleNamespace
+    nant = 6
+    a1 = rng.integers(0, nant, nrow)
+    a2 = (a1 + 1 + rng.integers(0, nant - 1, nrow)) % nant
+    tidx = np.sort(rng.integers(0, nint, nrow))
+    return SimpleNamespace(tidx=tidx, a1=a1, a2=a2, uvw=rng.normal(size=(nrow, 3)) * 100,
+                           ok=rng.random((nrow, nchan)) > 0.2, natw=rng.random(nrow).astype(np.float32),
+                           vis=(rng.normal(size=(nrow, nchan)) + 1j * rng.normal(size=(nrow, nchan))).astype(np.complex64),
+                           freqs=50e6 + 1e5 * np.arange(nchan), mhz=50,
+                           rows=lambda t: slice(None) if t < 0 else np.flatnonzero(tidx == t)), nant, nint
+
+
+@gpu
+@pytest.mark.parametrize("interval", [-1, 1])
+def test_prefetched_samples_identical(interval):
+    rng = np.random.default_rng(4)
+    sb, nant, nint = _random_subband(rng)
+    rot = rng.normal(size=(nint, nant, 3)) * 100
+    rows = sb.rows(interval)
+    plain = gi.Samples(sb, rows, rot, 1e-3, chan_avg=2)
+    host = gi.HostRows.read(sb, rows, rot, True, pinned=True)
+    est = gi.host_uvmax(sb, host, 2)
+    pre = gi.Samples(sb, rows, rot, 1e-3, chan_avg=2, host=host)
+    for k in ("u", "v", "x", "y", "wf", "vis", "nw", "flip"):
+        assert cp.array_equal(getattr(plain, k), getattr(pre, k)), k
+    assert plain.uvmax == pre.uvmax and abs(est - plain.uvmax) <= 1e-6 * plain.uvmax
+
+    ch = [gi.Channel(sb, interval), gi.Channel(sb, -1 if interval >= 0 else 0)]
+    pf = gi.HostPrefetch(rot)
+    pf.order = ch
+    first = pf.get(ch[0], True)
+    assert pf.pending is not None and pf.pending[0] == pf._key(ch[1], True)
+    second = pf.get(ch[1], True)
+    assert np.array_equal(first.vis, sb.vis[sb.rows(ch[0].interval)])
+    assert np.array_equal(second.vis, sb.vis[sb.rows(ch[1].interval)])
 
 
 @gpu
