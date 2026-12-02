@@ -18,8 +18,10 @@ BADANTS_PYTHONS = (DEPLOYMENT_PYTHON, DEVELOPMENT_PYTHON)
 AOFLAGGER_PYTHON = DEVELOPMENT_PYTHON
 
 # --aoflagger-engine gpu: directory to put on the GPU Python's path for the bit-exact GPU AOFlagger
-# (``ttcalx_imager.aoflag_gpu``, TTCalX branch exp/aoflag-gpu, python/ttcalx_imager/src)
+# (``ttcalx_imager.aoflag_gpu``, TTCalX >= v0.5.0 + feature/aoflag-gpu, python/ttcalx_imager/src);
+# "" = the GPU Python's own ttcalx_imager.  AOFLAG_GPU_PIN: the kernels accepted (source-hash or commit prefix)
 AOFLAG_GPU_PATH = os.environ.get("OVRO_FASTCAL_AOFLAG_GPU_PATH", "")
+AOFLAG_GPU_PIN = os.environ.get("OVRO_FASTCAL_AOFLAG_GPU_PIN", "")
 
 # RAM-disk scratch directory and the archive polled with --watch
 SCRATCH_DIR = os.environ.get("OVRO_FASTCAL_SCRATCH_DIR", "/dev/shm/fastcal")

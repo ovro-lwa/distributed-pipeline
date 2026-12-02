@@ -59,6 +59,8 @@ class Options:
     aoflagger_engine: str = "cpu"                 # "gpu": GPU flagging servers (gpu_aoflag), CPU fallback
     aoflag_gpus: Optional[str] = None             # GPU ids of the flagging servers (default: gpu_device)
     aoflag_gpu_path: str = site_config.AOFLAG_GPU_PATH   # sys.path entry with ttcalx_imager.aoflag_gpu
+    aoflag_gpu_pin: str = site_config.AOFLAG_GPU_PIN     # source-hash / commit prefix of the accepted kernels
+    aoflag_gpu_timeout: float = 600.0             # a subband waits this long for a GPU server, then runs on the CPU
     keep_scratch: bool = False
     skip_cleanup: bool = False
     qa_workers: int = 16
@@ -194,10 +196,14 @@ def prepare_subband(args) -> Dict:
                                                flagger["strategy"], timeout=flagger.get("gpu_timeout", 600.0))
             except gpu_aoflag.GpuFlagUnavailable as e:
                 gpu_error = str(e)
+                log.warning("%s: GPU AOFlagger unavailable (%s); the CPU AOFlagger runs (same flags)",
+                            os.path.basename(out_ms), gpu_error)
+                # the CPU run starts from the antenna-flagged state; a new file, never a write into the one a
+                # withdrawn GPU request may still have mapped
+                gpu_aoflag.restore_flags(data_dir, cols["flag"])
         if stats is None:
-            if flagger.get("gpu_queue"):          # the CPU run starts from the antenna-flagged state
-                np.save(os.path.join(data_dir, "flag.npy"), np.ascontiguousarray(cols["flag"]))
             stats = flagging.run_aoflagger_python(data_dir, flagger["python"], flagger["strategy"], flagger["threads"])
+            stats["engine"] = "cpu"
             if flagger.get("gpu_queue"):
                 stats["gpu_fallback"] = gpu_error
         cols["flag"] = np.load(os.path.join(data_dir, "flag.npy"))
@@ -624,34 +630,53 @@ def _flagger(opts: Options, cfg) -> Dict:
     """AOFlagger settings for prepare_subband (production executable and strategy from pipeline_config)."""
     return {"executable": cfg.AOFLAGGER_EXECUTABLE, "strategy": cfg.AOFLAGGER_STRATEGY_PATH,
             "threads": opts.aoflagger_threads, "python": opts.aoflagger_python,
-            "gpu_queue": getattr(opts, "_aoflag_queue", None)}
+            "gpu_queue": getattr(opts, "_aoflag_queue", None), "gpu_timeout": opts.aoflag_gpu_timeout}
 
 
 class GpuFlaggers:
     """The GPU flagging servers of --aoflagger-engine gpu (gpu_aoflag.serve), one per GPU, for the duration of
     the preparation.  They start before the first subband is ready (CUDA, kernels and work buffers are then
-    warm), share a file queue in the scratch directory and are stopped once every subband is prepared, so
-    the GPU solver and the imager get the devices' memory back."""
+    warm; subbands that arrive earlier wait for them), share a file queue in the scratch directory and are
+    stopped once every subband is prepared, so the GPU solver and the imager get the devices' memory back."""
 
     def __init__(self, opts: Options, scratch: str, strategy: str):
+        from . import gpu_aoflag
         self.queue = os.path.join(scratch, "aoflag_gpu_queue")
         shutil.rmtree(self.queue, ignore_errors=True)
         os.makedirs(self.queue)
-        devices = [d.strip() for d in str(opts.aoflag_gpus or opts.gpu_device).split(",") if d.strip()]
+        self.devices = [d.strip() for d in str(opts.aoflag_gpus or opts.gpu_device).split(",") if d.strip()]
         cache = opts.imaging_overrides.get("scratch_dir") or os.path.join(scratch, "gpucache")
+        self.logs = {d: os.path.join(scratch, f"aoflag_gpu_{d}.log") for d in self.devices}
         self.procs = []
-        for d in devices:
+        for d in self.devices:
             env = dict(os.environ, CUDA_VISIBLE_DEVICES=d, **WORKER_ENV,
                        PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                        CUPY_CACHE_DIR=os.path.join(cache, "cupy"),
                        AOFLAG_GPU_CACHE_DIR=os.path.join(cache, "aoflag_gpu"))
-            out = open(os.path.join(scratch, f"aoflag_gpu_{d}.log"), "w")
-            self.procs.append((d, out, subprocess.Popen(
+            out = open(self.logs[d], "w")
+            p = subprocess.Popen(
                 [opts.gpu_python, "-m", "ovro_fastcal.gpu_aoflag", "serve", self.queue, d, strategy,
-                 opts.aoflag_gpu_path], env=env, stdout=out, stderr=subprocess.STDOUT)))
-        log.info("GPU AOFlagger servers on GPU(s) %s, queue %s", ",".join(devices), self.queue)
+                 opts.aoflag_gpu_path, opts.aoflag_gpu_pin or ""], env=env, stdout=out, stderr=subprocess.STDOUT)
+            with open(os.path.join(self.queue, f"server_{d}{gpu_aoflag.STARTING}"), "w") as f:
+                f.write(str(p.pid))
+            self.procs.append((d, out, p))
+        log.info("GPU AOFlagger servers on GPU(s) %s, queue %s, kernels from %s%s", ",".join(self.devices),
+                 self.queue, opts.aoflag_gpu_path or "the GPU Python's ttcalx_imager",
+                 f", pin {opts.aoflag_gpu_pin}" if opts.aoflag_gpu_pin else "")
 
-    def stop(self, timeout: float = 60.0) -> None:
+    def servers(self) -> List[Dict]:
+        """Each server's record (server_<d>.json: device, pid, kernels' provenance or the error)."""
+        out = []
+        for d in self.devices:
+            try:
+                with open(os.path.join(self.queue, f"server_{d}.json")) as f:
+                    out.append(json.load(f))
+            except (OSError, ValueError):
+                out.append({"device": d, "error": "no server record (did not start)"})
+        return out
+
+    def stop(self, timeout: float = 60.0) -> List[Dict]:
+        """Stop the servers; their status lines go to the run log; returns servers()."""
         open(os.path.join(self.queue, "stop"), "w").close()
         for d, out, p in self.procs:
             try:
@@ -660,7 +685,38 @@ class GpuFlaggers:
                 p.kill()
                 p.wait()
             out.close()
+            try:
+                with open(self.logs[d]) as f:
+                    lines = [ln.rstrip() for ln in f if "GPU_AOFLAG ready" in ln or "GPU_AOFLAG stop" in ln
+                             or "unavailable" in ln or "Error" in ln]
+            except OSError:
+                lines = []
+            for ln in lines[-20:]:
+                log.info("GPU AOFlagger server %s (exit %s): %s", d, p.returncode, ln)
         self.procs = []
+        return self.servers()
+
+
+def aoflagger_summary(engine: str, subbands: Sequence[Dict], servers: Optional[List[Dict]] = None) -> Dict:
+    """The run record's AOFlagger section: engine requested, per subband the engine that ran (and why the CPU
+    ran when the GPU was requested), the GPU servers with their kernels' provenance.  Fallbacks are logged."""
+    per = {}
+    for s in subbands:
+        st = s.get("aoflagger") or {}
+        name = os.path.basename(s.get("ms", "?"))
+        per[name] = {k: st[k] for k in ("engine", "gpu_fallback", "seconds", "wait_s", "device") if k in st}
+    rec: Dict = {"engine": engine, "subbands": per}
+    if servers is not None:
+        rec["servers"] = servers
+    if engine == "gpu":
+        fell = {k: v.get("gpu_fallback") for k, v in per.items() if v.get("engine") != "gpu"}
+        for k, why in fell.items():
+            log.warning("AOFlagger %s ran on the CPU: %s", k, why)
+        kern = next((sv["kernels"] for sv in (servers or []) if "kernels" in sv), {})
+        log.info("AOFlagger engine gpu: %d / %d subbands on the GPU; kernels %s (source %s, commit %s)",
+                 len(per) - len(fell), len(per), kern.get("module"), str(kern.get("source_sha256"))[:12],
+                 kern.get("git_commit"))
+    return rec
 
 
 def prepare_on_arrival(opts: Options, scratch: str, pool) -> Dict:
@@ -750,6 +806,7 @@ def run(opts: Options) -> Dict:
     log.info("ovro_fastcal commit %s; scratch %s", commit, scratch)
     pre = None
     flaggers = None
+    aoflag_servers = None
     if opts.aoflagger_engine == "gpu" and not resume and opts.aoflagger_python:
         flaggers = GpuFlaggers(opts, scratch, production.module("pipeline_config").AOFLAGGER_STRATEGY_PATH)
         opts._aoflag_queue = flaggers.queue
@@ -813,8 +870,10 @@ def run(opts: Options) -> Dict:
             _write_json_atomic(bad_file, {"bad_antennas": list(bad)})
             subbands = pending.get()
         if flaggers is not None:             # the solver and the imager get the GPUs' memory back
-            flaggers.stop()
+            aoflag_servers = flaggers.stop()
             flaggers = None
+        aoflag_rec = (aoflagger_summary(opts.aoflagger_engine, subbands, aoflag_servers)
+                      if prepared is None else None)      # reused: the earlier run's record has it
         log.info("Bad antennas (%d): %s", len(bad), bad)
         ctx["bad_antennas"] = bad
         ms_list = [s["ms"] for s in subbands]
@@ -922,7 +981,7 @@ def run(opts: Options) -> Dict:
         record = {"commit": commit, "input_dir": opts.input_dir, "working_dir": ctx.get("working_dir"),
                   "imager_casarc": casarc,
                   "timings": tim, "bad_antennas": bad, "bad_antennas_source": ctx.get("bad_antennas_source"),
-                  "model_sources": ctx.get("model_sources"),
+                  "model_sources": ctx.get("model_sources"), "aoflagger": aoflag_rec,
                   "subbands": {os.path.basename(s["ms"]): s["timings"] for s in subbands},
                   "solve": {os.path.basename(r["ms"]): r["timings"] for r in results}}
         record_path = opts.run_record or scratch.rstrip("/") + "_fastcal_run.json"

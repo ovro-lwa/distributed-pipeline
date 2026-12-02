@@ -40,7 +40,14 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                          "per --aoflag-gpus device during the preparation; CPU bindings as fallback)")
     ap.add_argument("--aoflag-gpus", default=None, help="GPU ids of the GPU flagging servers (default: --gpu-device)")
     ap.add_argument("--aoflag-gpu-path", default=site_config.AOFLAG_GPU_PATH,
-                    help="directory with the ttcalx_imager package that has aoflag_gpu (TTCalX python/ttcalx_imager/src)")
+                    help="directory with the ttcalx_imager package that has aoflag_gpu (TTCalX python/ttcalx_imager/src; "
+                         "'' = the GPU Python's own ttcalx_imager)")
+    ap.add_argument("--aoflag-gpu-pin", default=site_config.AOFLAG_GPU_PIN,
+                    help="accept only these GPU AOFlagger kernels: a prefix (>= 7 hex digits) of their "
+                         "aoflag_gpu.source_sha256() or clean TTCalX git commit; others -> CPU AOFlagger")
+    ap.add_argument("--aoflag-gpu-timeout", type=float, default=600.0,
+                    help="seconds a subband waits for a GPU flagging server (starting servers included) before "
+                         "it runs on the CPU")
     ap.add_argument("--keep-scratch", action="store_true", help="keep subband MSs and arrays")
     ap.add_argument("--write-calibrated-ms", action="store_true",
                     help="also write per-subband calibrated MSs (<subband>_cal.ms, DATA calibrated)")
@@ -173,7 +180,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                             aoflagger_threads=a.aoflagger_threads,
                             aoflagger_python=a.aoflagger_python or None, keep_scratch=a.keep_scratch,
                             aoflagger_engine=a.aoflagger_engine, aoflag_gpus=a.aoflag_gpus,
-                            aoflag_gpu_path=a.aoflag_gpu_path,
+                            aoflag_gpu_path=a.aoflag_gpu_path, aoflag_gpu_pin=a.aoflag_gpu_pin,
+                            aoflag_gpu_timeout=a.aoflag_gpu_timeout,
                             skip_delay=a.skip_delay_calibration, skip_imaging=a.skip_imaging, skip_qa=a.skip_qa,
                             no_move_results=a.no_move_results, skip_cleanup=a.skip_cleanup,
                             qa_workers=a.qa_workers, side_nice=a.side_nice,
