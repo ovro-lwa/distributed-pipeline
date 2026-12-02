@@ -20,7 +20,7 @@ observation metadata and output tree, bad-antenna lookup, source selection and f
 | 1 antenna flags | MNC + config lists, `flagdata` | `flagging`: same list rule (MNC helper with several interpreters), numpy flags |
 | 1 AOFlagger | executable on the full-band MS | `aoflag_worker`: same strategy through AOFlagger's Python bindings on each subband's data, 15 in parallel (bitwise the same flags) |
 | 2 sky model | `add_sky_model.main` + `ft` | production `add_sky_model.main(apply_model=False)` + `model.predict` |
-| 3 bandpass | CASA `bandpass` (98 min) | `solvedata` + `gpu_bandpass` (CASA iteration scheme, all SPWs batched per channel on the GPU, `gpu_worker`); `bandpass` + `cpu_kernels` CPU fallback; `caltable` |
+| 3 bandpass | CASA `bandpass` (98 min) | `solvedata` (CASA's model division and time averaging) + `gpu_bandpass` (CASA iteration scheme, all SPWs batched per channel on the GPU, `gpu_worker`); `bandpass` + `cpu_kernels` CPU path; `caltable` |
 | 3 `.B.flagged` | `run_bandpass_flagging` | unchanged production function; its plots drawn in parallel in the background |
 | 3 applycal | CASA `applycal` | `applycal`: the `data.SubbandData` directories calibrated in place (numba), optionally calibrated MSs |
 | 4 delay K | CASA `gaincal` | `delay` (replica of gaincal K), concurrent with imaging |
@@ -32,18 +32,64 @@ Two processes and environments are involved: the pipeline runs in the CASA envir
 environment (`--gpu-python`, e.g. the gsi venv).  Data pass between them as `.npy` files on the RAM
 disk (`--scratch-dir`).
 
-## Running
+## Deploying and running
+
+Deploy a commit, not a working tree, so that every run is traceable: `git archive` writes the commit
+hash into `ovro_fastcal/_version.py` (export-subst), the pipeline logs it at start and records it in
+the run record.
+
+```
+git archive <commit> fast-calibration | ssh <node> "mkdir -p <dir> && tar -x -C <dir>"
+```
 
 In the `py38_orca_nkosogor` environment (CASA 6.5, python-casacore, AOFlagger, chgcentre):
 
 ```
-PYTHONPATH=fast-calibration/src taskset -c 0-23 nice -n 10 python -m ovro_fastcal <input_dir> \
+PYTHONPATH=<dir>/fast-calibration/src taskset -c 0-23 nice -n 10 python -m ovro_fastcal <input_dir> \
     --output-dir <parent_output_dir> --scratch-dir /dev/shm/fastcal \
     --gpu-python /opt/devel/pipeline/gsi-v5/venv/bin/python --gpu-device 0,1 --gpus 0,1 --cpus 0-23 \
-    --gpu-cache-dir <persistent dir> --casarc /opt/devel/pipeline/gsi-v2/casarc \
-    [--badants-python <py>[,<py>...] | --bad-antennas 29,37,41,42,56,92] \
-    [--no_move_results] [--keep-scratch] [--write-calibrated-ms]
+    --gpu-cache-dir <persistent dir> \
+    [--replay-production-badants | --badants-python <py>[,<py>...] | --bad-antennas 29,37,41,42,56,92] \
+    [--run-record <file.json>] [--no_move_results] [--keep-scratch] [--write-calibrated-ms]
 ```
+
+Environment: the vendored production code imports `tqdm`, which the CASA environment does not
+provide; on the calim nodes it is installed in the user site (`~/.local`).  When HOME is redirected
+(e.g. to a scratch directory because the home quota is full), set `PYTHONUSERBASE=$OLDHOME/.local` or
+install tqdm.  Site defaults (interpreters, scratch and archive directories) are in
+`ovro_fastcal/site_config.py` (also settable through `OVRO_FASTCAL_*` environment variables).
+
+Measures data: the imager (python-casacore in the GPU environment) reads casacore's measures (IERS,
+leap seconds) through `--casarc`.  By default the pipeline writes `<scratch-dir>/casarc` with
+`measures.directory: /opt/measures` (`site_config.MEASURES_DIRECTORY`), the directory production's
+WSClean and chgcentre use (their casacore 3.5 in /opt/lib has it compiled in; production's
+environment sets no casarc).  The CASA environment's own casadata (IERS ending 2023-11) is stale and
+moved Cyg A by up to 1.1" in the 64-82 MHz images; it is still what production's CASA tasks (and
+the same tasks here) use.
+
+Run record: a JSON file outside the result tree (default `<scratch-dir>/<run>_fastcal_run.json`,
+`--run-record` to choose) with the code commit, input and working directory, step wall times, the bad
+antennas and where they came from.  The scratch run directory (`<scratch-dir>/<YYYYmmdd_HHMMSS>_<random>`)
+is unique per run.
+
+### Bad antennas: live lookup (default) and production replay
+
+Production combines the live MNC `anthealth` answer with `ADDITIONAL_BAD_ANTENNAS` (lookup failed:
+ADDITIONAL only; lookup returned nothing: FALLBACK list).  Production runs the lookup in the
+`development` env, whose etcd configuration names a host that no longer resolves, so since
+2026-11-28 production has flagged only ADDITIONAL [29, 37, 41, 42, 56, 92].
+
+* Default: the lookup is tried with the `deployment` env first, then `development`
+  (`--badants-python` changes the list); the first answer is used, with production's combination
+  rule.  This flags the antennas that are actually bad (2026-12-02 02:09: 57), so the products differ
+  from production's whenever production's lookup failed.
+* **To reproduce production's products, use `--replay-production-badants`** (the `development` env
+  only, i.e. exactly production's lookup, failing the same way), or `--bad-antennas <list>` with the
+  list from production's log.  All validation results below are replay runs.
+
+The log and the run record name the source of the list (interpreter that answered, or "fallback").
+
+### Other modes
 
 Start on arrival (instead of waiting for the scheduler to stage the files): `<input_dir>` is then
 the staging directory, and each subband is staged and prepared as soon as its 6 files are complete
@@ -62,26 +108,26 @@ instead (same flags, ~40 s slower).  `--aoflagger-threads` (default 2) is the nu
 lwacalim01, so off by default).
 
 Rerun everything after the preparation (e.g. after a solver or QA change) from a `--keep-scratch`
-run: `--from-stage solve --resume-scratch <scratch-dir>/<stamp>` (the subband data are restored to
+run: `--from-stage solve --resume-scratch <scratch-dir>/<run>` (the subband data are restored to
 their state before applycal; the scratch directory is kept).
 
-`--solver cpu` runs the CASA-replica solver with numba on the CPU (about 10 min); `--gpu-mode
-converged` minimises chi2 to convergence instead of following CASA's iteration scheme (differs from
-CASA by up to a few sigma on some solutions; not the default).
+`--solver cpu` runs the same CASA-replica solve with numba on the CPU, one worker per subband,
+instead of on the GPU (`--solver gpu`, default).
 
 `<input_dir>` holds the 90 calibration MSs as staged by `run_daily_cal_lst.py`.  Results go to
 `<parent_output_dir>/<date>/<LST>h/successful/<stamp>/{tables,QA,ms}` as in production.  The
-scratch directory needs ~6 GB per subband (subband MS, its data directory and the solve inputs; RAM
-disk recommended).
+scratch directory needs ~6.5 GB per subband (subband MS, its data directory and the solve inputs;
+RAM disk recommended; ~100 GB for a run).
 
-Bad antennas: production combines the live MNC `anthealth` answer with `ADDITIONAL_BAD_ANTENNAS`
-(MNC failure: ADDITIONAL only).  Production's helper runs in the `development` env, whose
-etcd configuration names the old etcd host, so since 2026-11-28 production has flagged only
-ADDITIONAL [29, 37, 41, 42, 56, 92].  `--badants-python` (default: `deployment` env, then
-`development`) uses the first interpreter that answers; the `deployment` env answers (57 antennas
-for 2026-12-02 02:09).  HOME of the helper points to the scratch directory (astropy cache).
-`--badants-python /opt/devel/pipeline/envs/development/bin/python` replays production's current
-behaviour; `--bad-antennas` replaces the lookup with a fixed list for reproducible reruns.
+### Determinism
+
+The GPU solve sums chi2, gradients and Hessians with floating-point atomics whose order varies from
+run to run, and CASA's unconverged iteration amplifies such rounding differences in low-SNR channels:
+two runs on the same input differ by a few hundredths of PARAMERR in the gains (2026-12-02: max
+0.028 sigma with the earlier per-integration solve; the four runs of the final solve on the main
+input differ from CASA by at most 0.011-0.026 sigma), with an occasional SNR flag flip possible at
+the threshold.  The CPU solver (`--solver cpu`) is
+deterministic.  A deterministic GPU mode (ordered reductions) is not implemented.
 
 ## Tests
 
@@ -89,63 +135,92 @@ behaviour; `--bad-antennas` replaces the lookup with a fixed list for reproducib
 PYTHONPATH=fast-calibration/src python -m pytest fast-calibration/tests
 ```
 
-Unit tests use synthetic data (solver: known gains, refant convention, SNR and minblperant rules;
-model prediction; caltable write/read round trip; applycal).  `tests/integration/` compares a run
-on a small real-data subset with the production CASA steps on the same subset.
+Unit tests use synthetic data (solve data: model division, time averaging, solution time; solver:
+known gains, SNR and minblperant rules; refant choice across SPWs, alternates, SPWs without a
+candidate; model prediction; caltable write/read round trip; applycal; validator gates).
+`tests/test_casa_fixture.py` is a regression test against CASA itself: a real-data subset (55 MHz,
+antennas 0-23, 8 channels, 6 integrations, with flags) solved by CASA 6.5.5 `bandpass` with the
+production parameters, once with the refant usable and once with it flagged
+(`tests/fixtures/make_casa_fixture.py` rebuilds it in the CASA environment); the fast CPU path must
+reproduce CASA's FLAG exactly, CPARAM, PARAMERR and SNR to 1e-4, TIME and ANTENNA2.
+`tests/test_gpu_bandpass.py` (GPU environment) checks the GPU solve against the CPU replica.
+`tests/integration/compare_bandpass.py` compares a fast table with a per-subband CASA table.
 
 ## Validation
 
 `python -m ovro_fastcal.validate REF CAND [--json out.json] [--plots DIR]` compares a candidate result
-directory with a CASA reference (production layout) and prints PASS/FAIL per criterion (thresholds at
-the top of `validate.py`).
+directory with a CASA reference (production layout) and prints PASS/FAIL per criterion; thresholds
+and their noise justification are at the top of `validate.py`.  The candidate solves the same data
+as the reference, so the gains are compared in units of the reference PARAMERR with gates far below
+noise (p99 < 0.5, max < 3, none > 5), plus: the array-wide amplitude/phase offset per channel (median
+over antennas in units of its error, < 5), PARAMERR bias per SPW (< 0.2 %), solution TIME (< 1 ms) and
+ANTENNA2 per SPW, raw `.B` flag disagreements only at the SNR threshold, the delay table, QA images,
+CSVs and PDFs (page count, words apart from numbers), the flag-version tables (bitwise) and the
+result file tree.
 
-2026-12-02 production results vs fast results (same input files; bad antennas as production:
-MNC lookup failed, ADDITIONAL list):
+Results (2026-12-02 production vs fast, same input files, `--replay-production-badants`, i.e.
+production's failing MNC lookup and its ADDITIONAL list; runs deployed with `git archive` of commit
+26665692f0 (main) and 1e42664eb7 (backup; differs from 26665692f0 only by a 9-line imager timing change that leaves the images identical to rounding), recorded in the run log and run record; this README commit only adds these numbers):
 
-| input | table | gain z p99 | z > 3 | block z p99 | amp bias | flag disagreement | SNR bias |
-|---|---|---|---|---|---|---|---|
-| main 02:09 UTC | .B | 0.047 | 1.3e-4 | 0.47 | -8e-9 | 1.8e-4 | -0.04 % |
-| main 02:09 UTC | .B.flagged | 0.0057 | 2.7e-5 | 0.16 | -7e-9 | 1.2e-4 | -0.04 % |
-| backup 03:09 UTC | .B | 0.0036 | 1.3e-5 | 0.063 | -2e-8 | 9.8e-5 | -0.5 % |
-| backup 03:09 UTC | .B.flagged | 0.0012 | 0 | 0.025 | -2e-8 | 8.4e-6 | -0.5 % |
+| | main 02:09 `.B` | main `.B.flagged` | backup 03:09 `.B` | backup `.B.flagged` |
+|---|---|---|---|---|
+| z (reference PARAMERR units) p99 / max | 5.4e-4 / 0.026 | 5.3e-4 / 0.0048 | 5.3e-4 / 0.0076 | 5.1e-4 / 0.0039 |
+| solutions with z > 3 / z > 5 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| largest array-wide channel offset (sigma) | 0.088 | 0.021 | 0.020 | 0.020 |
+| PARAMERR bias, worst SPW | 4e-7 | 4e-7 | 3e-7 | 4e-7 |
+| flag disagreements (of 2 027 520) | 0 | 1 | 0 | 1 |
+| solution TIME difference | 62 us | 62 us | 49 us | 49 us |
+| ANTENNA2 (refant used per SPW) | identical | identical | identical | identical |
 
-All other criteria pass for both inputs (`validate` verdict PASS): no antenna-polarisation flagged in
-one table only, CASA applycal of the fast tables, K delays (|dtau| p99 0.0017 ns, identical flags),
-QA image geometry, Cyg A / Cas A fluxes within 2 % or 1 sigma (48 image measurements, 240 CSV rows),
-image noise within 5 % of production's in every image (worst: main 4.0 %, a Cas A scintillation
-snapshot; backup 0.9 %), CSV noise within 0.1 %, and the result tree (723 files, same names).  The
-post-AOFlagger flag version (flags.applycal_1, every visibility of the concatenated MS) is bitwise
-identical to production's.
+The median amplitude ratio of every channel is 1.0000 (e.g. 27.16 MHz spw 1 ch 191 and 21.92 MHz
+spw 0 ch 164, and the same quorum flags in `.B.flagged`).  The single `.B.flagged` disagreement
+per input comes from production's flagging logic applied to gains that differ at 1e-5.  The TIME
+difference is CASA's own rounding scale: the aggregate sums ~5e9 s x weight over 61 776 baselines in
+double precision (the CASA fixture's TIME is identical).
 
-The largest per-channel gain differences (main: median amplitude ratio 0.96-1.02, common phase up to
-8.8 deg) occur in 3 of 2880 channels (21.06, 21.92 and 27.16 MHz, the last channel of its subband
-where the solve starts from CASA's initial guess), with identical data flags and the refant
-unflagged in both tables: low-SNR channels in which CASA's unconverged 6-7 step iteration amplifies
-single-precision rounding differences.
+All 49 criteria PASS for both inputs, including: CASA applycal of the fast tables, K delays (|dtau|
+p99 0.0017 ns, identical flags), QA image geometry, Cyg A / Cas A fluxes within 2 % or 1 sigma (48
+image measurements, 240 CSV rows), image noise within 5 % of production's (worst: main 4.4 %, a
+Cas A scintillation snapshot; backup 1.4 %), CSV noise within 0.07 %, the result tree (723 files),
+both flag versions (flagdata_1, applycal_1) bitwise identical, and the two QA PDFs (page count and
+text apart from numbers).  The verifier's independent table comparison (`cmp_tables.py`) gives the
+same z, flag and TIME numbers.
 
-With the live MNC list (57 antennas, `deployment` env), the production CASA code run per subband
-on 41, 55 and 73 MHz agrees with the fast tables on those SPWs: .B z p99 0.0009, flag disagreement
-4e-5; .B.flagged (production flagging of the fast .B with the three CASA SPWs substituted) z p99
-0.0010; all criteria pass.  Against production's fallback list (6 antennas) the live list flags 120
-instead of 51 antenna-polarisations completely in .B.flagged; on the remaining solutions the gains
-change by a median 0.15 sigma (p99 0.9 sigma), amplitude ratio 1.000-1.004 per SPW (largest at
-18-27 MHz); Cyg A / Cas A fluxes change by -0.9 to +1.7 %, image rms by 0-16 % (fewer baselines).
+CASA fixture (`tests/test_casa_fixture.py`, CASA 6.5.5 on a real-data subset, refant usable and
+flagged): CPARAM within 6e-6 relative (7e-5 PARAMERR), PARAMERR within 4e-6, FLAG, SNR flags,
+ANTENNA2 (including CASA's alternate refant) and TIME identical.
 
-Wall time (lwacalim01, 2 x A4000, cores 0-23, otherwise idle; production 178 min):
+Before this solve-data fix (commit 1330b85 runs prod0209_r / back0309_d, per-integration solve on
+raw V with an empirical PARAMERR) the same comparison gave: main `.B` max z 59 (n > 3: 693, n > 5:
+147), `.B.flagged` max z 7.2 (n > 3: 144) with array-wide offsets in the first-solved channels
+(27.16 MHz spw 1 ch 191: amplitude -3.6 %, which flipped that channel's quorum flag in `.B.flagged`;
+21.92 MHz spw 0 ch 164: +2.2 %); PARAMERR biased by -0.2 ... +0.7 % per SPW, 365 (main) and 198
+(backup) raw `.B` flag flips at SNR ~3, solution TIME off by 103 ms (main) and 6 ms (backup).
+
+With the live MNC list (`deployment` env, 57 antennas for 2026-12-02 02:09) the products differ
+from production's by design (more antennas flagged: 120 instead of 51 antenna-polarisations fully
+flagged in `.B.flagged`, Cyg A / Cas A fluxes -0.9 to +1.7 %, image rms 0-16 %; measured with commit
+0c7e67b, before the solve-data fix, and not re-validated since).
+
+Wall time (lwacalim01, 2 x A4000, cores 0-23; production 178 min):
 
 | step | main 02:09 | backup 03:09 |
 |---|---|---|
-| 1 preparation (per subband: build 8, chgcentre 10, read 5, AOFlagger 62, export 3; 15 in parallel; bad-antenna lookup overlapped) | 97 | 96 |
-| 2 sky model | 0.6 | 0.6 |
-| 3 bandpass solve (GPU, CASA iteration scheme) / table / .B.flagged | 14 / 0.1 / 3 | 14 / 0.1 / 3 |
-| 3 applycal (incl. the imager's Stokes-I set) | 8 | 8 |
-| 4 delay (concurrent with imaging) | 16 | 16 |
-| 5 imaging (2 GPUs, ~120 GPU-s each) | 129 | 127 |
-| 6 QA after imaging | 8 | 8 |
-| total (incl. start-up) | 265 (4:25) | 261 (4:21) |
+| 1 preparation (per subband: build 8, chgcentre 10, read 5, AOFlagger 62, export 3; 15 in parallel; bad-antenna lookup overlapped) | 90 | 97 |
+| 2 sky model | 0.6 | 0.4 |
+| 3 bandpass solve (GPU, CASA scheme on the averaged V/M) / table / .B.flagged | 10.7 / 0.1 / 3.4 | 10.3 / 0.1 / 3.0 |
+| 3 applycal (incl. the imager's Stokes-I set) | 6.7 | 7.5 |
+| 4 delay (concurrent with imaging) | 11 | 14 |
+| 5 imaging (2 GPUs) | 102 | 98 |
+| 6 QA after imaging | 8.4 | 8.1 |
+| total (incl. start-up) | 224 (3:44) | 226 (3:46) |
 
-With `--watch` (replay of the 2026-12-02 main archive arrival, every file final 94 s after t0, 2-s
-polls) all subbands are ready at t0 + 101 s, prepared at t0 + 200 s, and the results are complete at
+The node was shared with other work during these runs (another agent's benchmarks between them);
+earlier runs of the same code took 3:54-4:11.
+
+With `--watch` (replay of the 2026-12-02 main archive arrival, commit 0c7e67b, not re-measured)
+all subbands were ready at t0 + 101 s, prepared at t0 + 200 s, and the results complete at
 t0 + 367 s; production starts staging at t0 + 749 s.
 
-`validate --only B,B.flagged,K,QA,inventory` restricts the comparison to some sections.
+`validate --only B,B.flagged,K,QA,inventory,flagversions,pdf` restricts the comparison to some
+sections.
