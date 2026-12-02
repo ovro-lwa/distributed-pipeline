@@ -1253,6 +1253,7 @@ def run(req: ImagingRequest) -> Dict:
     def write_restored(prefix, restored, channels, spec, ra, dec, hist) -> List[str]:
         return write(prefix, restored.result(), channels, spec, ra, dec, hist)
 
+    pending: List[Tuple[str, Stages, List[Tuple[Stages, Future]]]] = []
     with ThreadPoolExecutor(1) as writer, ThreadPoolExecutor(1) as restorer:
         for ti, prod in (product_order(req) if live else []):
             if req.claim_dir and not claim(req.claim_dir, prod.prefix):
@@ -1294,20 +1295,25 @@ def run(req: ImagingRequest) -> Dict:
                                                  hist))
                 pinfo[f"t{t:04d}" if t >= 0 else "all"] = cleaned.info
                 del cleaned
-            for rst, restored in restores:
-                restored.result()
-                pst.merge(rst)
+            # the restorations still running overlap the next product (their stage times are added at the end)
+            pending.append((prod.prefix, pst, restores))
             del imager, restores
             release_plans(spec.size > CACHE_MAX_SIZE)
             cp.get_default_memory_pool().free_all_blocks()
             writes.append((prod.prefix, futures))
             summary["products"][prod.prefix] = dict(info=pinfo, phase_centre=radec,
-                                                    subbands_mhz=[sb.mhz for sb in chans],
-                                                    stages=dict(pst.seconds))
+                                                    subbands_mhz=[sb.mhz for sb in chans])
             summary["timings"][name] = time.perf_counter() - t2
-            st.merge(pst)
             log.info("%s imaged in %.1f s: %s", name, time.perf_counter() - t2,
                      ", ".join(f"{k} {v:.1f}" for k, v in sorted(pst.seconds.items(), key=lambda kv: -kv[1])))
+        t3 = time.perf_counter()
+        for prefix, pst, restores in pending:
+            for rst, restored in restores:
+                restored.result()
+                pst.merge(rst)
+            summary["products"][prefix]["stages"] = dict(pst.seconds)
+            st.merge(pst)
+        st.seconds["wait for restorations"] += time.perf_counter() - t3
         t3 = time.perf_counter()
         for prefix, futures in writes:
             done = [fut.result() for fut in futures]
