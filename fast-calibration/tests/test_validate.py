@@ -327,3 +327,17 @@ def test_gsi_loader_check(tmp_path: Path) -> None:
     write_caltable(tmp_path / "t.B", sol)
     out = v.check_gsi_loader(fastcal, v.load_caltable(tmp_path / "t.B"))
     assert out["ok"], out
+
+
+def test_tree_inventory_flags_storage_manager_files(tmp_path):
+    from ovro_fastcal import validate
+    for name in ("ref", "cand"):
+        d = tmp_path / name / "tables" / "calibration_2026-12-02_23h.B" / "ANTENNA"
+        d.mkdir(parents=True)
+        (d / "table.dat").write_text("x")
+    (tmp_path / "cand" / "tables" / "calibration_2026-12-02_23h.B" / "ANTENNA" / "table.f0i").write_text("x")
+    ref = validate.ResultDir(tmp_path / "ref", "2026-12-02", "23h")
+    cand = validate.ResultDir(tmp_path / "cand", "2026-12-02", "23h")
+    inv = validate.tree_inventory(ref, cand)
+    assert inv["extra"] == ["tables/calibration_<DATE>_<LST>.B/ANTENNA/table.f0i"]
+    assert not inv["missing"]

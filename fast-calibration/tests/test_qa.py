@@ -53,6 +53,17 @@ def test_image_inputs_follow_production_globs(tmp_path):
     assert qa.image_inputs(ctx) == wanted
 
 
+def test_submit_accepts_exactly_the_production_inputs(tmp_path):
+    ctx = _context(str(tmp_path), sources=("CygA",))
+    pattern = qa._image_pattern(ctx)
+    assert pattern.match(f"CygA_spectrum_{TID}-0003-image.fits")
+    assert pattern.match(f"CygA_scintillation_{TID}-t0001-0003-image.fits")
+    for name in (f"CygA_spectrum_{TID}-MFS-image.fits", f"CasA_spectrum_{TID}-0003-image.fits",
+                 f"CygA_scintillation_{TID}-t0001-MFS-image.fits",
+                 f"CygA_spectrum_{TID}-horizon-mask.fits"):
+        assert not pattern.match(name), name
+
+
 def test_precomputed_serves_results_and_restores():
     calls = []
 
@@ -143,7 +154,11 @@ def test_run_qa_matches_production(tmp_path):
         if mode == "prod":
             production.module("qa").run_qa(run_ctx)
         else:
-            qa.run_qa(run_ctx, n_workers=2)
+            images = qa.image_inputs(run_ctx)
+            with qa.QAWorkerPool(run_ctx, n_workers=2) as pool:
+                assert all(pool.submit(f) for f in images[::2])      # the rest at finalize()
+                assert not pool.submit(os.path.join(run_ctx["web_spec_dir"], "other.fits"))
+                pool.finalize()
         outputs[mode] = root
     cmp = filecmp.dircmp(outputs["prod"], outputs["fast"])
 

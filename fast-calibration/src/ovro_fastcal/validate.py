@@ -639,6 +639,18 @@ def qa_inventory(ref: ResultDir, cand: ResultDir) -> Dict[str, Any]:
             "extra": sorted(set(cf) - set(rf)), "matched": {k: (rf[k], cf[k]) for k in sorted(set(rf) & set(cf))}}
 
 
+def tree_inventory(ref: ResultDir, cand: ResultDir) -> Dict[str, Any]:
+    """Every file of the result tree (tables/, QA/, ms/ ...), date/LST tokens normalised, present in only
+    one result.  Includes casacore storage-manager files (table.f0i, table.f0_TSM1, ...), so a table
+    written with a different layout than CASA's shows up here."""
+
+    def files(res: ResultDir) -> List[str]:
+        return [res.normalise(str(p.relative_to(res.root))) for p in res.root.rglob("*") if p.is_file()]
+
+    rf, cf = set(files(ref)), set(files(cand))
+    return {"n_ref": len(rf), "n_cand": len(cf), "missing": sorted(rf - cf), "extra": sorted(cf - rf)}
+
+
 def _read_image(path: Path) -> Tuple[np.ndarray, Any]:
     from astropy.io import fits
 
@@ -1037,6 +1049,12 @@ def validate(ref_dir: Path, cand_dir: Path, run_casa: bool = True,
         report["criteria"] += delay_criteria(kcmp)
     report["QA"] = compare_qa(ref, cand)
     report["criteria"] += qa_criteria(report["QA"])
+    inv = tree_inventory(ref, cand)
+    report["inventory"] = inv
+    report["criteria"].append(_criterion("inventory.tree", not inv["missing"] and not inv["extra"],
+                                         len(inv["missing"]) + len(inv["extra"]), "identical file list",
+                                         f"{inv['n_ref']} ref / {inv['n_cand']} cand files; missing e.g. "
+                                         f"{inv['missing'][:3]}; extra e.g. {inv['extra'][:3]}"))
     failed = [c["name"] for c in report["criteria"] if c["passed"] is False]
     report["verdict"] = "FAIL" if failed else "PASS"
     report["failed"] = failed

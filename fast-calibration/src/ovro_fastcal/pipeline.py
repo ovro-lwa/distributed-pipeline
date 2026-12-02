@@ -23,6 +23,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -31,7 +32,7 @@ from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 
-from . import applycal, bandpass, caltable, flagging, model, prepare, production, selection, solvedata
+from . import applycal, bandpass, caltable, flagging, flagversions, model, plots, prepare, production, qa, selection, solvedata
 
 log = logging.getLogger(__name__)
 
@@ -48,7 +49,8 @@ class Options:
     aoflagger_threads: int = 2
     keep_scratch: bool = False
     skip_cleanup: bool = False
-    qa_workers: int = 24
+    qa_workers: int = 12
+    plot_workers: int = 12
     imaging_overrides: Dict = field(default_factory=dict)   # ImagingConfig fields (gpus, gpu_python, ...)
     write_calibrated_ms: bool = False             # also write <subband>_cal.ms (DATA calibrated)
     solver: str = "gpu"                           # "gpu" (gpu_worker, converged) or "cpu" (CASA iteration replica)
@@ -63,6 +65,7 @@ class Options:
     timings: Dict[str, float] = field(default_factory=dict)
 
 
+CPUS = list(range(24))      # calim nodes: cores 24-47 belong to the data recorders
 WORKER_ENV = {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "KMP_BLOCKTIME": "0",
               "NUMPY_MADVISE_HUGEPAGE": "0"}
 
@@ -85,6 +88,7 @@ def prepare_subband(args) -> Dict:
     if not utils.set_phase_center(out_ms, {"obs_info": ctx_obs}):
         raise RuntimeError(f"chgcentre failed for {out_ms}")
     t2 = time.time()
+    flagversions.save_subband_flags(out_ms, out_ms.replace(".ms", "_flags_raw"))
     nflag = flagging.flag_antennas(out_ms, bad_ants)
     t3 = time.time()
     flagging.run_aoflagger(out_ms, aoflagger, strategy, threads)
@@ -160,7 +164,7 @@ def solve_subband(args) -> Dict:
 
 
 def bandpass_flagging(ctx: Dict, bp_path: str) -> Optional[str]:
-    """Production run_bandpass_flagging without its plots (made by bandpass_plots in the background)."""
+    """Production run_bandpass_flagging without its plots (plots.BandpassPlots draws them in the background)."""
     bpc = production.module("bandpass_calibration")
     saved = bpc.PLOTTING_AVAILABLE
     bpc.PLOTTING_AVAILABLE = False
@@ -170,35 +174,37 @@ def bandpass_flagging(ctx: Dict, bp_path: str) -> Optional[str]:
         bpc.PLOTTING_AVAILABLE = saved
 
 
-def _antenna_pages(args) -> str:
-    """Per-antenna bandpass plots (production generate_per_antenna_bpplots_pdf) for a subset of antennas."""
-    bp_path, flagged_path, idx, pdf, png_dir = args
-    bpc = production.module("bandpass_calibration")
-    gains, flags0, freqs, ants = bpc.load_bandpass_data(bp_path)
-    _, flags1, _, _ = bpc.load_bandpass_data(flagged_path)
-    sub = [ants[i] for i in idx]
-    bpc.generate_per_antenna_bpplots_pdf(gains[:, idx], flags0[:, idx], flags1[:, idx], freqs, sub,
-                                         pdf_output_path=pdf, png_output_dir=png_dir)
-    return pdf
+class FitsWatcher(threading.Thread):
+    """Hands each FITS image the imager has finished writing (size stable over two polls) to `submit`."""
 
+    def __init__(self, dirs: Sequence[str], submit, interval: float = 2.0):
+        super().__init__(name="fits-watcher", daemon=True)
+        self.dirs, self.submit, self.interval = list(dirs), submit, interval
+        self._sizes: Dict[str, int] = {}
+        self._done: set = set()
+        self._halt = threading.Event()
 
-def bandpass_plots(bp_path: str, flagged_path: str, ctx: Dict, nproc: int = 12) -> None:
-    """The plots run_bandpass_flagging makes (flag summary PNG, per-antenna PDF and PNGs), with the
-    production plotting functions; the per-antenna pages are drawn in parallel and joined with pdfunite."""
-    bpc = production.module("bandpass_calibration")
-    gains, flags0, freqs, ants = bpc.load_bandpass_data(bp_path)
-    _, flags1, _, _ = bpc.load_bandpass_data(flagged_path)
-    pdf = os.path.join(ctx["ood_dir"], f"bp_solutions_per_antenna_{ctx.get('time_identifier', 'unknown')}.pdf")
-    chunks = [list(c) for c in np.array_split(np.arange(len(ants)), nproc) if len(c)]
-    parts = [f"{pdf}.part{i:02d}" for i in range(len(chunks))]
-    with _pool(len(chunks)) as p:
-        res = p.map_async(_antenna_pages, [(bp_path, flagged_path, c, part, ctx["web_bp_dir"])
-                                           for c, part in zip(chunks, parts)])
-        bpc.summarize_and_plot_flags(flagged_path, flags0, flags1, freqs, ants, ctx)
-        res.get()
-    subprocess.run(["pdfunite", *parts, pdf], check=True)
-    for part in parts:
-        os.remove(part)
+    def _poll(self) -> None:
+        for d in self.dirs:
+            if not os.path.isdir(d):
+                continue
+            for name in os.listdir(d):
+                path = os.path.join(d, name)
+                if not name.endswith(".fits") or path in self._done:
+                    continue
+                size = os.path.getsize(path)
+                if size > 0 and self._sizes.get(path) == size:
+                    self._done.add(path)
+                    self.submit(path)
+                self._sizes[path] = size
+
+    def run(self) -> None:
+        while not self._halt.wait(self.interval):
+            self._poll()
+
+    def stop(self) -> None:
+        self._halt.set()
+        self.join()
 
 
 def solve_on_gpu(ms_list: Sequence[str], solve_dirs: Sequence[str], sources: Sequence[model.PointSource],
@@ -275,6 +281,7 @@ def apply_subband(args) -> Dict:
     freqs = prepare.subband_metadata(ms)["freqs"]
     J, bad = applycal.jones_at(cp, fl, sol_freq, freqs)
     t0 = time.time()
+    flagversions.save_subband_flags(ms, ms.replace(".ms", "_flags_preapply"))
     n = applycal.apply_to_subband(ms, spw, J, bad, out_dir, calibrated_ms)
     return {"data": out_dir, "new_flags": n, "seconds": time.time() - t0}
 
@@ -289,6 +296,18 @@ def _share_production_log_handlers() -> None:
             pkg.addHandler(h)
     pkg.setLevel(logging.INFO)
     pkg.propagate = False
+
+
+def write_flag_versions(ctx: Dict, groups: Dict[str, List[str]], ms_list: Sequence[str], t_flagdata: float,
+                        t_applycal: float) -> None:
+    """ms/<concat>.ms.flagversions as production's flagdata and applycal leave it (flagversions.py)."""
+    fv_dir = ctx["concat_ms"] + ".flagversions"
+    os.makedirs(fv_dir, exist_ok=True)
+    rows = len(groups) and prepare.rows_per_file(next(iter(groups.values()))[0])
+    for name, suffix in (("flagdata_1", "_flags_raw"), ("applycal_1", "_flags_preapply")):
+        prefixes = {sb: m.replace(".ms", suffix) for sb, m in zip(groups, ms_list)}
+        flagversions.write_flag_version(fv_dir, name, groups, prefixes, rows)
+    flagversions.write_version_list(fv_dir, [("flagdata_1", t_flagdata), ("applycal_1", t_applycal)])
 
 
 def delay_step(ctx: Dict, sources: Sequence[model.PointSource], ms_list: Sequence[str], nant: int) -> None:
@@ -326,12 +345,14 @@ def run(opts: Options) -> Dict:
     _share_production_log_handlers()
     ok = True
     plotter = None
+    fv_thread = None
     scratch = os.path.join(opts.scratch_dir, os.path.basename(ctx["working_dir"]))
     try:
         ctx["antenna_mapping"] = utils.load_antenna_mapping()
         groups = prepare.group_by_subband(ctx["obs_info"]["ms_files"])
         os.makedirs(scratch, exist_ok=True)
         bad = resolve_bad_antennas(ctx, opts)
+        t_flagdata = time.time()
         log.info("Bad antennas (%d): %s", len(bad), bad)
         ctx["bad_antennas"] = bad
 
@@ -370,9 +391,7 @@ def run(opts: Options) -> Dict:
         table_to_apply = flagged if flagged and os.path.exists(flagged) else bp_path
         if flagged:
             ctx["calibration_tables"]["bandpass_flagged"] = flagged
-            plot_ctx = {k: ctx[k] for k in ("qa_dir", "ood_dir", "web_bp_dir", "time_identifier")}
-            plotter = mp.get_context("spawn").Process(target=bandpass_plots, args=(bp_path, flagged, plot_ctx))
-            plotter.start()
+            plotter = plots.BandpassPlots(bp_path, flagged, ctx, n_workers=opts.plot_workers, cpus=CPUS).start()
         ctx["calibration_tables"]["bandpass"] = table_to_apply
         tim["3b_bandpass_flagging"] = time.time() - t0
 
@@ -384,8 +403,18 @@ def run(opts: Options) -> Dict:
             p.map(apply_subband, jobs)
         ctx["calibrated_data"] = cal_data
         tim["3c_applycal"] = time.time() - t0
+        fv_thread = threading.Thread(target=write_flag_versions, name="flagversions",
+                                     args=(ctx, groups, ms_list, t_flagdata, time.time()), daemon=True)
+        fv_thread.start()
 
-        # delay (CPU, MS reads) and imaging (GPU subprocesses) are independent: run them concurrently
+        # delay (CPU, MS reads) and imaging (GPU subprocesses) are independent: run them concurrently;
+        # QA of each image starts as soon as the imager has written it
+        qa_pool = None if opts.skip_qa else qa.QAWorkerPool(ctx, n_workers=opts.qa_workers, cpus=CPUS)
+        watcher = None
+        if qa_pool is not None and not opts.skip_imaging:
+            watcher = FitsWatcher([ctx["web_spec_dir"], ctx["web_scint_dir"], ctx["web_allsky_dir"]], qa_pool.submit)
+            watcher.start()
+
         def timed(name, fn, *args):
             t = time.time()
             r = fn(*args)
@@ -400,19 +429,26 @@ def run(opts: Options) -> Dict:
                 fut_delay.result()
             if fut_img is not None and not fut_img.result():
                 log.warning("Imaging step failed, but calibration tables may still be valid.")
+        if watcher is not None:
+            watcher.stop()
+        if qa_pool is not None:
+            t0 = time.time()
+            with qa_pool:
+                qa_pool.finalize()
+            tim["6_qa_after_imaging"] = time.time() - t0
         if plotter is not None:
             tw = time.time()
-            plotter.join()
+            plotter.wait()
             tim["3d_bandpass_plots_wait"] = time.time() - tw
-        if not opts.skip_qa:
-            from . import qa
-            t0 = time.time()
-            qa.run_qa(ctx, n_workers=opts.qa_workers)
-            tim["6_qa"] = time.time() - t0
+        if fv_thread is not None:
+            tw = time.time()
+            fv_thread.join()
+            tim["3e_flagversions_wait"] = time.time() - tw
         json.dump({"timings": tim, "bad_antennas": bad, "model_sources": ctx.get("model_sources"),
                    "subbands": {os.path.basename(s["ms"]): s["timings"] for s in subbands},
                    "solve": {os.path.basename(r["ms"]): r["timings"] for r in results}},
-                  open(os.path.join(ctx["qa_dir"], "fastcal_timings.json"), "w"), indent=1)
+                  open(os.path.join(scratch, "fastcal_timings.json"), "w"), indent=1)
+        log.info("Step wall times [s]: %s", ", ".join(f"{k} {v:.1f}" for k, v in tim.items()))
     except Exception:
         log.exception("Fast calibration failed")
         ok = False

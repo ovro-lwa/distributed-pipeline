@@ -108,9 +108,14 @@ defaults: solnorm=False, minblperant=4, refantmode='flex', fillgaps=0, parang=Fa
   flagged only for antenna-polarisations without any unflagged solution (verified: identical flags,
   |dV|/|V| 1e-7 on 2026-12-02 data).
 
-Fast pipeline: the averaging and solver replicate the above per SPW in numpy (15 SPWs in parallel),
-the table is written with casacore, `.B.flagged` by the production function, applycal in numpy into
-per-subband calibrated MSs.
+Fast pipeline: `bandpass.channel_solver` replicates the iteration above (as a generator yielding its
+chi2 / gradient / coherent-chi2 evaluations); `gpu_bandpass.solve_spws_casa` runs it for all 15 SPWs
+per channel in lockstep and evaluates the pending requests of all SPWs with fused CUDA kernels
+(single-precision residuals, double-precision sums); `cpu_kernels` (numba) is the CPU fallback.
+`gpu_bandpass.solve_spw_converged` (StefCal to convergence) is an option: it reaches the chi2
+minimum, which differs from CASA's unconverged solution by up to a few sigma on some solutions
+(validate.py FAIL), so it is not the default.  The table is written with casacore, `.B.flagged` by
+the production function, applycal in numpy into in-memory SubbandData.
 
 ## Step 4: delay diagnostic
 
@@ -118,6 +123,14 @@ per-subband calibrated MSs.
 (with the applycal flags), then `qa.analyze_and_plot_delays` against the reference delay table.
 
 ## Step 5/6: imaging and QA
+
+Fast pipeline: GPU imager (`imaging`, `_gpu_imager`) with the production WSClean parameters and
+output names; one deliberate deviation: the Cyg A / Cas A spectrum and scintillation products average
+4 channels before gridding (source_chan_avg; 1 reproduces native channels at ~25 s extra).  QA is the
+production code with its per-image work (imstat/imfit/snapshots) on a process pool, started per image
+as the imager writes it.
+
+Production:
 
 chgcentre to Cyg A / Cas A / zenith, WSClean (spectrum 512^2 Briggs 1 joined channels, scintillation
 with intervals-out 6, 3 full-sky 4096^2 Briggs 0 bands), only SPWs with unflagged data; QA (imstat/

@@ -429,6 +429,28 @@ class _Batch:
         return [float(c) for c in cp.asnumpy(chi)]
 
 
+def verify_constraints_batched(cp, W, pair, pa1, pa2, npair: int, nant: int, minblperant: int) -> np.ndarray:
+    """SolvableVisCal::verifyConstraints for one channel of several SPWs at once (device).
+
+    W (nspw, nrow, 2); pair (nspw, nrow) antenna-pair index per row; pa1/pa2 (nspw, npair).
+    Returns host bool (nspw, nant): antennas with at least minblperant baselines of positive weight
+    after iterative removal (the fixed point does not depend on the removal order)."""
+    nspw = W.shape[0]
+    base = cp.arange(nspw, dtype=cp.int64)[:, None]
+    blw = cp.bincount((base * npair + pair).ravel(), weights=W.sum(axis=2).ravel(), minlength=nspw * npair)
+    good = blw.reshape(nspw, npair) > 0
+    antok = cp.ones((nspw, nant), bool)
+    rows = cp.arange(nspw)[:, None]
+    while True:
+        gp = (good & antok[rows, pa1] & antok[rows, pa2]).astype(cp.float64).ravel()
+        nbl = (cp.bincount((base * nant + pa1).ravel(), weights=gp, minlength=nspw * nant)
+               + cp.bincount((base * nant + pa2).ravel(), weights=gp, minlength=nspw * nant)).reshape(nspw, nant)
+        bad = antok & (nbl < minblperant)
+        if not bool(bad.any()):
+            return cp.asnumpy(antok)
+        antok &= ~bad
+
+
 def solve_spws_casa(subbands, sources, nant: int, refant: int, minblperant: int = 4, minsnr: float = 3.0,
                     maxiter: int = 50, log=None):
     """CASA's iteration scheme (bandpass.channel_solver) for several SPWs at once on the GPU.
@@ -476,22 +498,27 @@ def solve_spws_casa(subbands, sources, nant: int, refant: int, minblperant: int 
     parerr = [np.zeros((nant, 2), np.float32) for _ in subbands]
     snr = [np.zeros((nant, 2), np.float32) for _ in subbands]
     rounds = 0
+    V = cp.empty((nspw, nrow, 2), cp.complex64)
+    Wd = cp.empty((nspw, nrow, 2), cp.float32)
+    pa1_d = cp.asarray(np.stack([p[0] for p in pa]))
+    pa2_d = cp.asarray(np.stack([p[1] for p in pa]))
     for ich in range(nchan - 1, -1, -1):
-        W_h = np.stack([np.asarray(x["W"][ich]) for x in subbands])            # (nspw, nrow, 2)
-        V = cp.asarray(np.stack([np.asarray(x["vis"][ich]) for x in subbands]))
+        for i, x in enumerate(subbands):                       # host -> device without a host-side stack
+            V[i].set(np.asarray(x["vis"][ich]))
+            Wd[i].set(np.asarray(x["W"][ich]))
         phase = delays * cp.asarray(kvec[:, ich])[:, None, None]
         M = (cp.asarray(fluxes[:, :, ich])[:, :, None] * cp.exp(1j * phase)).sum(axis=1).astype(cp.complex64)
+        antok_all = verify_constraints_batched(cp, Wd, pair, pa1_d, pa2_d, npair, nant, minblperant)
         gens, parok = {}, {}
-        row_ok = np.ones((nspw, nrow), np.float32)
         for i in range(nspw):
-            antok = bandpass._verify_constraints(W_h[i], pair_h[i][1], pa[i][0], pa[i][1], nant, minblperant)
+            antok = antok_all[i]
             parok[i] = np.repeat(antok[:, None], 2, axis=1)
             par[i][~antok] = 1.0
-            row_ok[i] = antok[a1_h[i]] & antok[a2_h[i]]
             if antok.any():
                 gens[i] = bandpass.channel_solver(par[i], parok[i], parerr[i], maxiter)
-        Wd = cp.asarray(W_h) * cp.asarray(row_ok)[:, :, None]
-        V *= (Wd > 0)
+        row_ok = cp.asarray(antok_all)[cp.arange(nspw)[:, None], a1] & cp.asarray(antok_all)[cp.arange(nspw)[:, None], a2]
+        Wd *= row_ok[:, :, None]
+        V *= Wd > 0
         batch = _Batch(cp, V, M, Wd, a1, a2, pair, npair, nant)
         results = {i: (False, {"why": "no antennas"}) for i in range(nspw) if i not in gens}
         pending = {i: next(g) for i, g in gens.items()}

@@ -77,6 +77,13 @@ bad-antenna list):
 | .B | 0.047 | 1.3e-4 | 0.47 | -3e-9 | 1.8e-4 | -0.04 % |
 | .B.flagged | 0.0057 | 2.7e-5 | 0.16 | -3e-9 | 1.2e-4 | -0.04 % |
 
+The per-subband AOFlagger flags equal production's full-band flags (checked against the production
+flag version in the channels where the gains differ most).  The largest per-channel differences
+(median amplitude ratio 0.96-1.02, common phase up to 8.8 deg) occur in 3 of 2880 channels (21.06,
+21.92 and 27.16 MHz, the last channel of its subband where the solve starts from CASA's initial
+guess), with identical data flags and the refant unflagged in both tables: low-SNR channels in which
+CASA's unconverged 6-7 step iteration amplifies single-precision rounding differences.
+
 K delays: |dtau| p99 0.0017 ns, identical flags.  QA: identical image geometry, Cyg A / Cas A fluxes
 within 2 % or 1 sigma in all 48 image measurements and 240 CSV rows, full-sky image noise within
 0.7-1.7 %.  The Cas A scintillation snapshot images differ in rms by up to 15 % (GPU imager vs WSClean,

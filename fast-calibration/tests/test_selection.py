@@ -17,3 +17,4 @@ def test_tilde_range_in_wavelengths_uses_ref_freq():
 def test_units():
     assert selection.parse_uvrange("1~2klambda") == [(1e3, 2e3, True)]
     assert selection.parse_uvrange(">0.5km") == [(500.0, np.inf, False)]
+

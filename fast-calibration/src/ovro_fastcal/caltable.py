@@ -61,12 +61,23 @@ def _main_desc(partype: str):
     return maketabdesc(cols)
 
 
+# fixed-shape array columns CASA stores directly (no indirect-array file table.f0i)
+FIXED_SHAPE = {"ANTENNA": {"OFFSET": 3, "POSITION": 3}, "OBSERVATION": {"TIME_RANGE": 2}}
+
+
 def _copy_subtable(src: str, dest: str, columns: Sequence[str], keep_rows: bool = True) -> None:
     """New table `dest` with `columns` of `src` in that order (CASA's layout) and, if keep_rows, its rows."""
     from casacore.tables import makecoldesc, maketabdesc, table
     s = table(src, ack=False)
     cols = [c for c in columns if c in s.colnames()]
-    desc = maketabdesc([makecoldesc(c, s.getcoldesc(c)) for c in cols])
+    fixed = FIXED_SHAPE.get(os.path.basename(dest.rstrip("/")), {})
+    descs = []
+    for c in cols:
+        cd = s.getcoldesc(c)
+        if c in fixed:
+            cd = {**cd, "option": 5, "ndim": 1, "shape": np.array([fixed[c]], np.int32)}
+        descs.append(makecoldesc(c, cd))
+    desc = maketabdesc(descs)
     nrow = s.nrows() if keep_rows else 0
     d = table(dest, desc, nrow=nrow, readonly=False, ack=False)
     for k, v in s.getkeywords().items():

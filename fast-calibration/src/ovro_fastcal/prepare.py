@@ -154,3 +154,12 @@ def load_solve_inputs(in_dir: str) -> Dict[str, np.ndarray]:
     out["phase_dir"] = np.asarray(meta["phase_dir"])
     out["solution_time"] = float(meta["solution_time"])
     return out
+
+
+def rows_per_file(ms: str) -> int:
+    """Number of rows of one input MS (one integration of one subband)."""
+    from casacore.tables import table
+    t = table(ms, ack=False)
+    n = t.nrows()
+    t.close()
+    return n
