@@ -349,7 +349,7 @@ class HostPrefetch:
     _tables: Optional[ThreadPoolExecutor] = None
 
     def __init__(self, rot: np.ndarray, on_read: Optional[Callable[["Channel", HostRows], None]] = None):
-        """on_read(channel, host_rows): further preparation in the background thread after a read."""
+        """on_read(channel, host_rows): further preparation after a read, in the tables thread."""
         self.rot = rot
         self.on_read = on_read
         self.order: List[Channel] = []
@@ -372,7 +372,7 @@ class HostPrefetch:
     def _read(self, ch: "Channel", with_vis: bool) -> HostRows:
         host = HostRows.read(ch.subband, ch.rows, self.rot, with_vis, True)
         if self.on_read is not None:
-            self.on_read(ch, host)
+            self.tables(self.on_read, ch, host)
         return host
 
     @staticmethod
@@ -832,7 +832,8 @@ class ProductImager:
             fut.set_exception(e)
 
     def _tables_ahead_for(self, ch: Channel, host: HostRows) -> None:
-        """Speculative: the layout the channel's samples will have; a different one is simply made later."""
+        """Speculative (in the tables thread): the layout the channel's samples will have and its tables; a
+        different layout is simply made later."""
         try:
             lay = self._layout(host_uvmax(ch.subband, host, self.chan_avg))
         except Exception:
@@ -840,7 +841,7 @@ class ProductImager:
             return
         fut = self._reserve(lay)
         if fut is not None:
-            HostPrefetch.tables(self._make_tables, fut, lay)
+            self._make_tables(fut, lay)
 
     def _inversion(self, s: Samples):
         """(Np, Nc, T, coarse gridder) of WSClean's small inversion for these samples, or None."""
