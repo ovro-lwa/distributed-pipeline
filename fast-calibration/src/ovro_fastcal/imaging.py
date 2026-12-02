@@ -33,8 +33,9 @@ SCINTILLATION_DIR = "scintillation_images"
 ALLSKY_DIR = "all_sky_images"
 # production _determine_channel_ranges: nominal subband MHz 18 <= f < 41, 41 <= f < 64, 64 <= f <= 82
 FULLSKY_BANDS: Tuple[Tuple[str, int, int], ...] = (("18-41MHz", 18, 40), ("41-64MHz", 41, 63), ("64-82MHz", 64, 82))
-# relative GPU time of one product (15 subbands, 6 integrations, A4000)
-PRODUCT_COST = {"spectrum": 0.35, "scintillation": 0.35, "fullsky": 1.0}
+# GPU seconds of one product (15 subbands, one hour, RTX A4000), to share the products between GPUs
+PRODUCT_COST = {"spectrum": 24.0, "scintillation": 31.0, "fullsky": 34.0}
+FULLSKY_COST = {"41-64MHz": 51.0}
 
 # WSClean options set per run by the pipeline or without effect on the images
 _IGNORED_OPTIONS = {"pol", "no-update-model-required", "data-column", "mem", "abs-mem", "parallel-reordering",
@@ -105,6 +106,8 @@ class ProductRequest:
     max_mhz: int = 1000
     per_interval: bool = False
     chan_avg: int = 1             # channels averaged before gridding (bandwidth smearing; small fields only)
+    accuracy: float = 1e-4        # gridding accuracy (NUFFT and w-term factorisation)
+    cost: float = 1.0             # expected GPU time (seconds), for sharing products between GPUs
 
 
 @dataclass
@@ -155,6 +158,11 @@ class ImagingConfig:
     gpu_cache_gb: float = 6.0                  # GPU memory for samples kept across major cycles (at most)
     nufft_pruned: bool = True                  # ttcalx_imager's pruned-FFT NUFFT (same transform, faster)
     source_chan_avg: int = 4                   # channels averaged for the 512 x 512 source images (1: none)
+    # gridding accuracy: the source images need 1e-5 for CLEAN to pick WSClean's components around a
+    # 30 kJy source (at 1e-4 the residual peak after the first major cycle is off by ~0.5 %, which changes
+    # the later minor cycles); the full-sky images match WSClean at 1e-4
+    source_accuracy: float = 1e-5
+    fullsky_accuracy: float = 1e-4
     shm_dir: Optional[str] = "/dev/shm"        # RAM disk for the shared Stokes-I set (None: system temp)
     cpu_affinity: Optional[str] = None         # taskset -c list for the imager processes
     nice: int = 0
@@ -243,12 +251,15 @@ def plan_targets(dirs: Mapping[str, Path], time_identifier: str, sources: Sequen
             continue
         targets.append(TargetRequest(name=name, kind="source", radec=config.sources[name], products=[
             ProductRequest(str(dirs["spectrum"] / f"{name}_spectrum_{time_identifier}"), "spectrum", config.spectrum,
-                           chan_avg=config.source_chan_avg),
+                           chan_avg=config.source_chan_avg, accuracy=config.source_accuracy,
+                           cost=PRODUCT_COST["spectrum"]),
             ProductRequest(str(dirs["scintillation"] / f"{name}_scintillation_{time_identifier}"), "scintillation",
-                           config.scintillation, per_interval=True, chan_avg=config.source_chan_avg)]))
+                           config.scintillation, per_interval=True, chan_avg=config.source_chan_avg,
+                           accuracy=config.source_accuracy, cost=PRODUCT_COST["scintillation"])]))
     targets.append(TargetRequest(name="Zenith", kind="zenith", radec=zenith, products=[
         ProductRequest(str(dirs["allsky"] / f"FullSky_zenith_{band}_{time_identifier}"), "fullsky", config.fullsky,
-                       lo, hi)
+                       lo, hi, accuracy=config.fullsky_accuracy,
+                       cost=FULLSKY_COST.get(band, PRODUCT_COST["fullsky"]))
         for band, lo, hi in FULLSKY_BANDS]))
     return targets
 
@@ -259,10 +270,10 @@ def split_targets(targets: Sequence[TargetRequest], n: int) -> List[List[TargetR
     units = [(ti, p) for ti, t in enumerate(targets) for p in t.products]
     groups: List[List[Tuple[int, ProductRequest]]] = [[] for _ in range(max(1, min(n, len(units))))]
     load = [0.0] * len(groups)
-    for ti, p in sorted(units, key=lambda u: -PRODUCT_COST[u[1].kind]):
+    for ti, p in sorted(units, key=lambda u: -u[1].cost):
         i = load.index(min(load))
         groups[i].append((ti, p))
-        load[i] += PRODUCT_COST[p.kind]
+        load[i] += p.cost
     out = []
     for g in groups:
         mine = [replace(t, products=[p for p in t.products if any(p is q for _, q in g)])

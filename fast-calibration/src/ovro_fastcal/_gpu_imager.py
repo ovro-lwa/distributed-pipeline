@@ -13,13 +13,15 @@ Emulated behaviour of the production WSClean 3.4 runs (imaging.py of the calibra
   (ttcalx_imager.weights); with ``-join-channels`` one density grid over all output channels
   (WSClean's MF weighting), otherwise one per output image (channel and interval).
 * Full w-term gridding: cuFINUFFT (pruned-FFT variant of ttcalx_imager) with an SVD factorisation of
-  exp(-2 pi i w (n - 1)) over the image's own range of n - 1 (ttcalx_imager.gridder conventions).
+  exp(-2 pi i w (n - 1)) over the image's own range of n - 1, on WSClean's pixel grid, with WSClean's
+  default small inversion: images made at the Nyquist size of the theoretical beam and
+  Fourier-resampled, models resampled down before degridding (``inversion_layout``).
 * CLEAN as radler's generic CLEAN with sub-minor optimisation (WSClean 3.4 source): ``-gain``,
   ``-mgain`` major-cycle thresholds, ``-niter``, ``-threshold``, ``-auto-mask``/``-auto-threshold``/
   ``-local-rms``, ``-horizon-mask``; with ``-join-channels`` peaks are found on the weighted channel
   average and each component's channel values are replaced by the weighted ``-fit-spectral-pol``
-  polynomial fit.  Every major cycle recomputes the residuals from the visibilities (direct
-  prediction for small models, degridding otherwise), including the final one.
+  polynomial fit.  Every major cycle recomputes the residuals from the visibilities (degridding as
+  WSClean), including the final one.
 * Restoring beam fitted per output channel and for the MFS image as WSClean (``fit_beam``); MFS
   images are the channel images averaged with the channel imaging-weight sums, the MFS model
   restored with the MFS beam.
@@ -50,7 +52,6 @@ from astropy.io import fits
 from ttcalx_imager.beam import SIGMA_TO_FWHM, to_fwhm_pa
 from ttcalx_imager.clean import Convolver, gaussian_kernel, horizon_mask, mad_std, rms_image
 from ttcalx_imager.fits import make_header
-from ttcalx_imager.gridder import dft_predict, from_ws, to_ws
 from ttcalx_imager.rotate import measures_uvw, parse_phase_centre, parse_phase_centre_chgcentre
 from ttcalx_imager.weights import WeightGrid
 
@@ -62,7 +63,6 @@ log = logging.getLogger("ovro_fastcal.gpu_imager")
 C_LIGHT = 299792458.0
 SVD_TOL = 1e-4          # max error of the w-term factorisation (ttcalx_imager default)
 NUFFT_EPS = 1e-4        # cuFINUFFT accuracy (ttcalx_imager default)
-DFT_MAX_WORK = 2e10     # components x samples below which the model is predicted directly
 
 
 class Stages:
@@ -86,6 +86,12 @@ class Stages:
 
 
 # ----------------------------------------------------------------------------- gridding
+
+# exp(i (a w + f y)): the w-term centring carrier times the one-row shift of the image grid (f y = 2 pi v d)
+_phase_c = cp.ElementwiseKernel(
+    "float64 a, float32 w, float32 y, float64 f", "complex64 out",
+    "double s, c; sincos(a * (double)w + f * (double)y, &s, &c); out = complex<float>((float)c, (float)s);",
+    "fastcal_phase_c")
 
 # a_k(w) by linear interpolation on the uniform w grid of the factorisation (w >= 0 after folding)
 _AK = """const float x = w * inv_dw; const int j = min(max((int)x, 0), n - 2);
@@ -124,23 +130,33 @@ def plans(N: int, eps: float = NUFFT_EPS, pruned: bool = True) -> list:
     return _PLANS[key]
 
 
-class WGridder:
-    """Gridding and degridding of an N x N image with the full w-term.
+def release_plans() -> None:
+    """Drop the NUFFT plans, the pruned-FFT buffers and CuPy's cached cuFFT plans of the finished product."""
+    _PLANS.clear()
+    cp.fft.config.get_plan_cache().clear()
+    pruned = sys.modules.get("ttcalx_imager.pruned")
+    if pruned is not None:
+        pruned.clear()
 
-    Conventions of ttcalx_imager.gridder: I(l, m) = Re sum_j c_j exp(2 pi i (u l + v m - w (n - 1))),
-    samples folded to w >= 0, NUFFT output in raw [ix(l), iy(m)] order (``to_ws`` gives the
-    WSClean/FITS [y, x] image).  exp(-2 pi i w (n - 1)) = exp(-2 pi i w c0) sum_k a_k(w) b_k(t) with
+
+class WGridder:
+    """Gridding and degridding of an N x N image with the full w-term, on WSClean's pixel grid.
+
+    Sign conventions of ttcalx_imager.gridder: I(l, m) = Re sum_j c_j exp(2 pi i (u l + v m - w (n - 1))),
+    samples folded to w >= 0.  Image row y, column x (WSClean/FITS [y, x] order) is at l = (x - N/2) d,
+    m = (N/2 - y) d here, the pixels WSClean's wgridder images (ducc0 rows m' = -m from -N/2 to N/2 - 1):
+    the NUFFT modes are shifted by one row (a phase exp(i 2 pi v d) per sample) instead of wrapping the
+    row m' = -N/2 to m' = +N/2.  exp(-2 pi i w (n - 1)) = exp(-2 pi i w c0) sum_k a_k(w) b_k(t) with
     t = (n - 1) - c0 centred on the image's own range of n - 1, so that a 512-pixel field near a
     source at |w| ~ 600 lambda needs a few terms, as the full sky at zenith.  Pixels beyond the
-    horizon (l^2 + m^2 > 1) are imaged as WSClean's wgridder (ducc0) does, with n - 1 = -1 - sqrt(l^2 + m^2 - 1);
-    WSClean's noise and local-RMS estimates include them.
+    horizon (l^2 + m^2 > 1) are imaged with n - 1 = -1 - sqrt(l^2 + m^2 - 1) as ducc0.
     """
 
     def __init__(self, N: int, scale_rad: float, wmax: float, tol: float = SVD_TOL, eps: float = NUFFT_EPS,
                  pruned: bool = True):
         self.N, self.sc = N, scale_rad
         j = (cp.arange(N, dtype=cp.float64) - N // 2) * scale_rad
-        r2 = j[:, None] ** 2 + j[None, :] ** 2
+        r2 = j[:, None] ** 2 + (j[None, :] + scale_rad) ** 2         # raw [ix(l), iy(m)], m one row up
         nm1 = cp.where(r2 <= 1.0, -r2 / (cp.sqrt(cp.maximum(1.0 - r2, 0.0)) + 1.0),
                        -1.0 - cp.sqrt(cp.maximum(r2 - 1.0, 0.0)))
         lo = float(nm1.min())
@@ -168,39 +184,98 @@ class WGridder:
         del x
         self.b_re = [cp.asarray(Vh[k].real, cp.float32) for k in range(K)]
         self.b_im = [cp.asarray(Vh[k].imag, cp.float32) for k in range(K)]
-        self.plans = plans(N, eps, pruned)
+        self._plan_key = (N, eps, pruned)
+
+    @property
+    def plans(self) -> list:
+        return plans(*self._plan_key)
+
+    def release(self) -> None:
+        """Drop this size's NUFFT plans: they keep the last sample coordinates and sort buffers on the GPU."""
+        _PLANS.pop(self._plan_key, None)
 
     def _setpts(self, t: int, s: "Samples") -> None:
-        if self.plans[t + 1] is not s.token:
+        """Point the type-t plan at the samples, in this grid's pixel scale (the samples' x, y are for theirs)."""
+        key = (s.token, self.sc)
+        if self.plans[t + 1] != key:
             if cp.cuda.runtime.memGetInfo()[0] < 64 * s.npts + (1 << 30):
                 cp.get_default_memory_pool().free_all_blocks()
-            self.plans[t - 1].setpts(s.x, s.y)
-            self.plans[t + 1] = s.token
+            self.plans[t - 1].setpts(*s.coords(self.sc))
+            self.plans[t + 1] = key
 
     def grid(self, s: "Samples", vis: cp.ndarray) -> cp.ndarray:
         """Weighted, unnormalised image (WSClean [y, x] order) of unfolded visibilities ``vis``."""
         self._setpts(1, s)
         c = cp.where(s.flip, cp.conj(vis), vis) * s.wt
-        c *= cp.exp(-2j * np.pi * self.c0 * s.wf).astype(cp.complex64)
+        c *= _phase_c(-2 * np.pi * self.c0, s.wf, s.y, self.sc / s.sc)
         acc = cp.zeros((self.N, self.N), cp.float32)
         ca = cp.empty_like(c)
         n = np.int32(self.a_re[0].size)
         for k in range(self.K):
             _ak_times(c, s.wf, self.a_re[k], self.a_im[k], self.inv_dw, n, ca)
             _bk_acc_re(self.plans[0].execute(ca), self.bj, self.bt, self.b_re[k], self.b_im[k], acc)
-        return to_ws(acc)
+        return acc.T[::-1, :]
 
     def degrid(self, s: "Samples", model_ws: cp.ndarray) -> cp.ndarray:
         """Unfolded visibilities of a model image [Jy/pixel, WSClean order] (adjoint of ``grid``)."""
         self._setpts(2, s)
-        m = from_ws(model_ws).astype(cp.float32)
+        m = cp.ascontiguousarray(model_ws[::-1, :].T, dtype=cp.float32)
         q = cp.zeros(s.npts, cp.complex64)
         n = np.int32(self.a_re[0].size)
         for k in range(self.K):
             r = self.plans[1].execute(_bk_conj_times(m, self.bj, self.bt, self.b_re[k], self.b_im[k]))
             _ak_conj_acc(r, s.wf, self.a_re[k], self.a_im[k], self.inv_dw, n, q)
-        q *= cp.exp(2j * np.pi * self.c0 * s.wf).astype(cp.complex64)
+        q *= cp.conj(_phase_c(-2 * np.pi * self.c0, s.wf, s.y, self.sc / s.sc))
         return cp.where(s.flip, cp.conj(q), q)
+
+
+def inversion_layout(N: int, scale_rad: float, theo_rad: float, padding: float = 1.2
+                     ) -> Optional[Tuple[int, int, int, float]]:
+    """WSClean 3.4's small inversion (default on; MSGridderBase::initializeMetaData, CalculateFFTSize,
+    WGriddingMSGridder): the N x N image is padded to Np, imaged at the Nyquist resolution of the
+    theoretical beam on Nc < Np pixels (the wgridder fills the central T = Nc / padding of them, the rest
+    is zero) and Fourier-resampled to Np, then the central N are kept.  Returns (Np, Nc, T, coarse
+    scale) or None when no smaller inversion size applies."""
+    from ttcalx_imager.weights import padded_size
+    Np = padded_size(N, padding)
+    total = Np * scale_rad
+    size = int(math.ceil(total * 2 / theo_rad))
+    size += (4 - size % 4) % 4
+
+    def low_primes(n: int) -> bool:
+        while n > 7:
+            for p in (2, 3, 5, 7):
+                if n % p == 0:
+                    n //= p
+                    break
+            else:
+                return False
+        return True
+
+    while not low_primes(size) and size < Np:
+        size += 4
+    if size >= Np:
+        return None
+    Nc = max(size, 32)
+    T = int(math.ceil(Nc / padding))
+    T = min(T + (4 - T % 4) % 4, Nc)
+    return Np, Nc, T, Np * scale_rad / Nc
+
+
+def fourier_resample(img: cp.ndarray, n_out: int) -> cp.ndarray:
+    """schaapcommon::fft::Resampler (square images): the spectrum's low-frequency block copied into the new
+    size (the x Nyquist column only when downsampling), scaled as WSClean (values kept when upsampling,
+    the sum kept when downsampling)."""
+    n_in = img.shape[0]
+    F = cp.fft.rfft2(img.astype(cp.float32))
+    mn = min(n_in, n_out)
+    mid = mn // 2
+    rows = cp.arange(mn) - mid
+    G = cp.zeros((n_out, n_out // 2 + 1), cp.complex64)
+    G[rows % n_out, :mid] = F[rows % n_in, :mid]
+    if n_in >= n_out:
+        G[rows % n_out, n_out // 2] = F[rows % n_in, n_in // 2]
+    return (cp.fft.irfft2(G, s=(n_out, n_out)) * (float(n_out) ** 2 / float(mn) ** 2)).astype(cp.float32)
 
 
 # chgcentre's re-phasing of one sample: vis * exp(2 pi i (w_old - w_new) f / c), phase in double precision
@@ -241,7 +316,7 @@ class Samples:
         r = (flat // nchan).astype(cp.int32)
         lf = lamf[flat % nchan]
         uvw = cp.asarray(uvw_new)
-        self.u, self.v, w = (uvw[r, k] * lf for k in range(3))
+        self.u, self.v, w = ((uvw[r, k] * lf).astype(cp.float32) for k in range(3))
         self.nw = natw.ravel()[flat] if natw.ndim == 2 else natw[r]
         self.vis = None
         if with_vis:
@@ -254,10 +329,12 @@ class Samples:
         self.npts = int(w.size)
         self.uvmax = float(cp.sqrt(self.u ** 2 + self.v ** 2 + w ** 2).max()) if self.npts else 0.0
         self.flip = w < 0
-        sg = cp.where(self.flip, -1.0, 1.0)
-        self.x = (2 * np.pi * scale_rad * self.u * sg).astype(cp.float32)
-        self.y = (2 * np.pi * scale_rad * self.v * sg).astype(cp.float32)
-        self.wf = (w * sg).astype(cp.float32)
+        sg = cp.where(self.flip, np.float32(-1), np.float32(1))
+        f = np.float32(2 * np.pi * scale_rad)
+        self.x = self.u * sg * f
+        self.y = self.v * sg * f
+        self.wf = w * sg
+        del sg
         self.sc = scale_rad
         self.wt: Optional[cp.ndarray] = None
         self.sumw = 0.0
@@ -267,14 +344,15 @@ class Samples:
         self.wt = wg.weights(self.u, self.v, self.nw)
         self.sumw = float(self.wt.sum())
 
-    def unfolded_uvw(self) -> Tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
-        """Per-sample (u, v, w) [lambda] float32 as stored (before folding to w >= 0)."""
-        sg = cp.where(self.flip, -1.0, 1.0).astype(cp.float32)
-        f = np.float32(1.0 / (2 * np.pi * self.sc))
-        return self.x * f * sg, self.y * f * sg, self.wf * sg
+    def coords(self, scale_rad: float) -> Tuple[cp.ndarray, cp.ndarray]:
+        """NUFFT coordinates (2 pi u scale, 2 pi v scale) for a pixel scale (new arrays for another scale)."""
+        if scale_rad == self.sc:
+            return self.x, self.y
+        f = np.float32(scale_rad / self.sc)
+        return self.x * f, self.y * f
 
     def drop_density_inputs(self) -> None:
-        """u, v (float64) and natural weights are only needed for the weights."""
+        """u, v and the natural weights are only needed for the weights."""
         self.u = self.v = self.nw = None
 
     @property
@@ -406,6 +484,8 @@ extern "C" __global__ void hogbom_joined(const float* __restrict__ psf, const in
 _hogbom_joined = cp.RawKernel(_JOINED_HOGBOM, "hogbom_joined")
 MAX_JOINED_CHANNELS = 64
 BEAM_FIT_THREADS = 8
+# images at least this large use one small-inversion size for all their channels
+SHARED_INVERSION_MIN_SIZE = 2048
 # samples are kept across major cycles for images up to this size, leaving this much device memory free
 CACHE_MAX_SIZE = 1024
 CACHE_RESERVE_BYTES = 7e9
@@ -580,16 +660,76 @@ class Restored:
 class ProductImager:
     """Images, cleans and restores the output channels of one WSClean-equivalent run."""
 
-    def __init__(self, spec: CleanSpec, rot: np.ndarray, wmax: float, cache_bytes: float,
-                 stages: Optional[Stages] = None, pruned: bool = True, chan_avg: int = 1):
+    def __init__(self, spec: CleanSpec, rot: np.ndarray, wmax: float, uvwmax: float, cache_bytes: float,
+                 stages: Optional[Stages] = None, pruned: bool = True, chan_avg: int = 1,
+                 accuracy: float = NUFFT_EPS):
         self.stages = stages or Stages()
+        self.accuracy = accuracy
+        self.uvwmax = uvwmax
         self.chan_avg = chan_avg
         self.spec = spec
         self.rot = rot
         self.sc = math.radians(spec.scale_deg)
         self.cache_bytes = cache_bytes
-        with self.stages("w-term tables"):
-            self.G = WGridder(spec.size, self.sc, wmax * 1.0001 + 1e-6, pruned=pruned)
+        self.wmax = wmax * 1.0001 + 1e-6
+        self.pruned = pruned
+        self._coarse: Dict[Tuple[int, float], WGridder] = {}
+        self._full: Optional[WGridder] = None
+        self._last: Optional[Tuple[int, float]] = None
+
+    @property
+    def G(self) -> WGridder:
+        """Gridder of the full N x N image (made when an image needs no small inversion)."""
+        if self._full is None:
+            with self.stages("w-term tables"):
+                self._full = WGridder(self.spec.size, self.sc, self.wmax, self.accuracy, self.accuracy,
+                                      self.pruned)
+        return self._full
+
+    def _inversion(self, s: Samples):
+        """(Np, Nc, T, coarse gridder) of WSClean's small inversion for these samples, or None."""
+        # large images: one inversion size for all channels (that of the highest frequency), so that one set
+        # of NUFFT plans stays on the GPU (WSClean sizes each channel; full-sky noise and fluxes unchanged)
+        uvmax = self.uvwmax if self.spec.size >= SHARED_INVERSION_MIN_SIZE else s.uvmax
+        lay = inversion_layout(self.spec.size, self.sc, 1.0 / uvmax) if uvmax > 0 else None
+        if lay is None:
+            return None
+        Np, Nc, T, sc_c = lay
+        key = (T, sc_c)
+        if self._last is not None and self._last != key:
+            self._coarse[self._last].release()      # each channel has its own size: keep one set of plans
+        self._last = key
+        if key not in self._coarse:
+            with self.stages("w-term tables"):
+                self._coarse[key] = WGridder(T, sc_c, self.wmax, self.accuracy, self.accuracy, self.pruned)
+        return Np, Nc, T, self._coarse[key]
+
+    def grid(self, s: Samples, vis: cp.ndarray) -> cp.ndarray:
+        """Unnormalised image of the samples as WSClean makes it (small inversion and resampling, or direct)."""
+        if self.spec.size > CACHE_MAX_SIZE:          # large images: hand cached blocks back before each pass
+            cp.get_default_memory_pool().free_all_blocks()
+        inv = self._inversion(s)
+        if inv is None:
+            return self.G.grid(s, vis)
+        Np, Nc, T, G = inv
+        coarse = cp.zeros((Nc, Nc), cp.float32)
+        d = (Nc - T) // 2
+        coarse[d:d + T, d:d + T] = G.grid(s, vis)
+        o = (Np - self.spec.size) // 2
+        return fourier_resample(coarse, Np)[o:o + self.spec.size, o:o + self.spec.size]
+
+    def degrid(self, s: Samples, model: cp.ndarray) -> cp.ndarray:
+        """Model visibilities as WSClean predicts them (model resampled to the inversion size, or direct)."""
+        inv = self._inversion(s)
+        if inv is None:
+            return self.G.degrid(s, model)
+        Np, Nc, T, G = inv
+        N = self.spec.size
+        o = (Np - N) // 2
+        padded = cp.zeros((Np, Np), cp.float32)
+        padded[o:o + N, o:o + N] = model
+        d = (Nc - T) // 2
+        return G.degrid(s, cp.ascontiguousarray(fourier_resample(padded, Nc)[d:d + T, d:d + T]))
 
     def image(self, channels: Sequence[Channel]) -> Restored:
         """Joined channels share weights and CLEAN; otherwise each channel is an independent image.  If the GPU
@@ -623,6 +763,8 @@ class ProductImager:
         t0 = time.perf_counter()
 
         def part(ch: Channel, vis: bool = True) -> Samples:
+            if N > CACHE_MAX_SIZE:
+                cp.get_default_memory_pool().free_all_blocks()
             with st("rotate + upload samples"):
                 return Samples(ch.subband, ch.rows, self.rot, self.sc, with_vis=vis, chan_avg=self.chan_avg)
 
@@ -636,7 +778,6 @@ class ProductImager:
                 del s
             with st("weights"):
                 shared.finalize()
-        G = self.G
         cache: Dict[int, Samples] = {}
         weights: Dict[int, Tuple[np.ndarray, float]] = {}
         free = cp.cuda.runtime.memGetInfo()[0] + cp.get_default_memory_pool().free_bytes()
@@ -676,17 +817,20 @@ class ProductImager:
                 psfs.append(cp.zeros((N, N), cp.float32))
                 sumw.append(0.0)
                 theo.append(1.0)
+                del s
                 continue
             with st("grid (NUFFT + w-terms)"):
-                R.append(G.grid(s, s.vis) / s.sumw)
-                p = G.grid(s, cp.ones(s.npts, cp.complex64))
+                R.append(self.grid(s, s.vis) / s.sumw)
+                p = self.grid(s, cp.ones(s.npts, cp.complex64))
                 psfs.append(p / p[N // 2, N // 2])
             sumw.append(s.sumw)
             theo.append(1.0 / s.uvmax / self.sc)
+            del s, p                 # before the next channel's samples are built
         t_dirty = time.perf_counter() - t0
         M = [cp.zeros((N, N), cp.float32) for _ in channels]
         live = [i for i, w in enumerate(sumw) if w > 0]
-        info = dict(samples=npts, w_terms=G.K, wmax=G.wmax, seconds_dirty=t_dirty)
+        info = dict(samples=npts, wmax=self.wmax, seconds_dirty=t_dirty,
+                    inversions=sorted([k[0] for k in self._coarse]) or [self.spec.size])
         if live and sp.niter > 0:
             wts = np.asarray([sumw[i] for i in live])
             theo_mfs = min(theo[i] for i in live)
@@ -698,14 +842,11 @@ class ProductImager:
                 for j, i in enumerate(live):
                     s = samples(i)
                     m = Ml[j]
-                    with st("predict (DFT / degrid)"):
-                        if int(cp.count_nonzero(m)) * s.npts <= DFT_MAX_WORK:
-                            pred = dft_predict(*s.unfolded_uvw(), m, self.sc)
-                        else:
-                            pred = G.degrid(s, m)
+                    with st("predict (degrid)"):
+                        pred = self.degrid(s, m)
                     with st("grid (NUFFT + w-terms)"):
-                        out.append(G.grid(s, s.vis - pred) / s.sumw)
-                    del pred
+                        out.append(self.grid(s, s.vis - pred) / s.sumw)
+                    del pred, s
                 return cp.stack(out)
 
             Rl, Ml, cinfo = D.deconvolve(cp.stack([R[i] for i in live]), residual, theo_mfs)
@@ -755,17 +896,19 @@ class ProductImager:
 
 # ----------------------------------------------------------------------------- driver
 
-def max_w(subbands: Sequence[Subband], rot: np.ndarray) -> float:
-    """Largest |w| [lambda] of the unflagged samples in the target frame."""
-    wmax = 0.0
+def max_uvw(subbands: Sequence[Subband], rot: np.ndarray) -> Tuple[float, float]:
+    """Largest |w| and |uvw| [lambda] of the unflagged samples in the target frame."""
+    wmax = uvwmax = 0.0
     for sb in subbands:
         used = sb.ok.any(axis=1)
         if not used.any():
             continue
         ti = sb.tidx[used]
-        w = rot[ti, sb.a1[used], 2] - rot[ti, sb.a2[used], 2]
-        wmax = max(wmax, float(np.abs(w).max()) * float(sb.freqs[sb.ok.any(axis=0)].max()) / C_LIGHT)
-    return wmax
+        uvw = rot[ti, sb.a1[used]] - rot[ti, sb.a2[used]]
+        fmax = float(sb.freqs[sb.ok.any(axis=0)].max()) / C_LIGHT
+        wmax = max(wmax, float(np.abs(uvw[:, 2]).max()) * fmax)
+        uvwmax = max(uvwmax, float(np.sqrt((uvw ** 2).sum(axis=1)).max()) * fmax)
+    return wmax, uvwmax
 
 
 def rotation_table(info: ArrayInfo, times: np.ndarray, ra: float, dec: float) -> np.ndarray:
@@ -857,9 +1000,8 @@ def run(req: ImagingRequest) -> Dict:
     per-stage breakdown, per-product info).  FITS files are written in a background thread."""
     t0 = time.perf_counter()
     st = Stages()
-    with st("start-up: NUFFT plans"):
-        for n in sorted({p.spec.size for t in req.targets for p in t.products}):
-            plans(n, NUFFT_EPS, req.nufft_pruned)
+    with st("start-up: CUDA and cuFFT"):          # overlaps the preparation of the Stokes-I set
+        plans(64, NUFFT_EPS, req.nufft_pruned)
     with st("wait for the Stokes-I set"):
         wait_for(os.path.join(req.set_dir, "READY"), req.wait_seconds)
     with st("map the Stokes-I set"):
@@ -902,8 +1044,8 @@ def run(req: ImagingRequest) -> Dict:
                     continue
                 os.makedirs(os.path.dirname(prod.prefix), exist_ok=True)
                 pst = Stages()
-                imager = ProductImager(spec, rot, max_w(chans, rot), req.gpu_cache_gb * 1e9, pst, req.nufft_pruned,
-                                       prod.chan_avg)
+                imager = ProductImager(spec, rot, *max_uvw(chans, rot), req.gpu_cache_gb * 1e9, pst,
+                                       req.nufft_pruned, prod.chan_avg, prod.accuracy)
                 futures = [writer.submit(write_horizon_mask, prod.prefix, spec)]
                 pinfo: Dict = {}
                 for t in (range(nint) if prod.per_interval else [-1]):
@@ -914,6 +1056,7 @@ def run(req: ImagingRequest) -> Dict:
                     futures.append(writer.submit(write, prefix, res, channels, spec, ra, dec, hist))
                     pinfo[f"t{t:04d}" if t >= 0 else "all"] = res.info
                 del imager
+                release_plans()
                 cp.get_default_memory_pool().free_all_blocks()
                 writes.append((prod.prefix, futures))
                 summary["products"][prod.prefix] = dict(info=pinfo, phase_centre=radec,

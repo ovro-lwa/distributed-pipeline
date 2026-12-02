@@ -84,8 +84,8 @@ def test_split_targets_balances_products():
     assert len(two) == 2
     prods = sorted(p.prefix for g in two for t in g for p in t.products)
     assert prods == sorted(p.prefix for t in targets for p in t.products)
-    loads = [sum(imaging.PRODUCT_COST[p.kind] for t in g for p in t.products) for g in two]
-    assert max(loads) - min(loads) <= max(imaging.PRODUCT_COST.values())
+    loads = [sum(p.cost for t in g for p in t.products) for g in two]
+    assert max(loads) - min(loads) <= max(p.cost for t in targets for p in t.products)
     for g in two:      # targets keep their phase centre and order
         assert [t.name for t in g] == [t.name for t in targets if t.name in {x.name for x in g}]
 
@@ -180,7 +180,23 @@ class _Pts:
         self.wf = cp.asarray(w * sg, cp.float32)
         self.wt = cp.asarray(rng.uniform(0.5, 1.5, u.size), cp.float32)
         self.npts = u.size
+        self.sc = sc
         self.token = object()
+
+    def coords(self, scale):
+        f = np.float32(scale / self.sc)
+        return self.x * f, self.y * f
+
+
+def _direct_image(u, v, w, c, N, sc, pixels):
+    """Direct sum Re sum_j c_j exp(2 pi i (u l + v m - w (n - 1))) at WSClean pixels (y, x)."""
+    out = []
+    for y, x in pixels:
+        l, m = (x - N // 2) * sc, (N // 2 - y) * sc
+        r2 = l * l + m * m
+        n1 = math.sqrt(1 - r2) - 1 if r2 <= 1 else -1 - math.sqrt(r2 - 1)      # beyond the horizon as ducc0
+        out.append(np.real(np.sum(c * np.exp(2j * np.pi * (u * l + v * m - w * n1)))))
+    return np.asarray(out)
 
 
 @gpu
@@ -194,18 +210,43 @@ def test_wgridder_matches_direct_sum(N, scale_deg, wmax):
     vis = (rng.normal(size=u.size) + 1j * rng.normal(size=u.size)).astype(np.complex64)
     G = gi.WGridder(N, sc, wmax)
     img = G.grid(s, cp.asarray(vis)).get()
-    wt = s.wt.get()
-    for y, x in [(N // 2, N // 2), (N // 2 + 17, N // 2 - 40), (N // 5, 3 * N // 5)]:
-        l = (x - N // 2) * sc
-        m = (((N - y) % N) - N // 2) * sc
-        n1 = math.sqrt(1 - l * l - m * m) - 1
-        ref = np.real(np.sum(wt * vis * np.exp(2j * np.pi * (u * l + v * m - w * n1))))
-        assert abs(img[y, x] - ref) < 1e-3 * np.abs(img).max()
+    pixels = [(N // 2, N // 2), (N // 2 + 17, N // 2 - 40), (N // 5, 3 * N // 5), (0, N // 2), (N - 1, 3)]
+    ref = _direct_image(u, v, w, s.wt.get() * vis, N, sc, pixels)
+    got = np.asarray([img[p] for p in pixels])
+    assert np.abs(got - ref).max() < 1e-3 * np.abs(img).max()
+    # degridding is the adjoint of gridding: <grid(c), M> = Re sum_j c_j conj(degrid(M)_j)
     model = cp.zeros((N, N), cp.float32)
     model[N // 2 + 9, N // 2 - 30] = 2.0
+    model[1, N - 2] = -1.0
     pred = G.degrid(s, model)
-    ref = gi.dft_predict(cp.asarray(u, cp.float32), cp.asarray(v, cp.float32), cp.asarray(w, cp.float32), model, sc)
-    assert float(cp.abs(pred - ref).max()) < 1e-3 * float(cp.abs(ref).max())
+    lhs = float((G.grid(s, cp.asarray(vis)) * model).sum())
+    rhs = float(cp.real(cp.sum(cp.asarray(vis) * s.wt * cp.conj(pred))))
+    assert abs(lhs - rhs) < 1e-3 * abs(lhs)
+
+
+@gpu
+def test_inversion_layout():
+    sc = math.radians(0.03125)
+    Np, Nc, T, coarse = gi.inversion_layout(512, sc, 1 / 300.0)
+    # 616 * scale * 2 * 300 -> 202 -> multiple of 4 with factors <= 7: 216; central 216 / 1.2 = 180
+    assert (Np, Nc, T) == (616, 216, 180)
+    assert math.isclose(coarse, Np * sc / Nc)
+    assert gi.inversion_layout(512, sc, sc) is None          # beam sampled at the pixel scale: no small inversion
+
+
+@gpu
+def test_fourier_resample_keeps_band_limited_image():
+    n, m = 96, 616
+    rng = np.random.default_rng(5)
+    spec = cp.zeros((n, n), cp.complex128)
+    for _ in range(6):
+        a, b = rng.integers(-20, 20, 2)
+        spec[int(a) % n, int(b) % n] += rng.normal()
+    img = cp.real(cp.fft.ifft2(spec)).astype(cp.float32)
+    up = gi.fourier_resample(img, m)
+    assert up.shape == (m, m)
+    back = gi.fourier_resample(up, n) * (n / m) ** 2      # upsampling keeps values, downsampling the sum
+    assert float(cp.abs(back - img).max()) < 1e-4 * float(cp.abs(img).max())
 
 
 def _gaussian_psf(N, sigma):
