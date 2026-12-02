@@ -49,6 +49,7 @@ class Options:
     scratch_dir: str
     nproc: int = 15
     bad_antennas: Optional[List[int]] = None      # None: production MNC lookup
+    bad_antennas_source: str = "given list"       # where a given bad_antennas list came from (logged, recorded)
     badants_pythons: Sequence[str] = site_config.BADANTS_PYTHONS   # bad-antenna lookup, first answer used
     skip_mnc_flagging: bool = False
     single_source: Optional[str] = None
@@ -223,6 +224,8 @@ def stage_and_prepare_subband(args) -> Dict:
 
 def resolve_bad_antennas(ctx: Dict, opts: Options) -> List[int]:
     if opts.bad_antennas is not None:
+        ctx["bad_antennas_source"] = opts.bad_antennas_source
+        log.info("Bad antennas (%s): %s", opts.bad_antennas_source, sorted(set(opts.bad_antennas)))
         return sorted(set(opts.bad_antennas))
     if opts.skip_mnc_flagging:
         return []

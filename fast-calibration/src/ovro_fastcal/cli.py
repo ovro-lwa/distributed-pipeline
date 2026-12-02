@@ -25,9 +25,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                     help="comma-separated interpreters for the MNC bad-antenna helper, tried in order (default: "
                          f"{','.join(site_config.BADANTS_PYTHONS)}); production's own lookup is "
                          f"{site_config.DEVELOPMENT_PYTHON} alone")
-    ap.add_argument("--replay-production-badants", action="store_true",
-                    help="look bad antennas up the way production does (development env only), to reproduce "
-                         "production's products when its lookup failed")
+    ap.add_argument("--replay-production-badants", default=None, metavar="LOG",
+                    help="use the bad antennas of the production run whose log is LOG (its lookup outcome: "
+                         "failed -> ADDITIONAL list, empty -> FALLBACK list), to reproduce its products; a "
+                         "successful production lookup is not in its log: use --bad-antennas then")
     ap.add_argument("--single_source", default=None, help="restrict the sky model to one source")
     ap.add_argument("--aoflagger-threads", type=int, default=2,
                     help="AOFlagger threads (executable -j) or processes (Python bindings) per subband")
@@ -100,6 +101,18 @@ def parse_cpus(spec: str) -> List[int]:
     return out
 
 
+def replay_badants(log_path: str):
+    """Bad antennas of a production run from its log (flagging.replay_bad_antennas)."""
+    from . import flagging, production
+    cfg = production.module("pipeline_config")
+    with open(log_path, errors="replace") as f:
+        text = f.read()
+    try:
+        return flagging.replay_bad_antennas(text, cfg.ADDITIONAL_BAD_ANTENNAS, cfg.FALLBACK_BAD_ANTENNAS)
+    except ValueError as exc:
+        raise SystemExit(f"--replay-production-badants {log_path}: {exc}")
+
+
 def write_casarc(directory: str, measures: str = site_config.MEASURES_DIRECTORY) -> str:
     """A casarc in `directory` that points casacore at `measures` (read-only use); returns its path."""
     os.makedirs(directory, exist_ok=True)
@@ -139,8 +152,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     if a.replay_production_badants and (a.badants_python or bad is not None):
         raise SystemExit("--replay-production-badants cannot be combined with --badants-python or --bad-antennas")
     if a.replay_production_badants:
-        run_opts["badants_pythons"] = (site_config.DEVELOPMENT_PYTHON,)
-    elif a.badants_python:
+        bad, outcome = replay_badants(a.replay_production_badants)
+        run_opts["bad_antennas_source"] = f"production log {os.path.abspath(a.replay_production_badants)} ({outcome})"
+    elif bad is not None:
+        run_opts["bad_antennas_source"] = "--bad-antennas"
+    if a.badants_python:
         run_opts["badants_pythons"] = tuple(p for p in a.badants_python.split(",") if p.strip())
     if a.gpu_python:
         run_opts["gpu_python"] = a.gpu_python

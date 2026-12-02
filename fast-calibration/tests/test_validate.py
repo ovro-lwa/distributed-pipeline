@@ -386,3 +386,32 @@ def test_flag_disagreements_only_allowed_at_the_snr_threshold() -> None:
     cand.flag[0, 6, 7, 0] = True                          # SNR 100: not a threshold flip
     flags = v.compare_flags(ref, cand)
     assert flags["off_snr_edge"] == 1 and flags["off_snr_edge_examples"][0]["antenna"] == 6
+
+
+def test_unevaluated_criteria_fail_when_required_and_skip_when_optional() -> None:
+    assert v._criterion("x", None, None, "t")["passed"] is False
+    assert v._criterion("x", None, None, "t", required=False)["passed"] is None
+
+
+def test_flagged_table_allows_a_few_off_edge_flag_differences() -> None:
+    ref = make_solutions()
+    cand = perturbed(ref, lambda g: g)
+    cand.flag[0, 6, 7:10, 0] = True                       # 3 solutions at SNR 100
+    diff = v.gain_differences(ref, cand)
+    cmp = {"gains": v.summarize_gains(ref, cand, diff), "flags": v.compare_flags(ref, cand)}
+    by = lambda label: {c["name"].split(".", 1)[1] if label == "B" else c["name"][len(label) + 1:]: c["passed"]
+                        for c in v.bandpass_criteria(label, cmp)}
+    assert not by("B")["flag_off_snr_edge"]
+    assert by("B.flagged")["flag_off_snr_edge"]
+
+
+def test_date_obs_is_part_of_the_image_geometry() -> None:
+    from astropy.io import fits
+    h = fits.Header({"NAXIS": 2, "NAXIS1": 4, "NAXIS2": 4, "CTYPE1": "RA---SIN", "CTYPE2": "DEC--SIN",
+                     "CRVAL1": 10.0, "CRVAL2": 40.0, "CDELT1": -0.01, "CDELT2": 0.01, "CRPIX1": 2, "CRPIX2": 2,
+                     "DATE-OBS": "2026-12-02T02:09:08.0"})
+    c = h.copy()
+    c["DATE-OBS"] = "2026-12-02T02:09:08.3"
+    assert v.compare_wcs(h, c) == []
+    c["DATE-OBS"] = "2026-12-02T02:09:09.0"
+    assert any("DATE-OBS" in x for x in v.compare_wcs(h, c))

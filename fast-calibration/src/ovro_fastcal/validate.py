@@ -78,8 +78,14 @@ ANTPOL_FLAG_DIFF_MAX = 0
 BANDPASS_MINSNR = 3.0
 SNR_EDGE_FRAC = 0.01
 FLAG_OFF_EDGE_MAX = 0
-# Solution TIME per spw and the refant written to ANTENNA2 per spw must match.
+# .B.flagged: production's flagging (scatter and deviation thresholds, channel quorum) applied to gains
+# that differ at ~1e-5 can move a solution across one of its thresholds; a handful such cases is
+# expected (1 per input on 2026-12-02), a systematic difference gives hundreds.
+FLAGGED_OFF_EDGE_MAX = 5
+# Solution TIME per spw (B and K tables) and the refant written to ANTENNA2 per spw must match.
 TIME_TOL_S = 1e-3
+# Image DATE-OBS (start of the imaged interval) must agree to this many seconds.
+DATE_OBS_TOL_S = 0.5
 # Median SNR_c/SNR_r - 1.
 SNR_BIAS_MAX = 0.10
 # Delays: (tau_c - tau_r) / sqrt(err_r^2 + err_c^2) after removing the per (spw, pol)
@@ -588,6 +594,8 @@ def compare_delays(ref: CalSolutions, cand: CalSolutions) -> Dict[str, Any]:
         "worst": worst,
         "per_antenna_median_dtau_ns": [_median(d[:, a, :]) for a in range(d.shape[1])],
         "flags": compare_flags(ref, cand),
+        "time_diff_s_max": float(np.nanmax(np.abs(cand.time - ref.time))) if cand.time.size == ref.time.size
+        and np.isfinite(ref.time).any() else math.nan,
     }
 
 
@@ -877,6 +885,15 @@ def compare_wcs(rh: Any, ch: Any) -> List[str]:
             issues.append(f"CRVAL{i} {cv} != {rv}")
     if str(rh.get("BUNIT", "")).strip().upper() != str(ch.get("BUNIT", "")).strip().upper():
         issues.append(f"BUNIT {ch.get('BUNIT')!r} != {rh.get('BUNIT')!r}")
+    rd, cd = rh.get("DATE-OBS"), ch.get("DATE-OBS")
+    if rd is not None or cd is not None:
+        try:
+            from astropy.time import Time
+            dt = abs((Time(str(cd), scale="utc") - Time(str(rd), scale="utc")).sec)
+            if not dt <= DATE_OBS_TOL_S:
+                issues.append(f"DATE-OBS {cd} != {rd} ({dt:.3g} s)")
+        except (ValueError, TypeError):
+            issues.append(f"DATE-OBS {cd!r} vs {rd!r} not comparable")
     return issues
 
 
@@ -1103,8 +1120,13 @@ def compare_qa(ref: ResultDir, cand: ResultDir) -> Dict[str, Any]:
 
 
 # --- Verdict ------------------------------------------------------------------
-def _criterion(name: str, passed: Optional[bool], value: Any, threshold: str, detail: str = "") -> Dict[str, Any]:
-    return {"name": name, "passed": passed, "value": value, "threshold": threshold, "detail": detail}
+def _criterion(name: str, passed: Optional[bool], value: Any, threshold: str, detail: str = "",
+               required: bool = True) -> Dict[str, Any]:
+    """passed None means "not evaluated": a FAIL for a required criterion, a SKIP for an optional one."""
+    if passed is None and required:
+        passed, detail = False, ("not evaluated (required); " + detail).rstrip("; ")
+    return {"name": name, "passed": passed, "value": value, "threshold": threshold, "detail": detail,
+            "required": required}
 
 
 def bandpass_criteria(label: str, cmp: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -1146,10 +1168,10 @@ def bandpass_criteria(label: str, cmp: Dict[str, Any]) -> List[Dict[str, Any]]:
         _criterion(f"{label}.snr_bias", abs(g["snr_ratio_median"] - 1.0) < SNR_BIAS_MAX,
                    g["snr_ratio_median"] - 1.0, f"|x| < {SNR_BIAS_MAX}"),
     ]
-    if label == "B":
-        out.append(_criterion(f"{label}.flag_off_snr_edge", f["off_snr_edge"] <= FLAG_OFF_EDGE_MAX, f["off_snr_edge"],
-                              f"<= {FLAG_OFF_EDGE_MAX}", f"flag disagreements with SNR not within "
-                              f"{SNR_EDGE_FRAC:.0%} of {BANDPASS_MINSNR:g}; e.g. {f['off_snr_edge_examples'][:2]}"))
+    limit = FLAG_OFF_EDGE_MAX if label == "B" else FLAGGED_OFF_EDGE_MAX
+    out.append(_criterion(f"{label}.flag_off_snr_edge", f["off_snr_edge"] <= limit, f["off_snr_edge"],
+                          f"<= {limit}", f"flag disagreements with SNR not within {SNR_EDGE_FRAC:.0%} of "
+                          f"{BANDPASS_MINSNR:g}; e.g. {f['off_snr_edge_examples'][:2]}"))
     schema = cmp.get("schema")
     if schema is not None:
         out.insert(0, _criterion(f"{label}.schema", schema["ok"], len(schema["issues"]), "no issues",
@@ -1158,7 +1180,7 @@ def bandpass_criteria(label: str, cmp: Dict[str, Any]) -> List[Dict[str, Any]]:
         if check is not None:
             passed = None if check.get("skipped") else bool(check.get("ok"))
             out.append(_criterion(f"{label}.{key}", passed, check.get("max_rel_err"),
-                                  f"loads, rel err < {APPLYCAL_REL_TOL}", check.get("error", "")))
+                                  f"loads, rel err < {APPLYCAL_REL_TOL}", check.get("error", ""), required=False))
     return out
 
 
@@ -1171,6 +1193,8 @@ def delay_criteria(cmp: Dict[str, Any]) -> List[Dict[str, Any]]:
                    f"|dtau| p99 {cmp['abs_diff_ns']['p99']:.3g} ns; errors: {cmp['error_source']['ref']}"),
         _criterion("K.flag_disagree", f["disagree_frac"] < FLAG_DISAGREE_MAX, f["disagree_frac"],
                    f"< {FLAG_DISAGREE_MAX}"),
+        _criterion("K.time", cmp["time_diff_s_max"] < TIME_TOL_S if np.isfinite(cmp["time_diff_s_max"]) else None,
+                   cmp["time_diff_s_max"], f"< {TIME_TOL_S} s", "solution TIME per spw"),
         _criterion("K.antpol_full_flag_diff", len(f["antpol_full_flag_diff"]) <= ANTPOL_FLAG_DIFF_MAX,
                    len(f["antpol_full_flag_diff"]), f"<= {ANTPOL_FLAG_DIFF_MAX}"),
     ]
@@ -1284,22 +1308,27 @@ def validate(ref_dir: Path, cand_dir: Path, run_casa: bool = True,
         bad = [n for n, v in fv.get("versions", {}).items() if not v["identical"]]
         report["criteria"].append(_criterion("flagversions.identical", fv.get("ok"), len(bad), "bitwise identical",
                                              fv.get("error") or fv.get("skipped") or
-                                             f"list equal {fv.get('list_equal')}; differing {bad[:3]}"))
+                                             f"list equal {fv.get('list_equal')}; differing {bad[:3]}",
+                                             required="skipped" not in fv))
     if "pdf" in wanted:
         pdfs = compare_pdfs(ref, cand)
         report["pdf"] = pdfs
         checked = {k: v for k, v in pdfs.items() if v.get("ok") is not None}
         pages_bad = [k for k, v in checked.items() if v.get("missing") or not v.get("pages_equal")]
         text_bad = [k for k, v in checked.items() if v.get("missing") or v.get("n_text_diff_pages")]
-        report["criteria"].append(_criterion("pdf.page_count", not pages_bad if checked else None, len(pages_bad),
-                                             "same page count", f"{len(pdfs)} PDFs; e.g. {pages_bad[:2]}"))
+        tools = any(v.get("ok") is not None for v in pdfs.values()) or not pdfs
+        report["criteria"].append(_criterion("pdf.page_count", not pages_bad if checked or not pdfs else None, len(pages_bad),
+                                             "same page count", f"{len(pdfs)} PDFs; e.g. {pages_bad[:2]}",
+                                             required=tools))
         report["criteria"].append(_criterion(
-            "pdf.text", not text_bad if checked else None, len(text_bad), "same words apart from numbers",
+            "pdf.text", not text_bad if checked or not pdfs else None, len(text_bad), "same words apart from numbers",
             "; ".join(f"{k}: {pdfs[k].get('n_text_diff_pages')} pages, e.g. {pdfs[k].get('example', [])[:6]}"
-                      for k in text_bad[:2])))
+                      for k in text_bad[:2]), required=tools))
     failed = [c["name"] for c in report["criteria"] if c["passed"] is False]
+    skipped = [c["name"] for c in report["criteria"] if c["passed"] is None]
     report["verdict"] = "FAIL" if failed else "PASS"
     report["failed"] = failed
+    report["skipped"] = skipped
     if plots is not None:
         make_plots(report, plots)
     return report
@@ -1345,7 +1374,8 @@ def _fmt(x: Any) -> str:
 def format_report(report: Dict[str, Any]) -> str:
     """Short human-readable summary."""
     lines = [f"Reference: {report['reference']}", f"Candidate: {report['candidate']}",
-             f"Verdict:   {report['verdict']}", ""]
+             f"Verdict:   {report['verdict']} ({len(report['criteria'])} criteria, "
+             f"{len(report.get('skipped', []))} optional skipped: {report.get('skipped', [])})", ""]
     for c in report["criteria"]:
         state = {True: "PASS", False: "FAIL", None: "SKIP"}[c["passed"]]
         detail = f"  [{c['detail']}]" if c["detail"] else ""
