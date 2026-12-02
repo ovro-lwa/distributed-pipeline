@@ -11,7 +11,7 @@ DEPLOYMENT_PYTHON = os.environ.get("OVRO_FASTCAL_DEPLOYMENT_PYTHON",
                                    "/opt/devel/pipeline/envs/deployment/bin/python")
 
 # bad-antenna (MNC anthealth) lookup: interpreters tried in order, first answer used.  The deployment
-# env reaches the current etcd; production's development env does not (README, "Bad antennas").
+# env reaches the current etcd; production's development env does not (README, "Running").
 BADANTS_PYTHONS = (DEPLOYMENT_PYTHON, DEVELOPMENT_PYTHON)
 
 # Python with AOFlagger's bindings (>= 3.2.1); None runs the aoflagger executable

@@ -8,7 +8,7 @@ the model (divideCorrByModel) and averaged over the integrations per baseline (A
 The solution TIME (aggregateTimeCentroid) follows from the same weights.
 
 Results are not bitwise reproducible between runs: the chi2 and gradient sums use floating-point
-atomics whose order varies (README, "Determinism").
+atomics whose order varies (VALIDATION.md, "Determinism").
 """
 from __future__ import annotations
 
