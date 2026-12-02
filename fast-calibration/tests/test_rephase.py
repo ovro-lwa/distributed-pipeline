@@ -267,3 +267,23 @@ def test_measures_engine_refuses_other_measures_data(tmp_path, monkeypatch):
     assert rephase.configured_measures_directory() == site_config.MEASURES_DIRECTORY
     rephase.check_measures_directory()
 
+
+def test_read_raw_subband_with_different_row_counts(tmp_path):
+    """Input files with different numbers of rows (e.g. an integration with fewer antennas) are concatenated
+    like build_subband_ms does."""
+    from casacore.tables import table
+    from ovro_fastcal import prepare
+    rng = np.random.default_rng(9)
+    files = []
+    for k in range(3):
+        files.append(str(tmp_path / f"f{k}.ms"))
+        _synthetic_ms(tmp_path / f"f{k}.ms", 5e9 + 10 * k, rng)
+    with table(files[1], readonly=False, ack=False) as t:   # drop the baselines of antenna 2 in one integration
+        t.removerows([2, 4, 5])
+    built = str(tmp_path / "built.ms")
+    prepare.build_subband_ms(files, built)
+    ref = prepare.read_subband(built)
+    out = prepare.read_raw_subband(files, str(tmp_path / "data"))
+    assert out["time"].size == 15
+    for k in ("data", "flag", "uvw", "antenna1", "antenna2", "time", "sigma"):
+        np.testing.assert_array_equal(np.asarray(out[k]), np.asarray(ref[k]), err_msg=k)

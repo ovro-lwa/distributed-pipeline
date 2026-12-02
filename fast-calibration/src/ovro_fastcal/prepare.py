@@ -291,6 +291,8 @@ def _read_raw_file(path: str, vis: np.ndarray, flag: np.ndarray) -> None:
     try:
         if t.nrows() != vis.shape[0]:
             raise ValueError(f"{path}: {t.nrows()} rows, expected {vis.shape[0]}")
+        if not vis.shape[0]:
+            return
         t.getcolnp("DATA", vis)
         t.getcolnp("FLAG", flag)
     finally:
@@ -316,20 +318,26 @@ def read_raw_subband(files: Sequence[str], out_dir: Optional[str] = None, thread
     straight into vis.npy / flag.npy of `out_dir` (the SubbandData directory, created; memory-mapped, so
     nothing is copied again when it is saved) or into memory without `out_dir`.  The phase centre is the
     input's (FIELD PHASE_DIR of files[0]): rephase does chgcentre's rotation.  Every file must have the
-    subband's SPECTRAL_WINDOW and the same number of rows.  `threads` > 1 reads files concurrently;
-    `small`: read_raw_small(files) if already read."""
+    subband's SPECTRAL_WINDOW and correlations; the files may have different numbers of rows (e.g. an
+    integration with fewer antennas).  `threads` > 1 reads files concurrently; `small`:
+    read_raw_small(files) if already read."""
     from casacore.tables import table
     if not files:
         raise ValueError("no input files")
-    with table(files[0], ack=False) as t:
-        n1 = t.nrows()
-        ncorr = t.getcell("DATA", 0).shape[1] if n1 else 4
+    counts = []
+    ncorr = None
+    for f in files:
+        with table(f, ack=False) as t:
+            counts.append(t.nrows())
+            if ncorr is None and t.nrows():
+                ncorr = t.getcell("DATA", 0).shape[1]
+    ncorr = ncorr or 4
     meta = subband_metadata_from_file(files[0])
     for f in files[1:]:
         if not np.array_equal(subband_metadata_from_file(f)["freqs"], meta["freqs"]):
             raise ValueError(f"{f}: channel frequencies differ from {files[0]}")
     nchan = meta["freqs"].size
-    nrow = n1 * len(files)
+    nrow = int(sum(counts))
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
         vis = np.lib.format.open_memmap(os.path.join(out_dir, "vis.npy"), "w+", np.complex64, (nrow, nchan, ncorr))
@@ -337,7 +345,8 @@ def read_raw_subband(files: Sequence[str], out_dir: Optional[str] = None, thread
     else:
         vis = np.empty((nrow, nchan, ncorr), np.complex64)
         flag = np.empty((nrow, nchan, ncorr), bool)
-    sl = [slice(k * n1, (k + 1) * n1) for k in range(len(files))]
+    starts = np.concatenate([[0], np.cumsum(counts)]).astype(int)
+    sl = [slice(starts[k], starts[k + 1]) for k in range(len(files))]
     if threads > 1:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(min(threads, len(files))) as pool:
