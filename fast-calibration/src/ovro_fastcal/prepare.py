@@ -87,3 +87,60 @@ def read_phase_centre(ms: str) -> np.ndarray:
     out = f.getcol("PHASE_DIR")[0, 0]
     f.close()
     return out
+
+
+def read_antenna_positions(ms: str) -> np.ndarray:
+    """ANTENNA POSITION (nant, 3) [m, ITRF]."""
+    from casacore.tables import table
+    a = table(os.path.join(ms, "ANTENNA"), ack=False)
+    out = a.getcol("POSITION")
+    a.close()
+    return out
+
+
+SOLVE_INPUT_ARRAYS = ("vis", "flag", "weight", "uvw", "antenna1", "antenna2", "time", "time_centroid")
+
+
+def export_solve_inputs(ms: str, out_dir: str) -> str:
+    """Write the bandpass solve inputs of a subband MS as .npy files (cross-correlations, XX/YY).
+
+    vis and flag are stored channel-major, (nchan, nrow, 2), the layout the GPU solver uses.
+
+    Done by the preparation worker right after flagging, so the solver (another process, possibly on
+    the GPU) memory-maps them instead of reading the MS again.  Returns out_dir."""
+    import json
+    from casacore.tables import table
+    os.makedirs(out_dir, exist_ok=True)
+    t = table(ms, ack=False)
+    cross = t.query("ANTENNA1 != ANTENNA2")
+    arrays = {
+        "vis": cross.getcol("DATA")[:, :, (0, 3)],
+        "flag": cross.getcol("FLAG")[:, :, (0, 3)],
+        "weight": cross.getcol("WEIGHT")[:, (0, 3)].astype(np.float32),
+        "uvw": cross.getcol("UVW"),
+        "antenna1": cross.getcol("ANTENNA1").astype(np.int64),
+        "antenna2": cross.getcol("ANTENNA2").astype(np.int64),
+        "time": cross.getcol("TIME"),
+        "time_centroid": cross.getcol("TIME_CENTROID"),
+    }
+    cross.close()
+    t.close()
+    for k, v in arrays.items():
+        np.save(os.path.join(out_dir, f"{k}.npy"), np.ascontiguousarray(v))
+    meta = subband_metadata(ms)
+    with open(os.path.join(out_dir, "meta.json"), "w") as f:
+        json.dump({"freqs": meta["freqs"].tolist(), "ref_freq": meta["ref_freq"],
+                   "phase_dir": read_phase_centre(ms).tolist()}, f)
+    return out_dir
+
+
+def load_solve_inputs(in_dir: str) -> Dict[str, np.ndarray]:
+    """Memory-mapped arrays written by export_solve_inputs plus freqs, ref_freq, phase_dir."""
+    import json
+    out = {k: np.load(os.path.join(in_dir, f"{k}.npy"), mmap_mode="r") for k in SOLVE_INPUT_ARRAYS}
+    with open(os.path.join(in_dir, "meta.json")) as f:
+        meta = json.load(f)
+    out["freqs"] = np.asarray(meta["freqs"])
+    out["ref_freq"] = float(meta["ref_freq"])
+    out["phase_dir"] = np.asarray(meta["phase_dir"])
+    return out

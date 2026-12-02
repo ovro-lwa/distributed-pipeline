@@ -21,8 +21,11 @@ import logging
 import multiprocessing as mp
 import os
 import shutil
+import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
 import numpy as np
@@ -46,6 +49,12 @@ class Options:
     skip_cleanup: bool = False
     qa_workers: int = 24
     imaging_overrides: Dict = field(default_factory=dict)   # ImagingConfig fields (gpus, gpu_python, ...)
+    write_calibrated_ms: bool = False             # also write <subband>_cal.ms (DATA calibrated)
+    solver: str = "gpu"                           # "gpu" (gpu_worker, converged) or "cpu" (CASA iteration replica)
+    gpu_python: str = sys.executable              # Python with CuPy for the GPU solver
+    gpu_device: str = "0"                         # CUDA_VISIBLE_DEVICES for the GPU solver
+    gpu_workers: int = 1                          # concurrent GPU solver processes
+    gpu_mode: str = "casa"                        # "casa": CASA's iteration scheme; "converged": StefCal minimum
     skip_delay: bool = False
     skip_imaging: bool = False
     skip_qa: bool = False
@@ -53,7 +62,13 @@ class Options:
     timings: Dict[str, float] = field(default_factory=dict)
 
 
+WORKER_ENV = {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "KMP_BLOCKTIME": "0",
+              "NUMPY_MADVISE_HUGEPAGE": "0"}
+
+
 def _pool(n: int):
+    """Spawned worker pool with single-threaded numeric libraries (no oversubscription across workers)."""
+    os.environ.update(WORKER_ENV)
     return mp.get_context("spawn").Pool(processes=n)
 
 
@@ -73,9 +88,13 @@ def prepare_subband(args) -> Dict:
     t3 = time.time()
     flagging.run_aoflagger(out_ms, aoflagger, strategy, threads)
     t4 = time.time()
+    solve_dir = prepare.export_solve_inputs(out_ms, out_ms.replace(".ms", "_solve"))
+    t5 = time.time()
     meta = prepare.subband_metadata(out_ms)
-    return {"ms": out_ms, "freqs": meta["freqs"], "times": meta["times"], "n_rows_antflag": nflag,
-            "timings": {"build": t1 - t0, "chgcentre": t2 - t1, "flag_ants": t3 - t2, "aoflagger": t4 - t3}}
+    return {"ms": out_ms, "solve_dir": solve_dir, "freqs": meta["freqs"], "times": meta["times"],
+            "n_rows_antflag": nflag,
+            "timings": {"build": t1 - t0, "chgcentre": t2 - t1, "flag_ants": t3 - t2, "aoflagger": t4 - t3,
+                        "export": t5 - t4}}
 
 
 def resolve_bad_antennas(ctx: Dict, opts: Options) -> List[int]:
@@ -139,6 +158,68 @@ def solve_subband(args) -> Dict:
             "timings": {"read": t1 - t0, "model": t2 - t1, "select": t3 - t2, "solve": t4 - t3}}
 
 
+def bandpass_flagging(ctx: Dict, bp_path: str) -> Optional[str]:
+    """Production run_bandpass_flagging without its plots (made by bandpass_plots in the background)."""
+    bpc = production.module("bandpass_calibration")
+    saved = bpc.PLOTTING_AVAILABLE
+    bpc.PLOTTING_AVAILABLE = False
+    try:
+        return bpc.run_bandpass_flagging(bp_path, ctx["tables_dir"], ctx)
+    finally:
+        bpc.PLOTTING_AVAILABLE = saved
+
+
+def bandpass_plots(bp_path: str, flagged_path: str, ctx: Dict) -> None:
+    """The plots run_bandpass_flagging makes (flag summary PNG, per-antenna PDF and PNGs), same code."""
+    bpc = production.module("bandpass_calibration")
+    gains, flags0, freqs, ants = bpc.load_bandpass_data(bp_path)
+    _, flags1, _, _ = bpc.load_bandpass_data(flagged_path)
+    bpc.summarize_and_plot_flags(flagged_path, flags0, flags1, freqs, ants, ctx)
+    pdf = os.path.join(ctx["ood_dir"], f"bp_solutions_per_antenna_{ctx.get('time_identifier', 'unknown')}.pdf")
+    bpc.generate_per_antenna_bpplots_pdf(gains, flags0, flags1, freqs, ants, pdf_output_path=pdf,
+                                         png_output_dir=ctx["web_bp_dir"])
+
+
+def solve_on_gpu(ms_list: Sequence[str], solve_dirs: Sequence[str], sources: Sequence[model.PointSource],
+                 uvrange: str, nant: int, refant: int, minsnr: float, scratch: str, opts: Options) -> List[Dict]:
+    """Run opts.gpu_workers gpu_worker processes (GPU environment) on interleaved subsets of the subbands.
+
+    The CASA-scheme solve is bound by per-channel Python control flow, so several worker processes on
+    one GPU overlap well.  Returns per-subband results like solve_subband, in subband order."""
+    n = max(1, min(opts.gpu_workers, len(solve_dirs)))
+    src = [{"name": s.name, "ra": s.ra, "dec": s.dec, "freqs_hz": s.freqs_hz.tolist(), "flux_jy": s.flux_jy.tolist(),
+            "frame": s.frame} for s in sources]
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=opts.gpu_device,
+               PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), **WORKER_ENV)
+    procs = []
+    for k in range(n):
+        idx = list(range(k, len(solve_dirs), n))
+        req = {"inputs": [solve_dirs[i] for i in idx], "uvrange": uvrange, "mode": opts.gpu_mode, "nant": nant,
+               "refant": refant, "minblperant": 4, "minsnr": minsnr, "sources": src,
+               "out": os.path.join(scratch, f"gpu_solutions_{k}.npz")}
+        req_path = os.path.join(scratch, f"gpu_request_{k}.json")
+        with open(req_path, "w") as f:
+            json.dump(req, f)
+        procs.append((idx, req["out"], subprocess.Popen([opts.gpu_python, "-m", "ovro_fastcal.gpu_worker", req_path],
+                                                        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                                        text=True)))
+    xyz = prepare.read_antenna_positions(ms_list[0])
+    results: List[Dict] = [{} for _ in solve_dirs]
+    for idx, out_path, p in procs:
+        stdout, _ = p.communicate()
+        for line in stdout.splitlines():
+            log.info("[gpu] %s", line)
+        if p.returncode != 0:
+            raise RuntimeError(f"GPU solver failed (exit {p.returncode})")
+        out = np.load(out_path)
+        names = out["timing_names"].tolist()
+        for j, i in enumerate(idx):
+            results[i] = {"ms": ms_list[i], "cparam": out["cparam"][j], "flag": out["flag"][j],
+                          "paramerr": out["paramerr"][j], "snr": out["snr"][j], "time": float(out["time"][j]),
+                          "ant_xyz": xyz, "timings": dict(zip(names, out["timings"][j].tolist()))}
+    return results
+
+
 def write_bandpass(ctx: Dict, results: Sequence[Dict], subband_ms: Sequence[str], refant: int) -> str:
     """Refant phasing per SPW and the .B table (production name and location)."""
     params, flags, errs, snrs, times, ant2 = [], [], [], [], [], []
@@ -161,7 +242,7 @@ def write_bandpass(ctx: Dict, results: Sequence[Dict], subband_ms: Sequence[str]
 
 
 def apply_subband(args) -> Dict:
-    ms, out_ms, table_path, spw = args
+    ms, out_dir, table_path, spw, calibrated_ms = args
     from casacore.tables import table
     t = table(table_path, ack=False)
     q = t.query(f"SPECTRAL_WINDOW_ID=={spw}", sortlist="ANTENNA1")
@@ -173,8 +254,8 @@ def apply_subband(args) -> Dict:
     freqs = prepare.subband_metadata(ms)["freqs"]
     J, bad = applycal.jones_at(cp, fl, sol_freq, freqs)
     t0 = time.time()
-    n = applycal.apply_to_subband(ms, out_ms, J, bad)
-    return {"ms": out_ms, "new_flags": n, "seconds": time.time() - t0}
+    n = applycal.apply_to_subband(ms, spw, J, bad, out_dir, calibrated_ms)
+    return {"data": out_dir, "new_flags": n, "seconds": time.time() - t0}
 
 
 # ---------------------------------------------------------------- driver
@@ -205,13 +286,13 @@ def delay_step(ctx: Dict, sources: Sequence[model.PointSource], ms_list: Sequenc
                          ms_name=os.path.basename(ctx["concat_ms"]))
 
 
-def imaging_step(ctx: Dict, cal_ms: Sequence[str], opts: Options) -> bool:
-    """Step 5: production's QA images from the calibrated subband MSs."""
+def imaging_step(ctx: Dict, cal_data: Sequence[str], metadata_ms: str, opts: Options) -> bool:
+    """Step 5: production's QA images from the calibrated subband data (data.SubbandData directories)."""
     from . import imaging
     config = imaging.ImagingConfig.from_production(**opts.imaging_overrides)
     obs = ctx["obs_info"]
-    res = imaging.run_imaging(cal_ms, ctx["website_dir"], date_str=obs["obs_date"], lst_str=obs["lst_hour"],
-                              config=config, sources=ctx.get("model_sources"))
+    res = imaging.run_imaging(cal_data, Path(ctx["website_dir"]), date_str=obs["obs_date"], lst_str=obs["lst_hour"],
+                              config=config, sources=ctx.get("model_sources"), metadata_ms=metadata_ms)
     return bool(res.get("success"))
 
 
@@ -219,11 +300,11 @@ def run(opts: Options) -> Dict:
     """Run the pipeline on opts.input_dir; returns the production-style context (plus 'success')."""
     utils = production.module("pipeline_utils")
     cfg = production.module("pipeline_config")
-    bpc = production.module("bandpass_calibration")
     tim = opts.timings
     ctx = utils.initialize_context(opts.input_dir, opts.output_base, str(production.VENDOR_DIR))
     _share_production_log_handlers()
     ok = True
+    plotter = None
     scratch = os.path.join(opts.scratch_dir, os.path.basename(ctx["working_dir"]))
     try:
         ctx["antenna_mapping"] = utils.load_antenna_mapping()
@@ -250,26 +331,37 @@ def run(opts: Options) -> Dict:
         uvrange = utils.determine_calibration_uv_range(ctx)
         refant = int(cfg.CAL_REFANT)
         nant = len(cfg.ANTENNA_MAPPING)
-        jobs = [(m, sources, uvrange, nant, refant, cfg.BANDPASS_MIN_SNR,
-                 m.replace(".ms", "_model_flags.npz") if opts.keep_scratch else None) for m in ms_list]
-        with _pool(min(opts.nproc, len(jobs))) as p:
-            results = p.map(solve_subband, jobs)
-        bp_path = write_bandpass(ctx, results, ms_list, refant)
+        if opts.solver == "gpu":
+            results = solve_on_gpu(ms_list, [s["solve_dir"] for s in subbands], sources, uvrange, nant, refant,
+                                   cfg.BANDPASS_MIN_SNR, scratch, opts)
+        else:
+            jobs = [(m, sources, uvrange, nant, refant, cfg.BANDPASS_MIN_SNR,
+                     m.replace(".ms", "_model_flags.npz") if opts.keep_scratch else None) for m in ms_list]
+            with _pool(min(opts.nproc, len(jobs))) as p:
+                results = p.map(solve_subband, jobs)
         tim["3a_bandpass_solve"] = time.time() - t0
+        t0 = time.time()
+        bp_path = write_bandpass(ctx, results, ms_list, refant)
+        tim["3a_bandpass_table_write"] = time.time() - t0
 
         t0 = time.time()
-        flagged = bpc.run_bandpass_flagging(bp_path, ctx["tables_dir"], ctx)
+        flagged = bandpass_flagging(ctx, bp_path)
         table_to_apply = flagged if flagged and os.path.exists(flagged) else bp_path
         if flagged:
             ctx["calibration_tables"]["bandpass_flagged"] = flagged
+            plot_ctx = {k: ctx[k] for k in ("qa_dir", "ood_dir", "web_bp_dir", "time_identifier")}
+            plotter = mp.get_context("spawn").Process(target=bandpass_plots, args=(bp_path, flagged, plot_ctx))
+            plotter.start()
         ctx["calibration_tables"]["bandpass"] = table_to_apply
         tim["3b_bandpass_flagging"] = time.time() - t0
 
         t0 = time.time()
-        cal_ms = [m.replace(".ms", "_cal.ms") for m in ms_list]
-        jobs = [(m, c, table_to_apply, i) for i, (m, c) in enumerate(zip(ms_list, cal_ms))]
+        cal_data = [m.replace(".ms", "_calibrated") for m in ms_list]
+        cal_ms = [m.replace(".ms", "_cal.ms") if opts.write_calibrated_ms else None for m in ms_list]
+        jobs = [(m, d, table_to_apply, i, c) for i, (m, d, c) in enumerate(zip(ms_list, cal_data, cal_ms))]
         with _pool(min(opts.nproc, len(jobs))) as p:
             p.map(apply_subband, jobs)
+        ctx["calibrated_data"] = cal_data
         tim["3c_applycal"] = time.time() - t0
 
         if not opts.skip_delay:
@@ -278,9 +370,13 @@ def run(opts: Options) -> Dict:
             tim["4_delay"] = time.time() - t0
         if not opts.skip_imaging:
             t0 = time.time()
-            if not imaging_step(ctx, cal_ms, opts):
+            if not imaging_step(ctx, cal_data, ms_list[0], opts):
                 log.warning("Imaging step failed, but calibration tables may still be valid.")
             tim["5_imaging"] = time.time() - t0
+        if plotter is not None:
+            tw = time.time()
+            plotter.join()
+            tim["3d_bandpass_plots_wait"] = time.time() - tw
         if not opts.skip_qa:
             from . import qa
             t0 = time.time()

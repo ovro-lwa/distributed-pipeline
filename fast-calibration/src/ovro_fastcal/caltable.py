@@ -52,7 +52,7 @@ def _main_desc(partype: str):
         makescacoldesc("INTERVAL", 0.0, keywords={"QuantumUnits": ["s"]}),
         makescacoldesc("SCAN_NUMBER", 0),
         makescacoldesc("OBSERVATION_ID", 0),
-        makearrcoldesc("CPARAM", 0j) if partype == "Complex" else makearrcoldesc("FPARAM", 0.0, valuetype="float"),
+        makearrcoldesc("CPARAM", 0j, valuetype="complex") if partype == "Complex" else makearrcoldesc("FPARAM", 0.0, valuetype="float"),
         makearrcoldesc("PARAMERR", 0.0, valuetype="float"),
         makearrcoldesc("FLAG", False),
         makearrcoldesc("SNR", 0.0, valuetype="float"),

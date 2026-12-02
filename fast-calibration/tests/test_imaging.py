@@ -1,0 +1,274 @@
+"""Tests of the imaging step: WSClean parameter parsing, product plan and names, and (with a GPU and
+ttcalx_imager) the w-term gridder, the spectral fit and the joined-channel CLEAN."""
+import json
+import math
+import os
+
+import numpy as np
+import pytest
+
+from ovro_fastcal import imaging
+from ovro_fastcal.imaging import CleanSpec, ImagingConfig, ImagingRequest
+
+# production pipeline_config (with the server edits), as dicts
+BASE = {"pol": "I", "mgain": 0.85, "horizon-mask": "10deg", "taper-inner-tukey": 30,
+        "no-update-model-required": True, "data-column": "CORRECTED_DATA"}
+SPECTRUM = {"size": "512 512", "niter": 100, "scale": 0.01, "taper-inner-tukey": 30, "weight": "briggs 1",
+            "fit-spectral-pol": 4, "join-channels": True, "mem": 10}
+SCINT = {"size": "512 512", "niter": 100, "scale": 0.01, "taper-inner-tukey": 30, "weight": "briggs 1", "mem": 10}
+FULLSKY = {"size": "4096 4096", "scale": 0.03125, "weight": "briggs 0", "fit-spectral-pol": 4, "niter": 10000,
+           "parallel-reordering": 10, "mem": 50, "local-rms": True, "taper-inner-tukey": 3, "auto-threshold": 0.5,
+           "auto-mask": 3, "join-channels": True}
+ZEN = "02h09m33s +37d14m23s"
+
+
+def spec(params):
+    p = dict(BASE)
+    p.update(params)
+    return CleanSpec.from_wsclean(p)
+
+
+def config(**kw):
+    return ImagingConfig(spectrum=spec(SPECTRUM), scintillation=spec(SCINT), fullsky=spec(FULLSKY),
+                         sources={"CygA": "19h59m28.356s +40d44m02.09s", "CasA": "23h23m24s +58d48m54s"},
+                         site=dict(lat_deg=37.23978, lon_deg=-118.27625, height_m=1222.0), **kw)
+
+
+def test_spectrum_spec():
+    s = spec(SPECTRUM)
+    assert (s.size, s.scale_deg, s.robust, s.taper_inner_tukey) == (512, 0.01, 1.0, 30.0)
+    assert (s.niter, s.mgain, s.gain, s.horizon_deg) == (100, 0.85, 0.1, 10.0)
+    assert s.join_channels and s.fit_spectral_pol == 4
+    assert not s.local_rms and s.auto_mask == 0 and s.auto_threshold == 0
+
+
+def test_fullsky_spec_overrides_base_taper():
+    s = spec(FULLSKY)
+    assert (s.size, s.scale_deg, s.robust, s.taper_inner_tukey) == (4096, 0.03125, 0.0, 3.0)
+    assert (s.auto_mask, s.auto_threshold, s.local_rms, s.niter) == (3.0, 0.5, True, 10000)
+
+
+def test_scintillation_spec_not_joined():
+    s = spec(SCINT)
+    assert not s.join_channels and s.fit_spectral_pol == 0
+
+
+@pytest.mark.parametrize("bad", [{"multiscale": True}, {"weight": "uniform"}, {"pol": "IV"}, {"size": "512 256"}])
+def test_unemulated_options_rejected(bad):
+    p = dict(SPECTRUM)
+    p.update(bad)
+    with pytest.raises(ValueError):
+        spec(p)
+
+
+def test_plan_names_and_bands(tmp_path):
+    dirs = imaging.product_dirs(tmp_path)
+    targets = imaging.plan_targets(dirs, "2026-12-02_22h", ["CygA", "CasA", "VirA"], config(), ZEN)
+    assert [t.name for t in targets] == ["CygA", "CasA", "Zenith"]
+    assert targets[2].radec == ZEN and targets[0].radec == "19h59m28.356s +40d44m02.09s"
+    cyg = targets[0].products
+    assert cyg[0].prefix == str(tmp_path / "spectrum_images" / "CygA_spectrum_2026-12-02_22h")
+    assert cyg[1].prefix == str(tmp_path / "scintillation_images" / "CygA_scintillation_2026-12-02_22h")
+    assert cyg[1].per_interval and not cyg[0].per_interval
+    sky = targets[2].products
+    assert [os.path.basename(p.prefix) for p in sky] == [
+        f"FullSky_zenith_{b}_2026-12-02_22h" for b in ("18-41MHz", "41-64MHz", "64-82MHz")]
+    assert [(p.min_mhz, p.max_mhz) for p in sky] == [(18, 40), (41, 63), (64, 82)]
+
+
+def test_split_targets_balances_products():
+    targets = imaging.plan_targets(imaging.product_dirs(imaging.Path("/x")), "d_00h", ["CygA", "CasA"], config(), ZEN)
+    one = imaging.split_targets(targets, 1)
+    assert one == [targets]
+    two = imaging.split_targets(targets, 2)
+    assert len(two) == 2
+    prods = sorted(p.prefix for g in two for t in g for p in t.products)
+    assert prods == sorted(p.prefix for t in targets for p in t.products)
+    loads = [sum(imaging.PRODUCT_COST[p.kind] for t in g for p in t.products) for g in two]
+    assert max(loads) - min(loads) <= max(imaging.PRODUCT_COST.values())
+    for g in two:      # targets keep their phase centre and order
+        assert [t.name for t in g] == [t.name for t in targets if t.name in {x.name for x in g}]
+
+
+def test_request_json_round_trip(tmp_path):
+    targets = imaging.plan_targets(imaging.product_dirs(tmp_path), "d_00h", ["CasA"], config(), ZEN)
+    req = ImagingRequest(set_dir=str(tmp_path / "set"), targets=targets)
+    back = ImagingRequest.from_json(json.loads(json.dumps(req.to_json())))
+    assert back == req
+
+
+def test_imager_command_and_env(tmp_path):
+    cfg = config(gpu_python="/venv/bin/python", cpu_affinity="0-23", nice=10, extra_env={"X": "1"})
+    cmd = imaging._imager_command(cfg, "r.json", "s.json")
+    assert cmd[:6] == ["taskset", "-c", "0-23", "nice", "-n", "10"]
+    assert cmd[6:] == ["/venv/bin/python", "-m", "ovro_fastcal._gpu_imager", "r.json", "s.json"]
+    env = imaging._imager_env(cfg, 1, str(tmp_path))
+    assert env["CUDA_VISIBLE_DEVICES"] == "1" and env["X"] == "1"
+    assert env["PYTHONPATH"].split(os.pathsep)[0].endswith("src")
+
+
+def test_stokes_i_set_from_subband_data(tmp_path):
+    from types import SimpleNamespace
+    from ovro_fastcal import _msread
+    rng = np.random.default_rng(0)
+    nant, nchan, times = 4, 3, [5.0e9 + 10.5, 5.0e9 + 0.5]           # second subband: integrations reversed
+    a1, a2 = np.triu_indices(nant)                                     # autocorrelations included
+    subbands = []
+    for f0, order in ((60e6, times), (40e6, times[::-1])):
+        n = 2 * a1.size
+        vis = (rng.normal(size=(n, nchan, 4)) + 1j * rng.normal(size=(n, nchan, 4))).astype(np.complex64)
+        flag = rng.random((n, nchan, 4)) < 0.2
+        subbands.append(SimpleNamespace(vis=vis, flag=flag, weight=np.ones((n, 4), np.float32),
+                                        uvw=rng.normal(size=(n, 3)), antenna1=np.tile(a1, 2), antenna2=np.tile(a2, 2),
+                                        time=np.repeat(order, a1.size), freqs=f0 + 1e5 * np.arange(nchan),
+                                        name=str(f0)))
+    info = _msread.ArrayInfo(ant_pos=np.zeros((nant, 3)), phase_dir=(0.1, 0.2), telescope="T", observer="o",
+                             field_name="f")
+    _msread.prepare_stokes_i(subbands, str(tmp_path / "set"), info)
+    loaded, back = _msread.load_stokes_i(str(tmp_path / "set"))
+    assert [sb.mhz for sb in loaded] == [40, 60] and back.phase_dir == (0.1, 0.2)
+    for sb, src in zip(loaded, subbands[::-1]):
+        cross = src.antenna1 != src.antenna2
+        assert np.array_equal(sb.vis, (0.5 * (src.vis[cross][:, :, 0] + src.vis[cross][:, :, 3])).astype(np.complex64))
+        assert np.array_equal(sb.ok, ~(src.flag[cross][:, :, 0] | src.flag[cross][:, :, 3]))
+        assert np.allclose(sb.times[sb.tidx], src.time[cross])
+        assert np.allclose(sb.chan_width, 1e5)
+
+
+def test_from_production_matches_pipeline_config():
+    try:
+        cfg = ImagingConfig.from_production()
+    except ImportError as e:  # the vendored production config needs astropy
+        pytest.skip(str(e))
+    assert cfg.spectrum == spec(SPECTRUM)
+    assert cfg.scintillation == spec(SCINT)
+    assert cfg.fullsky == spec(FULLSKY)
+    assert {"CygA", "CasA"} <= set(cfg.sources)
+    assert cfg.sources["CygA"].startswith("19h59m28.356s")
+
+
+# ----------------------------------------------------------------------------- GPU engine
+
+try:
+    import cupy as cp
+    cp.cuda.runtime.getDeviceCount()
+    from ovro_fastcal import _gpu_imager as gi
+    HAVE_GPU = True
+except Exception:          # no CuPy, no CUDA device or no ttcalx_imager
+    HAVE_GPU = False
+gpu = pytest.mark.skipif(not HAVE_GPU, reason="needs CuPy, a CUDA device and ttcalx_imager")
+
+
+@gpu
+def test_spectral_projection():
+    f = np.linspace(40e6, 60e6, 15)
+    w = np.linspace(1, 2, 15)
+    P = gi.spectral_projection(f, w, 4)
+    cubic = 3 + 2 * (f / 50e6) - (f / 50e6) ** 3
+    assert np.allclose(P @ cubic, cubic)
+    assert np.allclose(P @ P, P)
+    assert np.allclose(gi.spectral_projection(f[:4], w[:4], 4), np.eye(4))
+    assert np.allclose(gi.spectral_projection(f, w, 0), np.eye(15))
+
+
+class _Pts:
+    def __init__(self, u, v, w, sc, rng):
+        sg = np.where(w < 0, -1.0, 1.0)
+        self.flip = cp.asarray(w < 0)
+        self.x = cp.asarray(2 * np.pi * sc * u * sg, cp.float32)
+        self.y = cp.asarray(2 * np.pi * sc * v * sg, cp.float32)
+        self.wf = cp.asarray(w * sg, cp.float32)
+        self.wt = cp.asarray(rng.uniform(0.5, 1.5, u.size), cp.float32)
+        self.npts = u.size
+        self.token = object()
+
+
+@gpu
+@pytest.mark.parametrize("N,scale_deg,wmax", [(256, 0.01, 400.0), (512, 0.25, 5.0)])
+def test_wgridder_matches_direct_sum(N, scale_deg, wmax):
+    rng = np.random.default_rng(3)
+    sc = math.radians(scale_deg)
+    umax = 0.4 / sc
+    u, v, w = (rng.uniform(-a, a, 5000) for a in (umax, umax, wmax))
+    s = _Pts(u, v, w, sc, rng)
+    vis = (rng.normal(size=u.size) + 1j * rng.normal(size=u.size)).astype(np.complex64)
+    G = gi.WGridder(N, sc, wmax)
+    img = G.grid(s, cp.asarray(vis)).get()
+    wt = s.wt.get()
+    for y, x in [(N // 2, N // 2), (N // 2 + 17, N // 2 - 40), (N // 5, 3 * N // 5)]:
+        l = (x - N // 2) * sc
+        m = (((N - y) % N) - N // 2) * sc
+        n1 = math.sqrt(1 - l * l - m * m) - 1
+        ref = np.real(np.sum(wt * vis * np.exp(2j * np.pi * (u * l + v * m - w * n1))))
+        assert abs(img[y, x] - ref) < 1e-3 * np.abs(img).max()
+    model = cp.zeros((N, N), cp.float32)
+    model[N // 2 + 9, N // 2 - 30] = 2.0
+    pred = G.degrid(s, model)
+    ref = gi.dft_predict(cp.asarray(u, cp.float32), cp.asarray(v, cp.float32), cp.asarray(w, cp.float32), model, sc)
+    assert float(cp.abs(pred - ref).max()) < 1e-3 * float(cp.abs(ref).max())
+
+
+def _gaussian_psf(N, sigma):
+    y, x = np.mgrid[:N, :N] - N // 2
+    return cp.asarray(np.exp(-(x * x + y * y) / (2 * sigma ** 2)), cp.float32)
+
+
+@gpu
+def test_joined_clean_recovers_point_source_spectrum():
+    N = 64
+    freqs = np.array([40e6, 50e6, 60e6])
+    flux = np.array([30.0, 20.0, 14.0])
+    psfs = [_gaussian_psf(N, 2.5)] * 3
+    dirty = cp.stack([f * cp.roll(cp.roll(p, 5, 0), -7, 1) for f, p in zip(flux, psfs)])
+    sp = CleanSpec(size=N, scale_deg=1.0, robust=0.0, niter=500, mgain=0.5, join_channels=True, fit_spectral_pol=2)
+    D = gi.JoinedClean(psfs, np.ones(3), freqs, sp)
+    calls = []
+
+    def residual(M):
+        calls.append(1)
+        return dirty - cp.stack([D.cv(M[c], D.kpsf[c]) for c in range(3)])
+
+    R, M, info = D.deconvolve(dirty.copy(), residual, theo_pix=2.0)
+    assert info["nmajor"] == len(calls) >= 2
+    got = M.sum(axis=(1, 2)).get()
+    fit = gi.spectral_projection(freqs, np.ones(3), 2) @ flux     # a linear spectrum through the 3 fluxes
+    assert np.allclose(got, fit, rtol=1e-3)
+    assert float(M[0][N // 2 + 5, N // 2 - 7]) > 0.999 * float(M[0].sum())
+
+
+@gpu
+def test_fit_beam_recovers_elliptical_gaussian():
+    N, scale = 256, 0.01
+    y, x = np.mgrid[:N, :N] - N // 2
+    sx, sy, pa = 6.0, 3.0, math.radians(30.0)          # sigma along major / minor axis [px], PA from +y to -x
+    a = -x * math.sin(pa) + y * math.cos(pa)
+    b = x * math.cos(pa) + y * math.sin(pa)
+    psf = cp.asarray(np.exp(-0.5 * (a * a / sx ** 2 + b * b / sy ** 2)))
+    bmaj, bmin, bpa = gi.fit_beam(psf, scale, theo_pix=4.0)
+    fwhm = 2 * math.sqrt(2 * math.log(2))
+    assert bmaj == pytest.approx(sx * fwhm * scale, rel=1e-3)
+    assert bmin == pytest.approx(sy * fwhm * scale, rel=1e-3)
+    assert bpa % 180 == pytest.approx(30.0, abs=0.1)
+
+
+@gpu
+def test_write_product_names(tmp_path):
+    info = gi.ArrayInfo(ant_pos=np.zeros((2, 3)), phase_dir=(0.0, 0.0), telescope="OVRO-LWA", observer="o",
+                        field_name="zenith")
+    sp = CleanSpec(size=16, scale_deg=0.5, robust=0.0)
+
+    class Sb:
+        freqs = np.array([50e6, 51e6])
+        chan_width = np.array([1e6, 1e6])
+        times = np.array([5e9, 5e9 + 10])
+
+    chans = [gi.Channel(Sb(), -1), gi.Channel(Sb(), -1)]
+    img = np.zeros((16, 16), np.float32)
+    res = gi.Restored([img, img], [(1.0, 1.0, 0.0)] * 2, img, (1.0, 1.0, 0.0), {})
+    files = gi.write_product(str(tmp_path / "X"), res, chans, sp, info, 0.1, 0.2, "h")
+    assert [os.path.basename(f) for f in files] == ["X-0000-image.fits", "X-0001-image.fits", "X-MFS-image.fits"]
+    one = gi.write_product(str(tmp_path / "Y"), gi.Restored([img], [(1.0, 1.0, 0.0)], None, None, {}), chans[:1],
+                           sp, info, 0.1, 0.2, "h")
+    assert [os.path.basename(f) for f in one] == ["Y-image.fits"]
+    mask = gi.write_horizon_mask(str(tmp_path / "X"), CleanSpec(size=16, scale_deg=5.0, robust=0.0, horizon_deg=10))
+    assert os.path.basename(mask) == "X-horizon-mask.fits"

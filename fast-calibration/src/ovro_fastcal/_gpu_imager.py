@@ -1,0 +1,955 @@
+"""GPU imaging engine for the calibration QA images (CuPy + cuFINUFFT + ttcalx_imager).
+
+Runs in the GPU imager environment as ``python -m ovro_fastcal._gpu_imager <request.json> <summary.json>``,
+one process per GPU; ``imaging.run_imaging`` writes the requests, prepares the shared Stokes-I set
+(``_msread``) and reads the JSON summaries (files, per-stage timings).
+
+Emulated behaviour of the production WSClean 3.4 runs (imaging.py of the calibration pipeline):
+
+* chgcentre to the target: per-integration UVW from casacore measures for the new direction,
+  visibilities re-phased by the w difference on the GPU (ttcalx_imager.rotate, chgcentre-exact).
+* Stokes I, flags and natural weights as ``-pol I`` (see _msread).
+* Briggs weighting and inner Tukey taper on WSClean's padded density grid
+  (ttcalx_imager.weights); with ``-join-channels`` one density grid over all output channels
+  (WSClean's MF weighting), otherwise one per output image (channel and interval).
+* Full w-term gridding: cuFINUFFT (pruned-FFT variant of ttcalx_imager) with an SVD factorisation of
+  exp(-2 pi i w (n - 1)) over the image's own range of n - 1 (ttcalx_imager.gridder conventions).
+* CLEAN as radler's generic CLEAN with sub-minor optimisation (WSClean 3.4 source): ``-gain``,
+  ``-mgain`` major-cycle thresholds, ``-niter``, ``-threshold``, ``-auto-mask``/``-auto-threshold``/
+  ``-local-rms``, ``-horizon-mask``; with ``-join-channels`` peaks are found on the weighted channel
+  average and each component's channel values are replaced by the weighted ``-fit-spectral-pol``
+  polynomial fit.  Every major cycle recomputes the residuals from the visibilities (direct
+  prediction for small models, degridding otherwise), including the final one.
+* Restoring beam fitted per output channel and for the MFS image as WSClean (``fit_beam``); MFS
+  images are the channel images averaged with the channel imaging-weight sums, the MFS model
+  restored with the MFS beam.
+* Output names as WSClean: ``<prefix>[-tNNNN][-NNNN|-MFS]-image.fits`` and ``<prefix>-horizon-mask.fits``.
+
+Not WSClean: the 512 x 512 source images may average channels before gridding (``ProductRequest.chan_avg``).
+"""
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import sys
+import threading
+import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+
+import cufinufft
+import cupy as cp
+import numpy as np
+from astropy.io import fits
+
+from ttcalx_imager.beam import SIGMA_TO_FWHM, to_fwhm_pa
+from ttcalx_imager.clean import Convolver, gaussian_kernel, horizon_mask, mad_std, rms_image
+from ttcalx_imager.fits import make_header
+from ttcalx_imager.gridder import dft_predict, from_ws, to_ws
+from ttcalx_imager.rotate import measures_uvw, parse_phase_centre, parse_phase_centre_chgcentre
+from ttcalx_imager.weights import WeightGrid
+
+from ._msread import ArrayInfo, Subband, load_stokes_i
+from .imaging import CleanSpec, ImagingRequest
+
+log = logging.getLogger("ovro_fastcal.gpu_imager")
+
+C_LIGHT = 299792458.0
+SVD_TOL = 1e-4          # max error of the w-term factorisation (ttcalx_imager default)
+NUFFT_EPS = 1e-4        # cuFINUFFT accuracy (ttcalx_imager default)
+DFT_MAX_WORK = 2e10     # components x samples below which the model is predicted directly
+
+
+class Stages:
+    """Accumulated wall time per processing stage; the GPU is synchronised at the end of each stage."""
+
+    def __init__(self) -> None:
+        self.seconds: Dict[str, float] = defaultdict(float)
+
+    @contextmanager
+    def __call__(self, name: str) -> Iterator[None]:
+        t0 = time.perf_counter()
+        try:
+            yield
+        finally:
+            cp.cuda.get_current_stream().synchronize()
+            self.seconds[name] += time.perf_counter() - t0
+
+    def merge(self, other: "Stages") -> None:
+        for k, v in other.seconds.items():
+            self.seconds[k] += v
+
+
+# ----------------------------------------------------------------------------- gridding
+
+# a_k(w) by linear interpolation on the uniform w grid of the factorisation (w >= 0 after folding)
+_AK = """const float x = w * inv_dw; const int j = min(max((int)x, 0), n - 2);
+         const float t = fminf(fmaxf(x - j, 0.f), 1.f);
+         const complex<float> a(ar[j] + t * (ar[j + 1] - ar[j]), ai[j] + t * (ai[j + 1] - ai[j]));"""
+_ak_times = cp.ElementwiseKernel(
+    "complex64 c, float32 w, raw float32 ar, raw float32 ai, float32 inv_dw, int32 n", "complex64 out",
+    _AK + "out = c * a;", "fastcal_ak_times")
+_ak_conj_acc = cp.ElementwiseKernel(
+    "complex64 r, float32 w, raw float32 ar, raw float32 ai, float32 inv_dw, int32 n", "complex64 q",
+    _AK + "q += conj(a) * r;", "fastcal_ak_conj_acc")
+# b_k at each pixel by linear interpolation of its 1-D table (cell j, fraction t of the pixel's n - 1)
+_BK = "const complex<float> b(br[j] + t * (br[j + 1] - br[j]), bi[j] + t * (bi[j + 1] - bi[j]));"
+_bk_acc_re = cp.ElementwiseKernel(
+    "complex64 f, int32 j, float32 t, raw float32 br, raw float32 bi", "float32 acc",
+    _BK + "acc += f.real() * b.real() - f.imag() * b.imag();", "fastcal_bk_acc_re")
+_bk_conj_times = cp.ElementwiseKernel(
+    "float32 m, int32 j, float32 t, raw float32 br, raw float32 bi", "complex64 out",
+    _BK + "out = m * conj(b);", "fastcal_bk_conj_times")
+
+_PLANS: Dict[Tuple[int, float, bool], list] = {}
+
+
+def plans(N: int, eps: float = NUFFT_EPS, pruned: bool = True) -> list:
+    """[type-1 plan, type-2 plan, sample set of each] for N x N images, made once per process: cuFINUFFT, or
+    ttcalx_imager's pruned-FFT NUFFT (cuFINUFFT spreading with a pruned fine-grid FFT, the same transform to
+    float32 rounding)."""
+    key = (N, eps, pruned)
+    if key not in _PLANS:
+        if pruned:
+            from ttcalx_imager.pruned import PrunedPlan
+            _PLANS[key] = [PrunedPlan(1, N, eps, 1), PrunedPlan(2, N, eps, -1), None, None]
+        else:
+            _PLANS[key] = [cufinufft.Plan(1, (N, N), n_trans=1, eps=eps, isign=1, dtype="complex64"),
+                           cufinufft.Plan(2, (N, N), n_trans=1, eps=eps, isign=-1, dtype="complex64"), None, None]
+    return _PLANS[key]
+
+
+class WGridder:
+    """Gridding and degridding of an N x N image with the full w-term.
+
+    Conventions of ttcalx_imager.gridder: I(l, m) = Re sum_j c_j exp(2 pi i (u l + v m - w (n - 1))),
+    samples folded to w >= 0, NUFFT output in raw [ix(l), iy(m)] order (``to_ws`` gives the
+    WSClean/FITS [y, x] image).  exp(-2 pi i w (n - 1)) = exp(-2 pi i w c0) sum_k a_k(w) b_k(t) with
+    t = (n - 1) - c0 centred on the image's own range of n - 1, so that a 512-pixel field near a
+    source at |w| ~ 600 lambda needs a few terms, as the full sky at zenith.  Pixels beyond the
+    horizon (l^2 + m^2 > 1) are imaged as WSClean's wgridder (ducc0) does, with n - 1 = -1 - sqrt(l^2 + m^2 - 1);
+    WSClean's noise and local-RMS estimates include them.
+    """
+
+    def __init__(self, N: int, scale_rad: float, wmax: float, tol: float = SVD_TOL, eps: float = NUFFT_EPS,
+                 pruned: bool = True):
+        self.N, self.sc = N, scale_rad
+        j = (cp.arange(N, dtype=cp.float64) - N // 2) * scale_rad
+        r2 = j[:, None] ** 2 + j[None, :] ** 2
+        nm1 = cp.where(r2 <= 1.0, -r2 / (cp.sqrt(cp.maximum(1.0 - r2, 0.0)) + 1.0),
+                       -1.0 - cp.sqrt(cp.maximum(r2 - 1.0, 0.0)))
+        lo = float(nm1.min())
+        self.c0 = 0.5 * lo
+        half = max(-0.5 * lo, 1e-12)
+        span = max(wmax, 1e-6) * 2 * half
+        n = 513 + 64 * int(math.ceil(span))
+        wg = np.linspace(0.0, max(wmax, 1e-6), n)
+        tg = np.linspace(-half, half, n)
+        M = np.exp(-2j * np.pi * np.outer(wg, tg))
+        U, S, Vh = np.linalg.svd(M, full_matrices=False)
+        K = 1
+        while K < len(S) and np.abs(M - (U[:, :K] * S[:K]) @ Vh[:K]).max() >= tol:
+            K += 1
+        self.K = K
+        self.wmax = float(wg[-1])
+        self.inv_dw = np.float32((n - 1) / wg[-1])
+        A = U[:, :K] * S[:K]
+        self.a_re = [cp.asarray(A[:, k].real, cp.float32) for k in range(K)]
+        self.a_im = [cp.asarray(A[:, k].imag, cp.float32) for k in range(K)]
+        x = (nm1 - self.c0 + half) * ((n - 1) / (2 * half))      # position on the t grid
+        del nm1, r2
+        self.bj = cp.clip(cp.floor(x), 0, n - 2).astype(cp.int32)
+        self.bt = (x - self.bj).astype(cp.float32)
+        del x
+        self.b_re = [cp.asarray(Vh[k].real, cp.float32) for k in range(K)]
+        self.b_im = [cp.asarray(Vh[k].imag, cp.float32) for k in range(K)]
+        self.plans = plans(N, eps, pruned)
+
+    def _setpts(self, t: int, s: "Samples") -> None:
+        if self.plans[t + 1] is not s.token:
+            if cp.cuda.runtime.memGetInfo()[0] < 64 * s.npts + (1 << 30):
+                cp.get_default_memory_pool().free_all_blocks()
+            self.plans[t - 1].setpts(s.x, s.y)
+            self.plans[t + 1] = s.token
+
+    def grid(self, s: "Samples", vis: cp.ndarray) -> cp.ndarray:
+        """Weighted, unnormalised image (WSClean [y, x] order) of unfolded visibilities ``vis``."""
+        self._setpts(1, s)
+        c = cp.where(s.flip, cp.conj(vis), vis) * s.wt
+        c *= cp.exp(-2j * np.pi * self.c0 * s.wf).astype(cp.complex64)
+        acc = cp.zeros((self.N, self.N), cp.float32)
+        ca = cp.empty_like(c)
+        n = np.int32(self.a_re[0].size)
+        for k in range(self.K):
+            _ak_times(c, s.wf, self.a_re[k], self.a_im[k], self.inv_dw, n, ca)
+            _bk_acc_re(self.plans[0].execute(ca), self.bj, self.bt, self.b_re[k], self.b_im[k], acc)
+        return to_ws(acc)
+
+    def degrid(self, s: "Samples", model_ws: cp.ndarray) -> cp.ndarray:
+        """Unfolded visibilities of a model image [Jy/pixel, WSClean order] (adjoint of ``grid``)."""
+        self._setpts(2, s)
+        m = from_ws(model_ws).astype(cp.float32)
+        q = cp.zeros(s.npts, cp.complex64)
+        n = np.int32(self.a_re[0].size)
+        for k in range(self.K):
+            r = self.plans[1].execute(_bk_conj_times(m, self.bj, self.bt, self.b_re[k], self.b_im[k]))
+            _ak_conj_acc(r, s.wf, self.a_re[k], self.a_im[k], self.inv_dw, n, q)
+        q *= cp.exp(2j * np.pi * self.c0 * s.wf).astype(cp.complex64)
+        return cp.where(s.flip, cp.conj(q), q)
+
+
+# chgcentre's re-phasing of one sample: vis * exp(2 pi i (w_old - w_new) f / c), phase in double precision
+_rephase = cp.ElementwiseKernel(
+    "complex64 v, float64 dw, float64 lf", "complex64 out",
+    "double s, c; sincos(6.283185307179586 * dw * lf, &s, &c); out = v * complex<float>((float)c, (float)s);",
+    "fastcal_rephase")
+
+
+class Samples:
+    """The unflagged Stokes-I samples of one subband (all or one integration) on the GPU, in the target frame."""
+
+    def __init__(self, sb: Subband, rows, rot: np.ndarray, scale_rad: float, with_vis: bool = True,
+                 chan_avg: int = 1):
+        """chan_avg > 1: groups of that many channels averaged after the phase rotation (unflagged samples, weights
+        summed) and placed at the group's mean frequency (small fields only: bandwidth smearing)."""
+        ti = sb.tidx[rows]
+        uvw_new = rot[ti, sb.a1[rows]] - rot[ti, sb.a2[rows]]
+        ok = cp.asarray(sb.ok[rows])
+        lamf = cp.asarray(sb.freqs / C_LIGHT)
+        natw = cp.asarray(sb.natw[rows])
+        dw = cp.asarray(sb.uvw[rows, 2] - uvw_new[:, 2])
+        vis = None
+        if chan_avg > 1 and ok.shape[1] % chan_avg == 0:
+            nr, nc = ok.shape
+            count = ok.reshape(nr, nc // chan_avg, chan_avg).sum(axis=2)
+            if with_vis:
+                vis = _rephase(cp.asarray(sb.vis[rows]), dw[:, None], lamf[None, :])
+                vis = cp.where(ok, vis, 0).reshape(nr, nc // chan_avg, chan_avg).sum(axis=2)
+                vis = (vis / cp.maximum(count, 1)).astype(cp.complex64)
+            ok = count > 0
+            natw = natw[:, None] * count.astype(cp.float32)
+            lamf = lamf.reshape(nc // chan_avg, chan_avg).mean(axis=1)
+            del count
+        nchan = ok.shape[1]
+        flat = cp.flatnonzero(ok)
+        del ok
+        r = (flat // nchan).astype(cp.int32)
+        lf = lamf[flat % nchan]
+        uvw = cp.asarray(uvw_new)
+        self.u, self.v, w = (uvw[r, k] * lf for k in range(3))
+        self.nw = natw.ravel()[flat] if natw.ndim == 2 else natw[r]
+        self.vis = None
+        if with_vis:
+            if vis is None:
+                vis = _rephase(cp.asarray(sb.vis[rows]).ravel()[flat], dw[r], lf)
+            else:
+                vis = vis.ravel()[flat]
+            self.vis = vis
+        del flat, r, lf, uvw, dw, natw
+        self.npts = int(w.size)
+        self.uvmax = float(cp.sqrt(self.u ** 2 + self.v ** 2 + w ** 2).max()) if self.npts else 0.0
+        self.flip = w < 0
+        sg = cp.where(self.flip, -1.0, 1.0)
+        self.x = (2 * np.pi * scale_rad * self.u * sg).astype(cp.float32)
+        self.y = (2 * np.pi * scale_rad * self.v * sg).astype(cp.float32)
+        self.wf = (w * sg).astype(cp.float32)
+        self.sc = scale_rad
+        self.wt: Optional[cp.ndarray] = None
+        self.sumw = 0.0
+        self.token = object()
+
+    def set_weights(self, wg: WeightGrid) -> None:
+        self.wt = wg.weights(self.u, self.v, self.nw)
+        self.sumw = float(self.wt.sum())
+
+    def unfolded_uvw(self) -> Tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
+        """Per-sample (u, v, w) [lambda] float32 as stored (before folding to w >= 0)."""
+        sg = cp.where(self.flip, -1.0, 1.0).astype(cp.float32)
+        f = np.float32(1.0 / (2 * np.pi * self.sc))
+        return self.x * f * sg, self.y * f * sg, self.wf * sg
+
+    def drop_density_inputs(self) -> None:
+        """u, v (float64) and natural weights are only needed for the weights."""
+        self.u = self.v = self.nw = None
+
+    @property
+    def nbytes(self) -> int:
+        return sum(int(a.nbytes) for a in vars(self).values() if isinstance(a, cp.ndarray))
+
+
+# ----------------------------------------------------------------------------- restoring beam
+
+def _fit_gaussian_in_box(img: np.ndarray, beam_estimate: float) -> Tuple[float, float, float]:
+    """schaapcommon GaussianFitter::SingleFit2DGaussianCentred: centred, peak-1 elliptical Gaussian fitted by
+    Levenberg-Marquardt to a (h, w) box; (major, minor [px], pa [rad]).  As in the C++ (unsigned index
+    arithmetic), only the quadrant x >= 0, y >= 0 of the box constrains the fit (ttcalx_imager.beam): the
+    other pixels have a constant residual and no derivative, so they enter as one constant residual of the
+    same norm (identical LM steps and convergence tests, a quarter of the work).  MINPACK with an initial
+    step bound factor of 1 stays in the local minimum next to the estimate, as GSL lmsder does in WSClean;
+    the default bound (100) can jump to a wider minimum in the large boxes."""
+    from scipy.optimize import leastsq
+    h, w = img.shape
+    s = (w + h) // 2
+    q = img[h // 2:, w // 2:].astype(np.float64)
+    X, Y = np.meshgrid(np.arange(q.shape[1]) / s, np.arange(q.shape[0]) / s)
+    X, Y, d = X.ravel(), Y.ravel(), q.ravel()
+    rest = math.sqrt(max(float(np.sum(img.astype(np.float64) ** 2)) - float(np.sum(d * d)), 0.0))
+
+    def model(p):
+        sx, sy, beta = p
+        return np.exp(-X * X / (2 * sx * sx) + beta * X * Y / (sx * sy) - Y * Y / (2 * sy * sy))
+
+    def residual(p):
+        return np.append(model(p) - d, rest)
+
+    def jacobian(p):
+        sx, sy, beta = p
+        e = model(p)
+        J = np.zeros((e.size + 1, 3))
+        J[:-1, 0] = (beta * X * Y / (sx * sx * sy) + X * X / sx ** 3) * e
+        J[:-1, 1] = (beta * X * Y / (sy * sy * sx) + Y * Y / sy ** 3) * e
+        J[:-1, 2] = X * Y / (sx * sy) * e
+        return J
+
+    p0 = beam_estimate / (s * SIGMA_TO_FWHM)
+    p = leastsq(residual, [p0, p0, 0.0], Dfun=jacobian, factor=1.0, xtol=1e-7, ftol=1e-10, maxfev=2000)[0]
+    maj, mnr, pa = to_fwhm_pa(*p)
+    return maj * s, mnr * s, pa
+
+
+def fit_beam(psf: cp.ndarray, scale_deg: float, theo_pix: float, box_scale: float = 10.0
+             ) -> Tuple[float, float, float]:
+    """Restoring beam (BMAJ, BMIN [deg], BPA [deg]) as WSClean 3.4 fits it (ImageOperations::FitBeamSize,
+    GaussianFitter::Fit2DGaussianCentred with -beam-fitting-size 10): a box of 10 theoretical beams around
+    the PSF centre, enlarged to 10 fitted beams (at most 5 fits) while the beam exceeds 0.8 of the box."""
+    p = cp.asnumpy(psf).astype(np.float64)
+    H, W = p.shape
+    if p[H // 2, W // 2] != 0:
+        p = p / p[H // 2, W // 2]
+    est = max(float(theo_pix), 1.0)
+    pref = max(int(math.ceil(box_scale)), int(math.ceil(est * box_scale)))
+    pref += pref % 2
+    if not (pref < W or pref < H):
+        maj, mnr, pa = _fit_gaussian_in_box(p, est)
+    else:
+        for _ in range(5):
+            bw, bh = min(pref, W), min(pref, H)
+            x0, y0 = (W - bw) // 2, (H - bh) // 2
+            maj, mnr, pa = _fit_gaussian_in_box(p[y0:(H + bh) // 2, x0:x0 + bw], est)
+            if (maj * box_scale * 0.8 < bw or bw >= W) and (maj * box_scale * 0.8 < bh or bh >= H):
+                break
+            pref = max(int(math.ceil(box_scale)), int(math.ceil(maj * box_scale)))
+            pref += pref % 2
+            est = max(maj, est)
+    return maj * scale_deg, mnr * scale_deg, math.degrees(pa)
+
+
+# ----------------------------------------------------------------------------- CLEAN
+
+_JOINED_HOGBOM = r"""
+extern "C" __global__ void hogbom_joined(const float* __restrict__ psf, const int pn, const int pc, const int nch,
+    const int* __restrict__ px, const int* __restrict__ py, float* val, const float* __restrict__ fac,
+    const float* __restrict__ cw, const float* __restrict__ P, float* comp, const int K,
+    const float gain, const float thresh, const int maxiter, int* out_niter, float* out_peak)
+{
+    // Hogbom CLEAN of nch joined channels on K candidate pixels (px, py).  val, comp: [nch][K] residual
+    // values and component sums; the peak is |sum_c cw[c] val[c]| * fac (weighted channel average,
+    // local-RMS factor); a component's channel values are P (the spectral-fit projection) applied to the
+    // channel values at the peak, times gain; psf: [nch][pn][pn] with centre pc.
+    __shared__ float sv[1024];
+    __shared__ int si[1024];
+    __shared__ float amp[64];
+    const int tid = threadIdx.x, nt = blockDim.x;
+    int it = 0;
+    float peak = 0.f;
+    for (; it < maxiter; ++it) {
+        float best = -1.f; int bi = -1;
+        for (int k = tid; k < K; k += nt) {
+            float s = 0.f;
+            for (int c = 0; c < nch; ++c) s += cw[c] * val[(size_t)c * K + k];
+            const float a = fabsf(s) * fac[k];
+            if (a > best) { best = a; bi = k; }
+        }
+        sv[tid] = best; si[tid] = bi;
+        __syncthreads();
+        for (int s = nt >> 1; s > 0; s >>= 1) {
+            if (tid < s && sv[tid + s] > sv[tid]) { sv[tid] = sv[tid + s]; si[tid] = si[tid + s]; }
+            __syncthreads();
+        }
+        peak = sv[0];
+        const int ip = si[0];
+        if (peak <= thresh || ip < 0) break;
+        if (tid < nch) {
+            float f = 0.f;
+            for (int c = 0; c < nch; ++c) f += P[tid * nch + c] * val[(size_t)c * K + ip];
+            amp[tid] = gain * f;
+        }
+        __syncthreads();
+        if (tid < nch) comp[(size_t)tid * K + ip] += amp[tid];
+        const int x0 = px[ip], y0 = py[ip];
+        for (int k = tid; k < K; k += nt) {
+            const int dx = px[k] - x0 + pc, dy = py[k] - y0 + pc;
+            if (dx >= 0 && dx < pn && dy >= 0 && dy < pn)
+                for (int c = 0; c < nch; ++c)
+                    val[(size_t)c * K + k] -= amp[c] * psf[((size_t)c * pn + dy) * pn + dx];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) { *out_niter = it; *out_peak = peak; }
+}
+"""
+_hogbom_joined = cp.RawKernel(_JOINED_HOGBOM, "hogbom_joined")
+MAX_JOINED_CHANNELS = 64
+BEAM_FIT_THREADS = 8
+# samples are kept across major cycles for images up to this size, leaving this much device memory free
+CACHE_MAX_SIZE = 1024
+CACHE_RESERVE_BYTES = 7e9
+
+
+def local_rms_factor(image: cp.ndarray, theo_pix: float, window: float) -> Tuple[cp.ndarray, float]:
+    """radler local RMS: sqrt of image^2 smoothed by a Gaussian of FWHM window x theoretical beam; returns the
+    peak weighting min(rms) / rms and min(rms), the minimum over the whole image ("Lowest RMS in image")."""
+    rms = rms_image(image, theo_pix, window)
+    minrms = float(rms[rms > 0].min())
+    return (minrms / cp.maximum(rms, minrms)).astype(cp.float32), minrms
+
+
+def spectral_projection(freqs: np.ndarray, weights: np.ndarray, nterms: int) -> np.ndarray:
+    """P with P @ values = the weighted least-squares polynomial (``nterms`` terms in frequency) evaluated
+    at ``freqs`` (WSClean -fit-spectral-pol; the identity when there is no fit or nterms >= channels)."""
+    n = len(freqs)
+    if nterms <= 0 or nterms >= n:
+        return np.eye(n)
+    x = freqs / freqs.mean() - 1.0
+    X = np.vander(x, nterms, increasing=True)
+    W = np.diag(weights / weights.sum())
+    return X @ np.linalg.solve(X.T @ W @ X, X.T @ W)
+
+
+class JoinedClean:
+    """radler generic CLEAN (sub-minor optimisation) over one or more joined channels."""
+
+    def __init__(self, psfs: Sequence[cp.ndarray], weights: np.ndarray, freqs: np.ndarray, spec: CleanSpec,
+                 stages: Optional[Stages] = None):
+        self.stages = stages or Stages()
+        self.nch = len(psfs)
+        if self.nch > MAX_JOINED_CHANNELS:
+            raise ValueError(f"{self.nch} joined channels; at most {MAX_JOINED_CHANNELS}")
+        self.N = int(psfs[0].shape[0])
+        self.spec = spec
+        self.psf = cp.ascontiguousarray(cp.stack(psfs).astype(cp.float32))
+        self.cw = weights / weights.sum()
+        self.cw_d = cp.asarray(self.cw, cp.float32)
+        nterms = spec.fit_spectral_pol if spec.join_channels else 0
+        self.P = cp.asarray(spectral_projection(np.asarray(freqs, float), self.cw, nterms), cp.float32)
+        self.mask = (horizon_mask(self.N, spec.scale_deg, spec.horizon_deg) if spec.horizon_deg is not None
+                     else cp.ones((self.N, self.N), bool))
+        self.cv = Convolver(self.N, self.N, extra=1)
+        self.kpsf = [self.cv.kfft(p) for p in self.psf]
+
+    def integrated(self, stack: cp.ndarray) -> cp.ndarray:
+        """Weighted channel average (radler ImageSet linear integration)."""
+        return cp.tensordot(self.cw_d, stack, axes=1)
+
+    def minor(self, R: cp.ndarray, M: cp.ndarray, stop: float, fac: cp.ndarray, region: cp.ndarray,
+              maxiter: int, nit: int) -> Tuple[cp.ndarray, int]:
+        """radler GenericClean minor loop with sub-minor optimisation (SubMinorLoop::Run): the pixels of
+        ``region`` whose weighted peak value is >= ``stop`` are selected once, Hogbom CLEAN runs on them
+        until their peak is <= ``stop``, then the full residuals are updated by FFT convolution with the
+        PSFs (CorrectResidualDirty).  R, M are updated in place."""
+        N, nch = self.N, self.nch
+        a = cp.where(region, cp.abs(self.integrated(R)) * fac, 0)
+        ys, xs = cp.nonzero(a >= stop)
+        K = int(ys.size)
+        if K == 0 or nit >= maxiter:
+            return R, nit
+        val = cp.ascontiguousarray(R[:, ys, xs])
+        comp = cp.zeros((nch, K), cp.float32)
+        out = cp.zeros(2, cp.int32)
+        _hogbom_joined((1,), (1024,), (self.psf, np.int32(N), np.int32(N // 2), np.int32(nch),
+                                       xs.astype(cp.int32), ys.astype(cp.int32), val,
+                                       cp.ascontiguousarray(fac[ys, xs], dtype=cp.float32), self.cw_d, self.P,
+                                       comp, np.int32(K), np.float32(self.spec.gain), np.float32(stop),
+                                       np.int32(maxiter - nit), out[0:1], out[1:2]))
+        n = int(out[0].get())
+        if n:
+            for c in range(nch):
+                dm = cp.zeros((N, N), cp.float32)
+                dm[ys, xs] = comp[c]
+                M[c] += dm
+                R[c] -= self.cv(dm, self.kpsf[c])
+        return R, nit + n
+
+    def deconvolve(self, R: cp.ndarray, residual_fn: Callable[[cp.ndarray], cp.ndarray], theo_pix: float,
+                   max_major: int = 20) -> Tuple[cp.ndarray, cp.ndarray, Dict]:
+        """WSClean/radler major-cycle driver (as ttcalx_imager.clean.deconvolve_multiscale).
+
+        Each minor loop stops at max(threshold, (1 - mgain) * peak), then residual_fn(M) recomputes the
+        residuals from the visibilities.  With -auto-mask, phase 1 cleans to auto_mask * sigma (local-RMS
+        weighted with -local-rms), then the component pixels become the mask and phase 2 cleans inside it
+        to auto_threshold * sigma.  sigma is the MAD noise of the whole image, or with -local-rms in
+        phase 1 the lowest local RMS, as WSClean logs them.  Returns (R, M, info)."""
+        sp = self.spec
+        N = self.N
+        M = cp.zeros_like(R)
+        ones = cp.ones((N, N), cp.float32)
+        phase = 1 if sp.auto_mask else 2
+        automask = None
+        nit = nmajor = 0
+        majors: List[Dict] = []
+        while True:
+            with self.stages("clean: noise / local RMS"):
+                I = self.integrated(R)
+                if sp.local_rms and phase == 1:
+                    fac, sigma = local_rms_factor(I, theo_pix, sp.local_rms_window)
+                else:
+                    fac = ones
+                    sigma = mad_std(I) if (sp.auto_mask or sp.auto_threshold) else 0.0
+            region = self.mask if automask is None else (self.mask & automask)
+            peak = float(cp.where(region, cp.abs(I) * fac, 0).max())
+            level = sp.auto_mask if phase == 1 else sp.auto_threshold
+            thr = max(sp.threshold, level * sigma)
+            stop = max(thr, (1.0 - sp.mgain) * peak)
+            majors.append(dict(phase=phase, sigma=sigma, peak=peak, stop=stop, nit=nit))
+            if peak < thr or peak == 0.0:
+                if phase == 1:
+                    phase, automask = 2, (M != 0).any(axis=0)
+                    continue
+                break
+            done_before = nit
+            with self.stages("clean: minor loops"):
+                R, nit = self.minor(R, M, stop, fac, region, sp.niter, nit)
+            if nit > done_before:
+                R = residual_fn(M)
+                nmajor += 1
+            if nit == done_before or nit >= sp.niter or nmajor >= max_major:
+                break
+            if stop <= thr * (1 + 1e-7):
+                if phase == 1:
+                    phase, automask = 2, (M != 0).any(axis=0)
+                    continue
+                break
+        return R, M, dict(niter=nit, nmajor=nmajor, majors=majors)
+
+
+# ----------------------------------------------------------------------------- products
+
+@dataclass
+class Channel:
+    """One output channel: a subband, all integrations (interval -1) or one."""
+
+    subband: Subband
+    interval: int = -1
+
+    @property
+    def rows(self) -> np.ndarray:
+        return self.subband.rows(self.interval)
+
+
+@dataclass
+class Cleaned:
+    """CLEAN result of the output channels of one run before restoration (device arrays)."""
+
+    residual: List[cp.ndarray]
+    model: List[cp.ndarray]
+    psf: List[cp.ndarray]
+    sumw: List[float]           # imaging-weight sum per channel (0: no data)
+    theo: List[float]           # WSClean theoretical beam per channel [px]
+    info: Dict
+
+    @staticmethod
+    def merge(parts: Sequence["Cleaned"]) -> "Cleaned":
+        return Cleaned(*(sum((getattr(p, f) for p in parts), []) for f in ("residual", "model", "psf", "sumw", "theo")),
+                       info=dict(channels=[p.info for p in parts]))
+
+
+@dataclass
+class Restored:
+    images: List[np.ndarray]    # per channel, host float32
+    beams: List[Tuple[float, float, float]]
+    mfs: Optional[np.ndarray]
+    mfs_beam: Optional[Tuple[float, float, float]]
+    info: Dict
+
+
+class ProductImager:
+    """Images, cleans and restores the output channels of one WSClean-equivalent run."""
+
+    def __init__(self, spec: CleanSpec, rot: np.ndarray, wmax: float, cache_bytes: float,
+                 stages: Optional[Stages] = None, pruned: bool = True, chan_avg: int = 1):
+        self.stages = stages or Stages()
+        self.chan_avg = chan_avg
+        self.spec = spec
+        self.rot = rot
+        self.sc = math.radians(spec.scale_deg)
+        self.cache_bytes = cache_bytes
+        with self.stages("w-term tables"):
+            self.G = WGridder(spec.size, self.sc, wmax * 1.0001 + 1e-6, pruned=pruned)
+
+    def image(self, channels: Sequence[Channel]) -> Restored:
+        """Joined channels share weights and CLEAN; otherwise each channel is an independent image.  If the GPU
+        runs out of memory, the run is repeated without keeping samples across major cycles (same result)."""
+        cleaned = None
+        try:
+            cleaned = self._clean_all(channels)
+        except cp.cuda.memory.OutOfMemoryError:
+            if self.cache_bytes <= 0:
+                raise
+            log.warning("GPU out of memory; imaging again without the sample cache")
+        if cleaned is None:                 # outside the handler: the failed attempt's arrays are released
+            self.cache_bytes = 0
+            cp.get_default_memory_pool().free_all_blocks()
+            cleaned = self._clean_all(channels)
+        return self._restore_all(cleaned)
+
+    def _clean_all(self, channels: Sequence[Channel]) -> Cleaned:
+        if self.spec.join_channels:
+            return self._clean(channels)
+        return Cleaned.merge([self._clean([ch]) for ch in channels])
+
+    def _weight_grid(self) -> WeightGrid:
+        sp = self.spec
+        return WeightGrid(sp.size, self.sc, sp.robust, sp.taper_inner_tukey or None)
+
+    def _clean(self, channels: Sequence[Channel]) -> Cleaned:
+        """Weights, dirty images and PSFs, CLEAN with exact major cycles."""
+        sp, N = self.spec, self.spec.size
+        st = self.stages
+        t0 = time.perf_counter()
+
+        def part(ch: Channel, vis: bool = True) -> Samples:
+            with st("rotate + upload samples"):
+                return Samples(ch.subband, ch.rows, self.rot, self.sc, with_vis=vis, chan_avg=self.chan_avg)
+
+        shared = None
+        if len(channels) > 1:              # -join-channels: MF weighting over all output channels
+            shared = self._weight_grid()
+            for ch in channels:
+                s = part(ch, False)
+                with st("weights"):
+                    shared.add(s.u, s.v, s.nw)
+                del s
+            with st("weights"):
+                shared.finalize()
+        G = self.G
+        cache: Dict[int, Samples] = {}
+        weights: Dict[int, Tuple[np.ndarray, float]] = {}
+        free = cp.cuda.runtime.memGetInfo()[0] + cp.get_default_memory_pool().free_bytes()
+        budget = [max(0.0, min(self.cache_bytes, free - CACHE_RESERVE_BYTES)) if N <= CACHE_MAX_SIZE else 0.0]
+
+        def samples(i: int) -> Samples:
+            """Samples of channel i: kept on the GPU within the budget, else rebuilt with the stored weights."""
+            if i in cache:
+                return cache[i]
+            cp.get_default_memory_pool().free_all_blocks()
+            s = part(channels[i])
+            with st("weights"):
+                if i in weights:
+                    s.wt, s.sumw = cp.asarray(weights[i][0]), weights[i][1]
+                else:
+                    wg = shared
+                    if wg is None:
+                        wg = self._weight_grid()
+                        wg.add(s.u, s.v, s.nw)
+                        wg.finalize()
+                    s.set_weights(wg)
+                s.drop_density_inputs()
+            if s.nbytes <= budget[0]:
+                cache[i] = s
+                budget[0] -= s.nbytes
+            elif i not in weights:
+                weights[i] = (cp.asnumpy(s.wt), s.sumw)
+            return s
+
+        R, psfs, sumw, theo, freqs, npts = [], [], [], [], [], []
+        for i, ch in enumerate(channels):
+            s = samples(i)
+            freqs.append(float(ch.subband.freqs.mean()))
+            npts.append(s.npts)
+            if s.npts == 0 or s.sumw <= 0:
+                R.append(cp.zeros((N, N), cp.float32))
+                psfs.append(cp.zeros((N, N), cp.float32))
+                sumw.append(0.0)
+                theo.append(1.0)
+                continue
+            with st("grid (NUFFT + w-terms)"):
+                R.append(G.grid(s, s.vis) / s.sumw)
+                p = G.grid(s, cp.ones(s.npts, cp.complex64))
+                psfs.append(p / p[N // 2, N // 2])
+            sumw.append(s.sumw)
+            theo.append(1.0 / s.uvmax / self.sc)
+        t_dirty = time.perf_counter() - t0
+        M = [cp.zeros((N, N), cp.float32) for _ in channels]
+        live = [i for i, w in enumerate(sumw) if w > 0]
+        info = dict(samples=npts, w_terms=G.K, wmax=G.wmax, seconds_dirty=t_dirty)
+        if live and sp.niter > 0:
+            wts = np.asarray([sumw[i] for i in live])
+            theo_mfs = min(theo[i] for i in live)
+            with st("clean: PSF FFTs"):
+                D = JoinedClean([psfs[i] for i in live], wts, np.asarray([freqs[i] for i in live]), sp, st)
+
+            def residual(Ml: cp.ndarray) -> cp.ndarray:
+                out = []
+                for j, i in enumerate(live):
+                    s = samples(i)
+                    m = Ml[j]
+                    with st("predict (DFT / degrid)"):
+                        if int(cp.count_nonzero(m)) * s.npts <= DFT_MAX_WORK:
+                            pred = dft_predict(*s.unfolded_uvw(), m, self.sc)
+                        else:
+                            pred = G.degrid(s, m)
+                    with st("grid (NUFFT + w-terms)"):
+                        out.append(G.grid(s, s.vis - pred) / s.sumw)
+                    del pred
+                return cp.stack(out)
+
+            Rl, Ml, cinfo = D.deconvolve(cp.stack([R[i] for i in live]), residual, theo_mfs)
+            for j, i in enumerate(live):
+                R[i], M[i] = Rl[j], Ml[j]
+            info.update(cinfo)
+        cache.clear()
+        info.update(seconds_clean=time.perf_counter() - t0 - t_dirty, model_flux=[float(m.sum()) for m in M])
+        return Cleaned(R, M, psfs, sumw, theo, info)
+
+    def _restore(self, R: cp.ndarray, M: cp.ndarray, beam: Tuple[float, float, float]) -> np.ndarray:
+        """Residual + model convolved with the (peak 1) restoring beam, as WSClean's restored image."""
+        if not bool(cp.any(M)):
+            return cp.asnumpy(R)
+        k, h = gaussian_kernel(self.spec.size, *beam, self.spec.scale_deg)
+        cv = Convolver(self.spec.size, 2 * h + 1, extra=1)
+        return cp.asnumpy(R + cv(M, cv.kfft(k)))
+
+    def _restore_all(self, c: Cleaned) -> Restored:
+        """Channel images with their own fitted beams; MFS = weighted channel averages, MFS beam.  The beam
+        fits (CPU) run in parallel threads."""
+        N, scale = self.spec.size, self.spec.scale_deg
+        live = [i for i, w in enumerate(c.sumw) if w > 0]
+        jobs = [(c.psf[i], c.theo[i]) for i in live]
+        mfs = len(c.sumw) > 1 and live
+        if mfs:
+            wts = np.asarray([c.sumw[i] for i in live])
+            cw = cp.asarray(wts / wts.sum(), cp.float32)
+            avg = (lambda X: cp.tensordot(cw, cp.stack([X[i] for i in live]), axes=1))
+            jobs.append((avg(c.psf), min(c.theo[i] for i in live)))
+        with self.stages("restoring beam fit (CPU)"):
+            host = [(cp.asnumpy(p), theo) for p, theo in jobs]
+            with ThreadPoolExecutor(min(BEAM_FIT_THREADS, len(host)) or 1) as pool:
+                fitted = list(pool.map(lambda j: fit_beam(j[0], scale, j[1]), host))
+        beam = dict(zip(live, fitted))
+        images = [np.zeros((N, N), np.float32)] * len(c.sumw)
+        beams = [(0.0, 0.0, 0.0)] * len(c.sumw)
+        with self.stages("restore"):
+            for i in live:
+                images[i] = self._restore(c.residual[i], c.model[i], beam[i])
+                beams[i] = beam[i]
+            if not mfs:
+                return Restored(images, beams, None, None, c.info)
+            return Restored(images, beams, self._restore(avg(c.residual), avg(c.model), fitted[-1]), fitted[-1],
+                            c.info)
+
+
+# ----------------------------------------------------------------------------- driver
+
+def max_w(subbands: Sequence[Subband], rot: np.ndarray) -> float:
+    """Largest |w| [lambda] of the unflagged samples in the target frame."""
+    wmax = 0.0
+    for sb in subbands:
+        used = sb.ok.any(axis=1)
+        if not used.any():
+            continue
+        ti = sb.tidx[used]
+        w = rot[ti, sb.a1[used], 2] - rot[ti, sb.a2[used], 2]
+        wmax = max(wmax, float(np.abs(w).max()) * float(sb.freqs[sb.ok.any(axis=0)].max()) / C_LIGHT)
+    return wmax
+
+
+def rotation_table(info: ArrayInfo, times: np.ndarray, ra: float, dec: float) -> np.ndarray:
+    """Per-integration J2000 antenna uvw [m] (nint, nant, 3) for the phase centre (ra, dec), as chgcentre."""
+    return np.stack([measures_uvw(info.ant_pos, float(t), ra, dec) for t in times])
+
+
+def phase_centre(radec: str) -> Tuple[float, float]:
+    """(ra, dec) rad of a chgcentre 'XXhYYmZZs +DDdMMmSSs' string, as chgcentre parses it."""
+    try:
+        return parse_phase_centre_chgcentre(radec)
+    except ValueError:
+        return parse_phase_centre(radec)
+
+
+def write_fits(path: str, image: np.ndarray, header: fits.Header) -> str:
+    fits.writeto(path, np.asarray(image, np.float32)[None, None], header, overwrite=True)
+    return path
+
+
+def write_horizon_mask(prefix: str, spec: CleanSpec) -> str:
+    """<prefix>-horizon-mask.fits as WSClean writes it (1 where cleaning is allowed)."""
+    N = spec.size
+    mask = (horizon_mask(N, spec.scale_deg, spec.horizon_deg) if spec.horizon_deg is not None
+            else cp.ones((N, N), bool))
+    h = make_header(N, spec.scale_deg, 0.0, 0.0, [0.0], [0.0], 0.0)
+    del h["TELESCOP"]
+    h["ORIGIN"] = "ovro_fastcal"
+    return write_fits(f"{prefix}-horizon-mask.fits", cp.asnumpy(mask).astype(np.float32), h)
+
+
+def write_product(prefix: str, res: Restored, channels: Sequence[Channel], spec: CleanSpec, info: ArrayInfo,
+                  ra: float, dec: float, history: str) -> List[str]:
+    """Channel and MFS images with WSClean names and headers (one channel: <prefix>-image.fits)."""
+    files = []
+    tstart = min(float(ch.subband.times[max(ch.interval, 0)]) for ch in channels)
+
+    def header(freqs, widths, beam):
+        return make_header(spec.size, spec.scale_deg, ra, dec, freqs, widths, tstart, beam=beam,
+                           telescope=info.telescope, observer=info.observer, obj=info.field_name,
+                           history=[history], extra={"ORIGIN": "ovro_fastcal"})
+
+    if len(channels) == 1:
+        sb = channels[0].subband
+        return [write_fits(f"{prefix}-image.fits", res.images[0], header(sb.freqs, sb.chan_width, res.beams[0]))]
+    for i, (ch, img, beam) in enumerate(zip(channels, res.images, res.beams)):
+        sb = ch.subband
+        files.append(write_fits(f"{prefix}-{i:04d}-image.fits", img, header(sb.freqs, sb.chan_width, beam)))
+    if res.mfs is not None:
+        freqs = np.concatenate([ch.subband.freqs for ch in channels])
+        widths = np.concatenate([ch.subband.chan_width for ch in channels])
+        files.append(write_fits(f"{prefix}-MFS-image.fits", res.mfs, header(freqs, widths, res.mfs_beam)))
+    return files
+
+
+def wsclean_history(spec: CleanSpec, nchan: int, intervals: int) -> str:
+    opts = [f"-size {spec.size} {spec.size}", f"-scale {spec.scale_deg:g}", f"-weight briggs {spec.robust:g}",
+            f"-niter {spec.niter}", f"-mgain {spec.mgain:g}"]
+    if spec.taper_inner_tukey:
+        opts.append(f"-taper-inner-tukey {spec.taper_inner_tukey:g}")
+    if spec.horizon_deg is not None:
+        opts.append(f"-horizon-mask {spec.horizon_deg:g}deg")
+    if spec.auto_mask:
+        opts.append(f"-auto-mask {spec.auto_mask:g}")
+    if spec.auto_threshold:
+        opts.append(f"-auto-threshold {spec.auto_threshold:g}")
+    if spec.local_rms:
+        opts.append("-local-rms")
+    if spec.join_channels and nchan > 1:
+        opts.append("-join-channels")
+        if spec.fit_spectral_pol:
+            opts.append(f"-fit-spectral-pol {min(spec.fit_spectral_pol, nchan)}")
+    if intervals > 1:
+        opts.append(f"-intervals-out {intervals}")
+    opts.append(f"-channels-out {nchan}")
+    return "ovro_fastcal GPU imager emulating wsclean -pol I " + " ".join(opts)
+
+
+def wait_for(path: str, timeout: float) -> None:
+    t0 = time.monotonic()
+    while not os.path.exists(path):
+        if time.monotonic() - t0 > timeout:
+            raise TimeoutError(f"{path} did not appear within {timeout:.0f} s")
+        time.sleep(0.1)
+
+
+def run(req: ImagingRequest) -> Dict:
+    """Image the requested targets from the shared Stokes-I set; returns the summary (files, timings with a
+    per-stage breakdown, per-product info).  FITS files are written in a background thread."""
+    t0 = time.perf_counter()
+    st = Stages()
+    with st("start-up: NUFFT plans"):
+        for n in sorted({p.spec.size for t in req.targets for p in t.products}):
+            plans(n, NUFFT_EPS, req.nufft_pruned)
+    with st("wait for the Stokes-I set"):
+        wait_for(os.path.join(req.set_dir, "READY"), req.wait_seconds)
+    with st("map the Stokes-I set"):
+        subbands, info = load_stokes_i(req.set_dir)
+    times = subbands[0].times
+    live = [sb for sb in subbands if sb.live]
+    dead = [sb.mhz for sb in subbands if not sb.live]
+    if dead:
+        log.warning("Subbands fully flagged, excluded from imaging: %s MHz", dead)
+    summary: Dict = dict(files={}, timings={}, products={}, dead_subbands_mhz=dead)
+    nint = len(times)
+    writes: List = []
+    write_seconds = [0.0]
+    lock = threading.Lock()
+
+    def write(prefix, res, channels, spec, ra, dec, hist) -> List[str]:
+        t = time.perf_counter()
+        files = write_product(prefix, res, channels, spec, info, ra, dec, hist)
+        with lock:
+            write_seconds[0] += time.perf_counter() - t
+        return files
+
+    with ThreadPoolExecutor(1) as writer:
+        for target in (req.targets if live else []):
+            radec = target.radec
+            ra, dec = phase_centre(radec)
+            with st("phase rotation (measures uvw)"):
+                rot = rotation_table(info, times, ra, dec)
+            log.info("Imaging %s at %s", target.name, radec)
+            for prod in target.products:
+                t2 = time.perf_counter()
+                spec = prod.spec
+                name = os.path.basename(prod.prefix)
+                chans = [sb for sb in live if prod.min_mhz <= sb.mhz <= prod.max_mhz]
+                if not chans:
+                    log.warning("Skipping %s: no live subbands in %d-%d MHz", name, prod.min_mhz, prod.max_mhz)
+                    continue
+                if prod.per_interval and nint < 2:
+                    log.info("Skipping %s: only one integration", name)
+                    continue
+                os.makedirs(os.path.dirname(prod.prefix), exist_ok=True)
+                pst = Stages()
+                imager = ProductImager(spec, rot, max_w(chans, rot), req.gpu_cache_gb * 1e9, pst, req.nufft_pruned,
+                                       prod.chan_avg)
+                futures = [writer.submit(write_horizon_mask, prod.prefix, spec)]
+                pinfo: Dict = {}
+                for t in (range(nint) if prod.per_interval else [-1]):
+                    channels = [Channel(sb, t) for sb in chans]
+                    res = imager.image(channels)
+                    prefix = prod.prefix if t < 0 else f"{prod.prefix}-t{t:04d}"
+                    hist = wsclean_history(spec, len(channels), nint if prod.per_interval else 1)
+                    futures.append(writer.submit(write, prefix, res, channels, spec, ra, dec, hist))
+                    pinfo[f"t{t:04d}" if t >= 0 else "all"] = res.info
+                del imager
+                cp.get_default_memory_pool().free_all_blocks()
+                writes.append((prod.prefix, futures))
+                summary["products"][prod.prefix] = dict(info=pinfo, phase_centre=radec,
+                                                        subbands_mhz=[sb.mhz for sb in chans],
+                                                        stages=dict(pst.seconds))
+                summary["timings"][name] = time.perf_counter() - t2
+                st.merge(pst)
+                log.info("%s imaged in %.1f s: %s", name, time.perf_counter() - t2,
+                         ", ".join(f"{k} {v:.1f}" for k, v in sorted(pst.seconds.items(), key=lambda kv: -kv[1])))
+        t3 = time.perf_counter()
+        for prefix, futures in writes:
+            done = [fut.result() for fut in futures]
+            summary["files"][prefix] = [f for r in done for f in ([r] if isinstance(r, str) else r)]
+        st.seconds["wait for FITS writes"] += time.perf_counter() - t3
+    summary["timings"]["stages"] = dict(st.seconds)
+    summary["timings"]["write FITS (background)"] = write_seconds[0]
+    summary["timings"]["total"] = time.perf_counter() - t0
+    log.info("Stage totals: %s",
+             ", ".join(f"{k} {v:.1f} s" for k, v in sorted(st.seconds.items(), key=lambda kv: -kv[1])))
+    return summary
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if len(argv) != 2:
+        print("usage: python -m ovro_fastcal._gpu_imager <request.json> <summary.json>", file=sys.stderr)
+        return 2
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr,
+                        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+    with open(argv[0]) as f:
+        req = ImagingRequest.from_json(json.load(f))
+    summary = run(req)
+    with open(argv[1], "w") as f:
+        json.dump(summary, f, indent=1, default=float)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

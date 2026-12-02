@@ -28,3 +28,13 @@ def test_phase_follows_geometric_delay():
 def test_spectrum_linear_interpolation_and_clamping():
     s = model.PointSource("S", 0, 0, np.array([1.0, 3.0]), np.array([10.0, 30.0]), frame="TOPO")
     np.testing.assert_allclose(model.sample_spectrum(s, np.array([0.0, 2.0, 5.0])), [10.0, 20.0, 30.0])
+
+
+def test_prediction_in_row_blocks_equals_whole():
+    rng = np.random.default_rng(1)
+    uvw = rng.normal(scale=500, size=(1000, 3))
+    freqs = np.linspace(40e6, 50e6, 7)
+    srcs = [_src(0.05, 0.1), _src(-0.2, 0.3, flux=50.0)]
+    whole = model.predict(srcs, uvw, freqs, 0.0, 0.2)
+    blocks = np.concatenate([model.predict(srcs, uvw[i:i + 137], freqs, 0.0, 0.2) for i in range(0, 1000, 137)])
+    np.testing.assert_array_equal(blocks, whole)

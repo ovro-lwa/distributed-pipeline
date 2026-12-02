@@ -58,6 +58,7 @@ def test_bandpass_table_round_trip(tmp_path):
     assert t.getkeyword("VisCal") == "B Jones"
     assert t.info()["subType"] == "B Jones"
     assert set(t.getcol("ANTENNA2")) == {2}
+    assert t.getcoldesc("CPARAM")["valueType"] == "complex"
     np.testing.assert_allclose(back["chan_freq"][1], 1e6 * (10 + np.arange(3)))
     assert casacore_tables.table(os.path.join(path, "HISTORY"), ack=False).nrows() == 0
     assert casacore_tables.table(os.path.join(path, "ANTENNA"), ack=False).colnames() == caltable.SUBTABLE_COLUMNS["ANTENNA"]

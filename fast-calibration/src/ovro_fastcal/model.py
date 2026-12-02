@@ -66,17 +66,19 @@ def sample_spectrum(src: PointSource, f_frame: np.ndarray) -> np.ndarray:
 
 
 def predict(sources: Sequence[PointSource], uvw: np.ndarray, freqs_hz: np.ndarray, ra0: float,
-            dec0: float) -> np.ndarray:
+            dec0: float, xp=np) -> np.ndarray:
     """Stokes-I model visibility (nrow, nchan) complex64 (the XX = YY value).
 
     uvw: (nrow, 3) metres as stored in the MS; (ra0, dec0): J2000 phase centre [rad].
     V = S(nu) exp(+2 pi i nu/c (u l + v m + w (n - 1))), the sign CASA ft gives for these MSs.
+    xp: array module (numpy, or cupy to evaluate on the GPU; inputs are then copied to the device).
     """
-    out = np.zeros((uvw.shape[0], freqs_hz.size), np.complex128)
-    k = 2.0 * np.pi * freqs_hz / C_LIGHT
+    uvw = xp.asarray(uvw)
+    out = xp.zeros((uvw.shape[0], freqs_hz.size), xp.complex128)
+    k = xp.asarray(2.0 * np.pi * freqs_hz / C_LIGHT)
     for s in sources:
         l, m, n = lmn(s.ra, s.dec, ra0, dec0)
-        flux = sample_spectrum(s, freqs_hz)
+        flux = xp.asarray(sample_spectrum(s, freqs_hz))
         delay = uvw[:, 0] * l + uvw[:, 1] * m + uvw[:, 2] * (n - 1.0)
-        out += flux[None, :] * np.exp(1j * delay[:, None] * k[None, :])
-    return out.astype(np.complex64)
+        out += flux[None, :] * xp.exp(1j * delay[:, None] * k[None, :])
+    return out.astype(xp.complex64)
