@@ -1,0 +1,23 @@
+{
+ "command": [
+  "chgcentre",
+  "22h58m57.136s",
+  "37d05m26.374s"
+ ],
+ "inputs": [
+  "20261202_020908_82MHz.ms",
+  "20261202_020918_82MHz.ms",
+  "20261202_020928_82MHz.ms",
+  "20261202_020938_82MHz.ms",
+  "20261202_020948_82MHz.ms",
+  "20261202_020958_82MHz.ms"
+ ],
+ "stdout_head": [
+  "A program to change the phase centre of a measurement set.",
+  "Written by Andr\u00e9 Offringa (offringa@gmail.com).",
+  "",
+  "Processing field \"zenith\": 22h58m36.016s 36d54m19.612s -> 22h58m57.136s 37d05m26.374s (0.198098 deg)",
+  "",
+  "Old uvw: [0, 0, 0] (0)"
+ ]
+}
