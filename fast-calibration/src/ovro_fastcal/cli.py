@@ -47,7 +47,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                     help="persistent directory for the imager's request files and CuPy kernel cache")
     ap.add_argument("--casarc", default=None, help="CASARCFILES for the imager environment")
     ap.add_argument("--gpu-python", default=None, help="Python of the GPU imaging environment")
-    ap.add_argument("--qa-workers", type=int, default=12)
+    ap.add_argument("--qa-workers", type=int, default=16)
     ap.add_argument("--side-nice", type=int, default=9,
                     help="niceness added to the delay step, QA and plot workers, which overlap imaging")
     ap.add_argument("--solver", default="gpu", choices=["gpu", "cpu"],

@@ -56,7 +56,7 @@ from ttcalx_imager.rotate import measures_uvw, parse_phase_centre, parse_phase_c
 from ttcalx_imager.weights import WeightGrid
 
 from ._msread import ArrayInfo, Subband, load_stokes_i
-from .imaging import CleanSpec, ImagingRequest
+from .imaging import CleanSpec, ImagingRequest, ProductRequest
 
 log = logging.getLogger("ovro_fastcal.gpu_imager")
 
@@ -925,7 +925,10 @@ def phase_centre(radec: str) -> Tuple[float, float]:
 
 
 def write_fits(path: str, image: np.ndarray, header: fits.Header) -> str:
-    fits.writeto(path, np.asarray(image, np.float32)[None, None], header, overwrite=True)
+    """Write the image atomically (a temporary name, then renamed), so a reader never sees a partial file."""
+    tmp = path + ".part"
+    fits.writeto(tmp, np.asarray(image, np.float32)[None, None], header, overwrite=True)
+    os.replace(tmp, path)
     return path
 
 
@@ -995,6 +998,29 @@ def wait_for(path: str, timeout: float) -> None:
         time.sleep(0.1)
 
 
+def product_order(req: ImagingRequest) -> List[Tuple[int, ProductRequest]]:
+    """(target index, product) in the order this process takes them: as requested or, when the products are
+    claimed from a directory shared with other processes, its planned ones largest expected cost first,
+    then the others smallest first (those another process would image last)."""
+    units = [(ti, p) for ti, t in enumerate(req.targets) for p in t.products]
+    if not req.claim_dir:
+        return units
+    mine = [u for u in units if u[1].prefix in set(req.planned)]
+    rest = [u for u in units if u[1].prefix not in set(req.planned)]
+    return sorted(mine, key=lambda u: -u[1].cost) + sorted(rest, key=lambda u: u[1].cost)
+
+
+def claim(claim_dir: str, prefix: str) -> bool:
+    """Atomically claim a product for this process (exclusive create of <claim_dir>/<name>)."""
+    try:
+        fd = os.open(os.path.join(claim_dir, os.path.basename(prefix)), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False
+    os.write(fd, str(os.getpid()).encode())
+    os.close(fd)
+    return True
+
+
 def run(req: ImagingRequest) -> Dict:
     """Image the requested targets from the shared Stokes-I set; returns the summary (files, timings with a
     per-stage breakdown, per-product info).  FITS files are written in a background thread."""
@@ -1024,48 +1050,56 @@ def run(req: ImagingRequest) -> Dict:
             write_seconds[0] += time.perf_counter() - t
         return files
 
-    with ThreadPoolExecutor(1) as writer:
-        for target in (req.targets if live else []):
-            radec = target.radec
-            ra, dec = phase_centre(radec)
+    rotations: Dict[int, Tuple[float, float, np.ndarray]] = {}
+
+    def rotation(ti: int) -> Tuple[float, float, np.ndarray]:
+        if ti not in rotations:
+            ra, dec = phase_centre(req.targets[ti].radec)
             with st("phase rotation (measures uvw)"):
-                rot = rotation_table(info, times, ra, dec)
-            log.info("Imaging %s at %s", target.name, radec)
-            for prod in target.products:
-                t2 = time.perf_counter()
-                spec = prod.spec
-                name = os.path.basename(prod.prefix)
-                chans = [sb for sb in live if prod.min_mhz <= sb.mhz <= prod.max_mhz]
-                if not chans:
-                    log.warning("Skipping %s: no live subbands in %d-%d MHz", name, prod.min_mhz, prod.max_mhz)
-                    continue
-                if prod.per_interval and nint < 2:
-                    log.info("Skipping %s: only one integration", name)
-                    continue
-                os.makedirs(os.path.dirname(prod.prefix), exist_ok=True)
-                pst = Stages()
-                imager = ProductImager(spec, rot, *max_uvw(chans, rot), req.gpu_cache_gb * 1e9, pst,
-                                       req.nufft_pruned, prod.chan_avg, prod.accuracy)
-                futures = [writer.submit(write_horizon_mask, prod.prefix, spec)]
-                pinfo: Dict = {}
-                for t in (range(nint) if prod.per_interval else [-1]):
-                    channels = [Channel(sb, t) for sb in chans]
-                    res = imager.image(channels)
-                    prefix = prod.prefix if t < 0 else f"{prod.prefix}-t{t:04d}"
-                    hist = wsclean_history(spec, len(channels), nint if prod.per_interval else 1)
-                    futures.append(writer.submit(write, prefix, res, channels, spec, ra, dec, hist))
-                    pinfo[f"t{t:04d}" if t >= 0 else "all"] = res.info
-                del imager
-                release_plans()
-                cp.get_default_memory_pool().free_all_blocks()
-                writes.append((prod.prefix, futures))
-                summary["products"][prod.prefix] = dict(info=pinfo, phase_centre=radec,
-                                                        subbands_mhz=[sb.mhz for sb in chans],
-                                                        stages=dict(pst.seconds))
-                summary["timings"][name] = time.perf_counter() - t2
-                st.merge(pst)
-                log.info("%s imaged in %.1f s: %s", name, time.perf_counter() - t2,
-                         ", ".join(f"{k} {v:.1f}" for k, v in sorted(pst.seconds.items(), key=lambda kv: -kv[1])))
+                rotations[ti] = (ra, dec, rotation_table(info, times, ra, dec))
+            log.info("Imaging %s at %s", req.targets[ti].name, req.targets[ti].radec)
+        return rotations[ti]
+
+    with ThreadPoolExecutor(1) as writer:
+        for ti, prod in (product_order(req) if live else []):
+            if req.claim_dir and not claim(req.claim_dir, prod.prefix):
+                continue
+            radec = req.targets[ti].radec
+            ra, dec, rot = rotation(ti)
+            t2 = time.perf_counter()
+            spec = prod.spec
+            name = os.path.basename(prod.prefix)
+            chans = [sb for sb in live if prod.min_mhz <= sb.mhz <= prod.max_mhz]
+            if not chans:
+                log.warning("Skipping %s: no live subbands in %d-%d MHz", name, prod.min_mhz, prod.max_mhz)
+                continue
+            if prod.per_interval and nint < 2:
+                log.info("Skipping %s: only one integration", name)
+                continue
+            os.makedirs(os.path.dirname(prod.prefix), exist_ok=True)
+            pst = Stages()
+            imager = ProductImager(spec, rot, *max_uvw(chans, rot), req.gpu_cache_gb * 1e9, pst,
+                                   req.nufft_pruned, prod.chan_avg, prod.accuracy)
+            futures = [writer.submit(write_horizon_mask, prod.prefix, spec)]
+            pinfo: Dict = {}
+            for t in (range(nint) if prod.per_interval else [-1]):
+                channels = [Channel(sb, t) for sb in chans]
+                res = imager.image(channels)
+                prefix = prod.prefix if t < 0 else f"{prod.prefix}-t{t:04d}"
+                hist = wsclean_history(spec, len(channels), nint if prod.per_interval else 1)
+                futures.append(writer.submit(write, prefix, res, channels, spec, ra, dec, hist))
+                pinfo[f"t{t:04d}" if t >= 0 else "all"] = res.info
+            del imager
+            release_plans()
+            cp.get_default_memory_pool().free_all_blocks()
+            writes.append((prod.prefix, futures))
+            summary["products"][prod.prefix] = dict(info=pinfo, phase_centre=radec,
+                                                    subbands_mhz=[sb.mhz for sb in chans],
+                                                    stages=dict(pst.seconds))
+            summary["timings"][name] = time.perf_counter() - t2
+            st.merge(pst)
+            log.info("%s imaged in %.1f s: %s", name, time.perf_counter() - t2,
+                     ", ".join(f"{k} {v:.1f}" for k, v in sorted(pst.seconds.items(), key=lambda kv: -kv[1])))
         t3 = time.perf_counter()
         for prefix, futures in writes:
             done = [fut.result() for fut in futures]

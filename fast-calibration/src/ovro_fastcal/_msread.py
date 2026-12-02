@@ -174,7 +174,7 @@ def prepare_stokes_i(inputs: Sequence[Union[str, Any]], set_dir: str, info: Arra
     """Convert subband MS paths (in worker processes) or in-memory subbands (in threads) into the Stokes-I set
     ``set_dir`` (one subdirectory per subband plus the array metadata); returns the subband directories."""
     os.makedirs(set_dir, exist_ok=True)
-    outs = [os.path.join(set_dir, f"sb{i:02d}") for i in range(len(inputs))]
+    outs = [stokes_i_entry(set_dir, i) for i in range(len(inputs))]
     paths = [(i, str(x)) for i, x in enumerate(inputs) if isinstance(x, (str, os.PathLike))]
     arrays = [(i, x) for i, x in enumerate(inputs) if not isinstance(x, (str, os.PathLike))]
     if paths:
@@ -184,9 +184,19 @@ def prepare_stokes_i(inputs: Sequence[Union[str, Any]], set_dir: str, info: Arra
     if arrays:
         with ThreadPoolExecutor(max(1, min(nproc, len(arrays)))) as pool:
             list(pool.map(convert_subband_data, [d for _, d in arrays], [outs[i] for i, _ in arrays]))
+    write_array_info(set_dir, info)
+    return outs
+
+
+def stokes_i_entry(set_dir: str, index: int) -> str:
+    """Directory of the index-th subband (input order) of a Stokes-I set."""
+    return os.path.join(set_dir, f"sb{index:02d}")
+
+
+def write_array_info(set_dir: str, info: ArrayInfo) -> None:
+    """The array metadata of a Stokes-I set (written last: the set is complete with it)."""
     with open(os.path.join(set_dir, INFO_FILE), "w") as f:
         json.dump(info.to_json(), f)
-    return outs
 
 
 def load_stokes_i(set_dir: str) -> Tuple[List[Subband], ArrayInfo]:

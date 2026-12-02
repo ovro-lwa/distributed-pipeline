@@ -55,7 +55,7 @@ class Options:
     aoflagger_python: Optional[str] = "/opt/devel/pipeline/envs/development/bin/python"   # None: executable
     keep_scratch: bool = False
     skip_cleanup: bool = False
-    qa_workers: int = 12
+    qa_workers: int = 16
     plot_workers: int = 12
     imaging_overrides: Dict = field(default_factory=dict)   # ImagingConfig fields (gpus, gpu_python, ...)
     write_calibrated_ms: bool = False             # also write <subband>_cal.ms (DATA calibrated)
@@ -428,8 +428,9 @@ def write_bandpass(ctx: Dict, results: Sequence[Dict], subband_ms: Sequence[str]
 
 
 def apply_subband(args) -> Dict:
-    """applycal of the .B(.flagged) table to one subband's data directory, in place (worker)."""
-    ms, data_dir, table_path, spw, calibrated_ms = args
+    """applycal of the .B(.flagged) table to one subband's data directory, in place, and its entry of the
+    imager's Stokes-I set (`stokes_i`, None: none) while the data are in memory (worker)."""
+    ms, data_dir, table_path, spw, calibrated_ms, stokes_i = args
     from casacore.tables import table
     t0 = time.time()
     t = table(table_path, ack=False)
@@ -443,6 +444,9 @@ def apply_subband(args) -> Dict:
         freqs = np.asarray(json.load(f)["freqs"])
     J, bad = applycal.jones_at(cp, fl, sol_freq, freqs)
     n = applycal.apply_to_subband_data(data_dir, ms, J, bad, calibrated_ms)
+    if stokes_i:
+        from . import _msread
+        _msread.convert_subband_data(data.SubbandData.load(data_dir), stokes_i)
     return {"data": data_dir, "new_flags": n, "seconds": time.time() - t0}
 
 
@@ -489,7 +493,14 @@ def delay_step(ctx: Dict, sources: Sequence[model.PointSource], ms_list: Sequenc
                          ms_name=os.path.basename(ctx["concat_ms"]))
 
 
-def imaging_step(ctx: Dict, cal_data: Sequence[str], metadata_ms: str, opts: Options) -> bool:
+def _stokes_entry(stokes_dir: str, index: int) -> str:
+    from ._msread import stokes_i_entry
+    os.makedirs(stokes_dir, exist_ok=True)
+    return stokes_i_entry(stokes_dir, index)
+
+
+def imaging_step(ctx: Dict, cal_data: Sequence[str], metadata_ms: str, opts: Options,
+                 stokes_i_set: Optional[str] = None) -> bool:
     """Step 5: production's QA images from the calibrated subband data (data.SubbandData directories).
 
     With opts.imager_cpus the imager processes and the Stokes-I conversion (this thread) run on that
@@ -499,7 +510,8 @@ def imaging_step(ctx: Dict, cal_data: Sequence[str], metadata_ms: str, opts: Opt
     config = imaging.ImagingConfig.from_production(**opts.imaging_overrides)
     obs = ctx["obs_info"]
     res = imaging.run_imaging(cal_data, Path(ctx["website_dir"]), date_str=obs["obs_date"], lst_str=obs["lst_hour"],
-                              config=config, sources=ctx.get("model_sources"), metadata_ms=metadata_ms)
+                              config=config, sources=ctx.get("model_sources"), metadata_ms=metadata_ms,
+                              stokes_i_set=stokes_i_set)
     return bool(res.get("success"))
 
 
@@ -741,7 +753,9 @@ def run(opts: Options) -> Dict:
         t0 = time.time()
         cal_data = [s["data_dir"] for s in subbands]
         cal_ms = [m.replace(".ms", "_cal.ms") if opts.write_calibrated_ms else None for m in ms_list]
-        jobs = [(m, d, table_to_apply, i, c) for i, (m, d, c) in enumerate(zip(ms_list, cal_data, cal_ms))]
+        stokes_dir = None if opts.skip_imaging else os.path.join(scratch, "stokes_i")
+        jobs = [(m, d, table_to_apply, i, c, stokes_dir and _stokes_entry(stokes_dir, i))
+                for i, (m, d, c) in enumerate(zip(ms_list, cal_data, cal_ms))]
         applied = workers.map(apply_subband, jobs)
         workers.close()
         log.info("applycal: %d visibilities newly flagged (antenna-polarisations without solutions)",
@@ -757,7 +771,9 @@ def run(opts: Options) -> Dict:
                                                           nice=opts.side_nice)
         watcher = None
         if qa_pool is not None and not opts.skip_imaging:
-            watcher = FitsWatcher([ctx["web_spec_dir"], ctx["web_scint_dir"], ctx["web_allsky_dir"]], qa_pool.submit)
+            # the imager writes each FITS file atomically, so a short poll interval is safe
+            watcher = FitsWatcher([ctx["web_spec_dir"], ctx["web_scint_dir"], ctx["web_allsky_dir"]], qa_pool.submit,
+                                  interval=0.5)
             watcher.start()
 
         def timed(name, fn, *args):
@@ -770,14 +786,14 @@ def run(opts: Options) -> Dict:
             fut_delay = None if opts.skip_delay else ex.submit(timed, "4_delay", delay_step, ctx, sources, ms_list,
                                                                  nant, side_cpus(opts), opts.side_nice)
             fut_img = None if opts.skip_imaging else ex.submit(timed, "5_imaging", imaging_step, ctx, cal_data,
-                                                                ms_list[0], opts)
+                                                                ms_list[0], opts, stokes_dir)
             if fut_delay is not None:
                 fut_delay.result()
             if fut_img is not None and not fut_img.result():
                 log.warning("Imaging step failed, but calibration tables may still be valid.")
         if watcher is not None:
             watcher.stop()
-        cleaner.remove(list(cal_data) + list(ms_list) + list(cal_ms))
+        cleaner.remove(list(cal_data) + list(ms_list) + list(cal_ms) + [stokes_dir])
         if qa_pool is not None:
             t0 = time.time()
             with qa_pool:

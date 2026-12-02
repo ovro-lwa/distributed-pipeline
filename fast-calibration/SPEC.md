@@ -149,9 +149,15 @@ and adds its flags to FLAG of the subband MSs.
 
 Fast pipeline: GPU imager (`imaging`, `_gpu_imager`) with the production WSClean parameters and
 output names; one deliberate deviation: the Cyg A / Cas A spectrum and scintillation products average
-4 channels before gridding (source_chan_avg; 1 reproduces native channels at ~25 s extra).  QA is the
-production code with its per-image work (imstat/imfit/snapshots) on a process pool, started per image
-as the imager writes it.
+4 channels before gridding (source_chan_avg; 1 reproduces native channels at ~25 s extra).  The
+imager reproduces WSClean 3.4's default small inversion (each image made at the Nyquist size of the
+theoretical beam and Fourier-resampled, with WSClean's one-row pixel offset; models resampled down
+before degridding) and grids at accuracy 1e-5 for the source images, 1e-4 for the full-sky images:
+dirty images match WSClean to 0.04-0.09 % of the rms.  The Stokes-I set it images (I = (XX + YY) / 2,
+cross-correlations) is written by the applycal workers; the two GPU processes each image a share of
+the 7 products chosen to balance their expected GPU time and then take over the other's products not
+yet started.  FITS files are written atomically.  QA is the production code with its per-image work
+(imstat/imfit/snapshots) on a process pool, started per image as the imager writes it.
 
 Production:
 

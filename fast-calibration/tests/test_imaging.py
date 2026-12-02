@@ -1,5 +1,6 @@
 """Tests of the imaging step: WSClean parameter parsing, product plan and names, and (with a GPU and
 ttcalx_imager) the w-term gridder, the spectral fit and the joined-channel CLEAN."""
+import itertools
 import json
 import math
 import os
@@ -86,6 +87,10 @@ def test_split_targets_balances_products():
     assert prods == sorted(p.prefix for t in targets for p in t.products)
     loads = [sum(p.cost for t in g for p in t.products) for g in two]
     assert max(loads) - min(loads) <= max(p.cost for t in targets for p in t.products)
+    costs = [p.cost for t in targets for p in t.products]       # the best of all two-way splits
+    best = min(max(sum(c for c, b in zip(costs, bits) if b), sum(c for c, b in zip(costs, bits) if not b))
+               for bits in itertools.product((0, 1), repeat=len(costs)))
+    assert max(loads) == best
     for g in two:      # targets keep their phase centre and order
         assert [t.name for t in g] == [t.name for t in targets if t.name in {x.name for x in g}]
 
@@ -133,6 +138,14 @@ def test_stokes_i_set_from_subband_data(tmp_path):
         assert np.array_equal(sb.ok, ~(src.flag[cross][:, :, 0] | src.flag[cross][:, :, 3]))
         assert np.allclose(sb.times[sb.tidx], src.time[cross])
         assert np.allclose(sb.chan_width, 1e5)
+
+    # the same set made entry by entry (as the pipeline's applycal workers do) plus write_array_info
+    for i, src in enumerate(subbands):
+        _msread.convert_subband_data(src, _msread.stokes_i_entry(str(tmp_path / "set2"), i))
+    _msread.write_array_info(str(tmp_path / "set2"), info)
+    again, _ = _msread.load_stokes_i(str(tmp_path / "set2"))
+    for x, y in zip(loaded, again):
+        assert np.array_equal(x.vis, y.vis) and np.array_equal(x.ok, y.ok) and np.array_equal(x.tidx, y.tidx)
 
 
 def test_from_production_matches_pipeline_config():
@@ -313,3 +326,26 @@ def test_write_product_names(tmp_path):
     assert [os.path.basename(f) for f in one] == ["Y-image.fits"]
     mask = gi.write_horizon_mask(str(tmp_path / "X"), CleanSpec(size=16, scale_deg=5.0, robust=0.0, horizon_deg=10))
     assert os.path.basename(mask) == "X-horizon-mask.fits"
+
+
+@gpu
+def test_products_planned_first_then_claimed_from_the_others(tmp_path):
+    targets = imaging.plan_targets(imaging.product_dirs(tmp_path), "d_00h", ["CygA", "CasA"], config(), ZEN)
+    split = imaging.split_targets(targets, 2)
+    plans = [[p.prefix for t in g for p in t.products] for g in split]
+    (tmp_path / "claims").mkdir()
+    reqs = [ImagingRequest(set_dir=str(tmp_path), targets=targets, claim_dir=str(tmp_path / "claims"), planned=p)
+            for p in plans]
+    order = gi.product_order(reqs[0])
+    mine = [p for _, p in order[:len(plans[0])]]
+    assert [p.prefix for p in mine] and {p.prefix for p in mine} == set(plans[0])
+    assert [p.cost for p in mine] == sorted((p.cost for p in mine), reverse=True)
+    rest = [p.cost for _, p in order[len(plans[0]):]]
+    assert rest == sorted(rest)
+    # process 0 finishes its plan and takes one of process 1's products; nothing is imaged twice
+    for _, p in order[:len(plans[0]) + 1]:
+        assert gi.claim(reqs[0].claim_dir, p.prefix)
+    got1 = [p.prefix for _, p in gi.product_order(reqs[1]) if gi.claim(reqs[1].claim_dir, p.prefix)]
+    assert len(got1) == len(plans[1]) - 1 and set(got1) < set(plans[1])
+    assert gi.product_order(ImagingRequest(set_dir="", targets=targets)) == [
+        (ti, p) for ti, t in enumerate(targets) for p in t.products]

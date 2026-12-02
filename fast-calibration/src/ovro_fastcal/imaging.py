@@ -14,6 +14,7 @@ names are those production writes and QA reads.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -33,9 +34,11 @@ SCINTILLATION_DIR = "scintillation_images"
 ALLSKY_DIR = "all_sky_images"
 # production _determine_channel_ranges: nominal subband MHz 18 <= f < 41, 41 <= f < 64, 64 <= f <= 82
 FULLSKY_BANDS: Tuple[Tuple[str, int, int], ...] = (("18-41MHz", 18, 40), ("41-64MHz", 41, 63), ("64-82MHz", 64, 82))
-# GPU seconds of one product (15 subbands, one hour, RTX A4000), to share the products between GPUs
-PRODUCT_COST = {"spectrum": 24.0, "scintillation": 31.0, "fullsky": 34.0}
-FULLSKY_COST = {"41-64MHz": 51.0}
+# GPU seconds of one product (15 subbands, 6 integrations, RTX A4000, lwacalim01 2026-12-02), to share the
+# products between GPUs
+PRODUCT_COST = {"spectrum": 26.0, "scintillation": 33.0, "fullsky": 35.0}
+FULLSKY_COST = {"18-41MHz": 37.0, "41-64MHz": 53.0, "64-82MHz": 35.0}
+EXACT_SPLIT_MAX = 100000      # assignments tried by split_targets before it falls back to largest-first
 
 # WSClean options set per run by the pipeline or without effect on the images
 _IGNORED_OPTIONS = {"pol", "no-update-model-required", "data-column", "mem", "abs-mem", "parallel-reordering",
@@ -129,6 +132,8 @@ class ImagingRequest:
     gpu_cache_gb: float = 6.0
     nufft_pruned: bool = True
     wait_seconds: float = 1800.0
+    claim_dir: Optional[str] = None   # shared with the other imager processes: products are claimed there
+    planned: List[str] = field(default_factory=list)   # prefixes this process takes first (with claim_dir)
 
     def to_json(self) -> Dict:
         return asdict(self)
@@ -153,6 +158,10 @@ class ImagingConfig:
     site: Dict[str, float]                     # lat_deg, lon_deg, height_m (production OVRO_LOCATION)
     gpu_python: str = sys.executable           # Python of the environment with CuPy, cuFINUFFT, ttcalx_imager
     gpus: Tuple[int, ...] = (0,)               # one imager process per GPU
+    # sharing of the products between the GPUs: "split" (fixed, split_targets by expected cost) or "claim"
+    # (each process images its split_targets share largest first, then claims the products the others have
+    # not started, smallest first: the split when the costs are as expected, balanced when they are not)
+    share: str = "claim"
     data_column: str = "DATA"                  # calibrated column of MS inputs
     read_procs: int = 8                        # MS reader processes
     gpu_cache_gb: float = 6.0                  # GPU memory for samples kept across major cycles (at most)
@@ -161,7 +170,8 @@ class ImagingConfig:
     # gridding accuracy: the source images need 1e-5 for CLEAN to pick WSClean's components around a
     # 30 kJy source (at 1e-4 the residual peak after the first major cycle is off by ~0.5 %, which changes
     # the later minor cycles); the full-sky images match WSClean at 1e-4
-    source_accuracy: float = 1e-5
+    source_accuracy: float = 1e-5              # scintillation (snapshot) source images
+    spectrum_accuracy: float = 1e-5            # source spectrum images
     fullsky_accuracy: float = 1e-4
     shm_dir: Optional[str] = "/dev/shm"        # RAM disk for the shared Stokes-I set (None: system temp)
     cpu_affinity: Optional[str] = None         # taskset -c list for the imager processes
@@ -251,7 +261,7 @@ def plan_targets(dirs: Mapping[str, Path], time_identifier: str, sources: Sequen
             continue
         targets.append(TargetRequest(name=name, kind="source", radec=config.sources[name], products=[
             ProductRequest(str(dirs["spectrum"] / f"{name}_spectrum_{time_identifier}"), "spectrum", config.spectrum,
-                           chan_avg=config.source_chan_avg, accuracy=config.source_accuracy,
+                           chan_avg=config.source_chan_avg, accuracy=config.spectrum_accuracy,
                            cost=PRODUCT_COST["spectrum"]),
             ProductRequest(str(dirs["scintillation"] / f"{name}_scintillation_{time_identifier}"), "scintillation",
                            config.scintillation, per_interval=True, chan_avg=config.source_chan_avg,
@@ -265,18 +275,35 @@ def plan_targets(dirs: Mapping[str, Path], time_identifier: str, sources: Sequen
 
 
 def split_targets(targets: Sequence[TargetRequest], n: int) -> List[List[TargetRequest]]:
-    """Share the products between n imager processes (largest first, each to the least loaded process);
-    each process gets the targets of its products, in the original order."""
+    """Share the products between n imager processes so that the largest expected GPU time is smallest
+    (all assignments for the few products of a run, ties broken by fewer targets split between
+    processes, whose samples would be rotated twice; largest-first to the least loaded process when
+    there are too many assignments); each process gets the targets of its products, in the original
+    order."""
+    import itertools
     units = [(ti, p) for ti, t in enumerate(targets) for p in t.products]
-    groups: List[List[Tuple[int, ProductRequest]]] = [[] for _ in range(max(1, min(n, len(units))))]
-    load = [0.0] * len(groups)
-    for ti, p in sorted(units, key=lambda u: -u[1].cost):
-        i = load.index(min(load))
-        groups[i].append((ti, p))
-        load[i] += p.cost
+    ng = max(1, min(n, len(units)))
+    if ng ** len(units) <= EXACT_SPLIT_MAX:
+        def score(assign: Tuple[int, ...]) -> Tuple[float, int]:
+            load = [0.0] * ng
+            for (_, p), g in zip(units, assign):
+                load[g] += p.cost
+            split = sum(len({g for (ti, _), g in zip(units, assign) if ti == t}) - 1 for t in range(len(targets)))
+            return max(load), split
+        best = min((a for a in itertools.product(range(ng), repeat=len(units)) if len(set(a)) == ng),
+                   key=score, default=tuple(range(len(units))))
+    else:
+        best_l: List[int] = [0] * len(units)
+        load = [0.0] * ng
+        for k in sorted(range(len(units)), key=lambda k: -units[k][1].cost):
+            i = load.index(min(load))
+            best_l[k] = i
+            load[i] += units[k][1].cost
+        best = tuple(best_l)
     out = []
-    for g in groups:
-        mine = [replace(t, products=[p for p in t.products if any(p is q for _, q in g)])
+    for g in range(ng):
+        mine = [replace(t, products=[p for p in t.products
+                                     if any(p is q and a == g for (_, q), a in zip(units, best))])
                 for t in targets]
         out.append([t for t in mine if t.products])
     return [g for g in out if g]
@@ -311,15 +338,17 @@ def _forward(stream, prefix: str) -> None:
             log.info("%s %s", prefix, line)
 
 
-def _start_imager(config: ImagingConfig, gpu: int, targets: List[TargetRequest], set_dir: str, tmp: str):
+def _start_imager(config: ImagingConfig, gpu: int, targets: List[TargetRequest], set_dir: str, tmp: str,
+                  claim_dir: Optional[str] = None, planned: Sequence[str] = ()):
     req = ImagingRequest(set_dir=set_dir, targets=targets, gpu_cache_gb=config.gpu_cache_gb,
-                         nufft_pruned=config.nufft_pruned)
+                         nufft_pruned=config.nufft_pruned, claim_dir=claim_dir, planned=list(planned))
     req_path = os.path.join(tmp, f"request_gpu{gpu}.json")
     sum_path = os.path.join(tmp, f"summary_gpu{gpu}.json")
     with open(req_path, "w") as f:
         json.dump(req.to_json(), f, indent=1)
     cmd = _imager_command(config, req_path, sum_path)
-    log.info("GPU %d imaging %s: %s", gpu, ", ".join(os.path.basename(p.prefix) for t in targets for p in t.products),
+    names = [os.path.basename(p) for p in planned] or [os.path.basename(p.prefix) for t in targets for p in t.products]
+    log.info("GPU %d imaging %s%s: %s", gpu, ", ".join(names), " (then unclaimed others)" if claim_dir else "",
              " ".join(cmd))
     proc = subprocess.Popen(cmd, env=_imager_env(config, gpu, config.scratch_dir or tmp),
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -330,7 +359,7 @@ def _start_imager(config: ImagingConfig, gpu: int, targets: List[TargetRequest],
 
 def run_imaging(calibrated: Sequence[Any], out_dir: Path, *, date_str: str, lst_str: str,
                 config: ImagingConfig, sources: Optional[Sequence[str]] = None,
-                metadata_ms: Optional[str] = None) -> Dict:
+                metadata_ms: Optional[str] = None, stokes_i_set: Optional[str] = None) -> Dict:
     """Make production's imaging products from the calibrated subbands.
 
     calibrated: per-subband calibrated data, preferably in memory as ``data.SubbandData`` (or its saved
@@ -341,7 +370,9 @@ def run_imaging(calibrated: Sequence[Any], out_dir: Path, *, date_str: str, lst_
     all_sky_images subdirectories with production's names (time identifier <date_str>_<lst_str>).
     sources: the modelled sources to image (production context['model_sources']), default all of
     config.sources.  metadata_ms: a subband MS for antenna positions and names when the subbands carry
-    no extra['ms'].  Returns the product directories, the files per WSClean-equivalent run
+    no extra['ms'].  stokes_i_set: a Stokes-I set the caller has already converted (one
+    _msread.stokes_i_entry per input, in input order, by _msread.convert_subband_data); only the array
+    metadata is added and the caller removes it.  Returns the product directories, the files per WSClean-equivalent run
     ('files': {prefix: [paths]}), per-run imaging details ('products'), 'success' and 'timings'
     (per GPU and per stage)."""
     t0 = time.time()
@@ -355,19 +386,34 @@ def run_imaging(calibrated: Sequence[Any], out_dir: Path, *, date_str: str, lst_
     items, times, info = _inputs(calibrated, metadata_ms)
     log.info("Imaging %d subbands; sources %s", len(items), ", ".join(names) or "none")
     zenith = zenith_phase_centre(times, config.site)
-    groups = split_targets(plan_targets(dirs, tid, names, config, zenith), len(config.gpus))
+    planned = plan_targets(dirs, tid, names, config, zenith)
+    claim = config.share == "claim" and len(config.gpus) > 1
+    groups = split_targets(planned, len(config.gpus))
+    plans = [[p.prefix for t in g for p in t.products] for g in groups] if claim else [[] for _ in groups]
+    if claim:
+        groups = [planned] * len(groups)
     result: Dict = {f"{k}_dir": str(v) for k, v in dirs.items()}
     result.update(files={}, products={}, timings={}, success=True)
     for d in (config.scratch_dir, config.shm_dir):
         if d:
             os.makedirs(d, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="fastcal_imaging_", dir=config.scratch_dir) as tmp, \
-            tempfile.TemporaryDirectory(prefix="fastcal_stokes_i_", dir=config.shm_dir) as set_dir:
-        procs = [(gpu, targets) + _start_imager(config, gpu, targets, set_dir, tmp)
-                 for gpu, targets in zip(config.gpus, groups)]
+    set_ctx = (contextlib.nullcontext(stokes_i_set) if stokes_i_set else
+               tempfile.TemporaryDirectory(prefix="fastcal_stokes_i_", dir=config.shm_dir))
+    with tempfile.TemporaryDirectory(prefix="fastcal_imaging_", dir=config.scratch_dir) as tmp, set_ctx as set_dir:
+        claim_dir = os.path.join(tmp, "claims") if claim else None
+        if claim_dir:
+            os.makedirs(claim_dir)
+        procs = [(gpu, targets) + _start_imager(config, gpu, targets, set_dir, tmp, claim_dir, plan)
+                 for gpu, targets, plan in zip(config.gpus, groups, plans)]
         t1 = time.time()
         try:
-            _msread.prepare_stokes_i(items, set_dir, info, config.data_column, config.read_procs)
+            if stokes_i_set:
+                missing = [i for i in range(len(items)) if not os.path.isdir(_msread.stokes_i_entry(set_dir, i))]
+                if missing:
+                    raise FileNotFoundError(f"{set_dir}: no Stokes-I entry for inputs {missing}")
+                _msread.write_array_info(set_dir, info)
+            else:
+                _msread.prepare_stokes_i(items, set_dir, info, config.data_column, config.read_procs)
             open(os.path.join(set_dir, "READY"), "w").close()
         except Exception:
             log.exception("Could not prepare the calibrated visibilities for imaging")
@@ -388,10 +434,9 @@ def run_imaging(calibrated: Sequence[Any], out_dir: Path, *, date_str: str, lst_
             result["files"].update(summary["files"])
             result["products"].update(summary["products"])
             result["timings"][f"gpu{gpu}"] = summary["timings"]
-            expected = [prod.prefix for t in targets for prod in t.products]
-            missing = [os.path.basename(x) for x in expected if x not in summary["files"]]
-            if missing:
-                log.warning("Not imaged: %s", ", ".join(missing))
+        missing = [os.path.basename(p.prefix) for t in planned for p in t.products if p.prefix not in result["files"]]
+        if missing:
+            log.warning("Not imaged: %s", ", ".join(missing))
     result["timings"]["total"] = time.time() - t0
     log.info("Imaging finished in %.1f s (%s)", result["timings"]["total"], "ok" if result["success"] else "FAILED")
     return result
