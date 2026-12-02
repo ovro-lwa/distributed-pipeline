@@ -164,38 +164,36 @@ ANTENNA2 per SPW, raw `.B` flag disagreements only at the SNR threshold, the del
 CSVs and PDFs (page count, words apart from numbers), the flag-version tables (bitwise) and the
 result file tree.
 
-Results (2026-12-02 production vs fast, same input files, production's bad-antenna list: its MNC
-lookup failed, ADDITIONAL list [29, 37, 41, 42, 56, 92]; runs deployed with `git archive` of commit
-26665692f0 (main) and 1e42664eb7 (backup; it differs from 26665692f0 only by a 9-line imager timing
-change that leaves the images identical to rounding), the commit recorded in the run log and run
-record; the runs used the lookup-based replay of that commit, which gives the same list as the
-log-based `--replay-production-badants <log>` of the current code).  z is |g_fast - g_CASA| in units
-of the CASA PARAMERR after removing the phase common to all antennas per channel and polarisation:
+Results (2026-12-02 production vs fast, same input files, `--replay-production-badants` with
+production's logs: its MNC lookup failed, ADDITIONAL list [29, 37, 41, 42, 56, 92]; both runs deployed
+with `git archive` of commit 4c4b506414, the commit recorded in the run log and run record).  z is
+|g_fast - g_CASA| in units of the CASA PARAMERR after removing the phase common to all antennas per
+channel and polarisation:
 
 | | main 02:09 `.B` | main `.B.flagged` | backup 03:09 `.B` | backup `.B.flagged` |
 |---|---|---|---|---|
-| z (reference PARAMERR units) p99 / max | 5.4e-4 / 0.026 | 5.3e-4 / 0.0048 | 5.3e-4 / 0.0076 | 5.1e-4 / 0.0039 |
+| z (reference PARAMERR units) p99 / max | 5.2e-4 / 0.011 | 5.0e-4 / 0.0043 | 5.2e-4 / 0.0076 | 5.1e-4 / 0.0065 |
 | solutions with z > 3 / z > 5 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
-| largest array-wide channel offset (sigma) | 0.088 | 0.021 | 0.020 | 0.020 |
-| PARAMERR bias, worst SPW | 4e-7 | 4e-7 | 3e-7 | 4e-7 |
-| raw max z (no common-phase alignment) | 0.10 | 0.006 | 0.008 | 0.004 |
-| flag disagreements (of 2 027 520) | 0 | 1 | 0 | 1 |
-| solution TIME difference | 62 us | 62 us | 49 us | 49 us |
+| raw max z (no common-phase alignment) | 0.08 | 0.005 | 0.008 | 0.007 |
+| largest array-wide channel offset (sigma) | 0.036 | 0.022 | 0.030 | 0.017 |
+| PARAMERR bias, worst SPW | 2e-7 | 2e-7 | 8e-7 | 9e-7 |
+| flag disagreements (of 2 027 520) | 0 | 0 | 0 | 1 |
+| solution TIME difference (B / K) | 62 us / 0.66 ms | 62 us | 49 us / 0.07 ms | 49 us |
 | ANTENNA2 (refant used per SPW) | identical | identical | identical | identical |
 
 The median amplitude ratio of every channel is 1.0000 (e.g. 27.16 MHz spw 1 ch 191 and 21.92 MHz
-spw 0 ch 164, and the same quorum flags in `.B.flagged`).  The raw max z of main `.B` (0.10 here,
-0.17 in an independent rerun of the same commit) is the refant phase in spw 0 ch 41: a common phase
-of all antennas, removed by the alignment.  Raw `.B` flags differ in 0-1 solutions, at the SNR = 3
-edge and from run to run (GPU summation order); `.B.flagged` differs in 1 solution per input, from
+spw 0 ch 164, and the same quorum flags in `.B.flagged`).  The raw max z of main `.B` (0.08 here,
+0.10-0.17 in other runs of the same solver) is the refant phase in spw 0 ch 41: a common phase of all
+antennas, removed by the alignment.  Raw `.B` flags differ in 0-1 solutions, at the SNR = 3 edge and
+from run to run (GPU summation order); `.B.flagged` differs in 0-1 solutions per input, from
 production's threshold logic applied to gains that differ at 1e-5.  The TIME
 difference is CASA's own rounding scale: the aggregate sums ~5e9 s x weight over 61 776 baselines in
 double precision (the CASA fixture's TIME is identical).
 
-All 49 criteria PASS for both inputs, including: CASA applycal of the fast tables, K delays (|dtau|
-p99 0.0017 ns, identical flags), QA image geometry, Cyg A / Cas A fluxes within 2 % or 1 sigma (48
+All 51 criteria PASS for both inputs, including: CASA applycal of the fast tables, K delays (|dtau|
+p99 0.0017 ns, identical flags, solution TIME within 0.7 ms), QA image geometry (including DATE-OBS), Cyg A / Cas A fluxes within 2 % or 1 sigma (48
 image measurements, 240 CSV rows), image noise within 5 % of production's (worst: main 4.4 %, a
-Cas A scintillation snapshot; backup 1.4 %), CSV noise within 0.07 %, the result tree (723 files),
+Cas A scintillation snapshot; backup 0.9 %), CSV noise within 0.07 %, the result tree (723 files),
 both flag versions (flagdata_1, applycal_1) bitwise identical, and the two QA PDFs (page count and
 text apart from numbers).  A separate comparison script (python-casacore reads of both tables, no
 shared code) gives the same z, flag and TIME numbers.
@@ -232,17 +230,16 @@ Wall time (lwacalim01, 2 x A4000, cores 0-23; production 178 min):
 
 | step | main 02:09 | backup 03:09 |
 |---|---|---|
-| 1 preparation (per subband: build 8, chgcentre 10, read 5, AOFlagger 62, export 3; 15 in parallel; bad-antenna lookup overlapped) | 90 | 97 |
-| 2 sky model | 0.6 | 0.4 |
-| 3 bandpass solve (GPU, CASA scheme on the averaged V/M) / table / .B.flagged | 10.7 / 0.1 / 3.4 | 10.3 / 0.1 / 3.0 |
-| 3 applycal (incl. the imager's Stokes-I set) | 6.7 | 7.5 |
-| 4 delay (concurrent with imaging) | 11 | 14 |
-| 5 imaging (2 GPUs) | 102 | 98 |
-| 6 QA after imaging | 8.4 | 8.1 |
-| total (incl. start-up) | 224 (3:44) | 226 (3:46) |
+| 1 preparation (per subband: build 8, chgcentre 10, read 5, AOFlagger 62, export 3; 15 in parallel) | 92 | 91 |
+| 2 sky model | 0.4 | 0.4 |
+| 3 bandpass solve (GPU, CASA scheme on the averaged V/M) / table / .B.flagged | 11.8 / 0.1 / 3.3 | 11.2 / 0.1 / 3.0 |
+| 3 applycal (incl. the imager's Stokes-I set) | 7.2 | 6.6 |
+| 4 delay (concurrent with imaging) | 13 | 13 |
+| 5 imaging (2 GPUs) | 104 | 99 |
+| 6 QA after imaging | 8.0 | 6.4 |
+| total (incl. start-up) | 227 (3:47) | 218 (3:38) |
 
-The node ran other GPU and CPU jobs between these runs; runs of the same code on the same input
-took 3:44-4:11.
+Runs of the same code on the same input took 3:44-4:11 (the node ran other jobs between runs).
 
 With `--watch` (replay of the 2026-12-02 main archive arrival from the real file mtimes, t0 = 02:09:00,
 every file final 94 s after t0, 2-s polls; commit 26665692f0, production's bad-antenna list) all
