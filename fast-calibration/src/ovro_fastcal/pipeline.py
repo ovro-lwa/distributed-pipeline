@@ -56,6 +56,9 @@ class Options:
     single_source: Optional[str] = None
     aoflagger_threads: int = 2                    # executable: -j; Python bindings: processes per subband
     aoflagger_python: Optional[str] = site_config.AOFLAGGER_PYTHON  # None: aoflagger executable
+    aoflagger_engine: str = "cpu"                 # "gpu": GPU flagging servers (gpu_aoflag), CPU fallback
+    aoflag_gpus: Optional[str] = None             # GPU ids of the flagging servers (default: gpu_device)
+    aoflag_gpu_path: str = site_config.AOFLAG_GPU_PATH   # sys.path entry with ttcalx_imager.aoflag_gpu
     keep_scratch: bool = False
     skip_cleanup: bool = False
     qa_workers: int = 16
@@ -183,7 +186,20 @@ def prepare_subband(args) -> Dict:
         nflag = int(rows.sum())
         data.SubbandData.from_columns(cols, spw_id, os.path.basename(out_ms)).save(data_dir)
         lap("flag_ants")
-        stats = flagging.run_aoflagger_python(data_dir, flagger["python"], flagger["strategy"], flagger["threads"])
+        stats = None
+        if flagger.get("gpu_queue"):
+            from . import gpu_aoflag
+            try:
+                stats = gpu_aoflag.flag_on_gpu(flagger["gpu_queue"], os.path.basename(out_ms)[:-3], data_dir,
+                                               flagger["strategy"], timeout=flagger.get("gpu_timeout", 600.0))
+            except gpu_aoflag.GpuFlagUnavailable as e:
+                gpu_error = str(e)
+        if stats is None:
+            if flagger.get("gpu_queue"):          # the CPU run starts from the antenna-flagged state
+                np.save(os.path.join(data_dir, "flag.npy"), np.ascontiguousarray(cols["flag"]))
+            stats = flagging.run_aoflagger_python(data_dir, flagger["python"], flagger["strategy"], flagger["threads"])
+            if flagger.get("gpu_queue"):
+                stats["gpu_fallback"] = gpu_error
         cols["flag"] = np.load(os.path.join(data_dir, "flag.npy"))
         lap("aoflagger")
         from casacore.tables import table
@@ -607,7 +623,44 @@ def _prepare_jobs(groups: Dict[str, List[str]], scratch: str, obs: Dict, bad, op
 def _flagger(opts: Options, cfg) -> Dict:
     """AOFlagger settings for prepare_subband (production executable and strategy from pipeline_config)."""
     return {"executable": cfg.AOFLAGGER_EXECUTABLE, "strategy": cfg.AOFLAGGER_STRATEGY_PATH,
-            "threads": opts.aoflagger_threads, "python": opts.aoflagger_python}
+            "threads": opts.aoflagger_threads, "python": opts.aoflagger_python,
+            "gpu_queue": getattr(opts, "_aoflag_queue", None)}
+
+
+class GpuFlaggers:
+    """The GPU flagging servers of --aoflagger-engine gpu (gpu_aoflag.serve), one per GPU, for the duration of
+    the preparation.  They start before the first subband is ready (CUDA, kernels and work buffers are then
+    warm), share a file queue in the scratch directory and are stopped once every subband is prepared, so
+    the GPU solver and the imager get the devices' memory back."""
+
+    def __init__(self, opts: Options, scratch: str, strategy: str):
+        self.queue = os.path.join(scratch, "aoflag_gpu_queue")
+        shutil.rmtree(self.queue, ignore_errors=True)
+        os.makedirs(self.queue)
+        devices = [d.strip() for d in str(opts.aoflag_gpus or opts.gpu_device).split(",") if d.strip()]
+        cache = opts.imaging_overrides.get("scratch_dir") or os.path.join(scratch, "gpucache")
+        self.procs = []
+        for d in devices:
+            env = dict(os.environ, CUDA_VISIBLE_DEVICES=d, **WORKER_ENV,
+                       PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                       CUPY_CACHE_DIR=os.path.join(cache, "cupy"),
+                       AOFLAG_GPU_CACHE_DIR=os.path.join(cache, "aoflag_gpu"))
+            out = open(os.path.join(scratch, f"aoflag_gpu_{d}.log"), "w")
+            self.procs.append((d, out, subprocess.Popen(
+                [opts.gpu_python, "-m", "ovro_fastcal.gpu_aoflag", "serve", self.queue, d, strategy,
+                 opts.aoflag_gpu_path], env=env, stdout=out, stderr=subprocess.STDOUT)))
+        log.info("GPU AOFlagger servers on GPU(s) %s, queue %s", ",".join(devices), self.queue)
+
+    def stop(self, timeout: float = 60.0) -> None:
+        open(os.path.join(self.queue, "stop"), "w").close()
+        for d, out, p in self.procs:
+            try:
+                p.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+            out.close()
+        self.procs = []
 
 
 def prepare_on_arrival(opts: Options, scratch: str, pool) -> Dict:
@@ -696,12 +749,18 @@ def run(opts: Options) -> Dict:
     commit = _version.commit()
     log.info("ovro_fastcal commit %s; scratch %s", commit, scratch)
     pre = None
+    flaggers = None
+    if opts.aoflagger_engine == "gpu" and not resume and opts.aoflagger_python:
+        flaggers = GpuFlaggers(opts, scratch, production.module("pipeline_config").AOFLAGGER_STRATEGY_PATH)
+        opts._aoflag_queue = flaggers.queue
     workers = _pool(opts.nproc)          # preparation, (CPU solve) and applycal workers, spawned once
     if opts.arrival is not None:
         try:
             pre = prepare_on_arrival(opts, scratch, workers)
         except BaseException:
             workers.terminate()
+            if flaggers is not None:
+                flaggers.stop()
             raise
         tl = pre["timeline"]
         tim["0_arrival_to_all_ready"] = tl["all_ready"] - tl["start"]
@@ -753,6 +812,9 @@ def run(opts: Options) -> Dict:
             t_flagdata = time.time()
             _write_json_atomic(bad_file, {"bad_antennas": list(bad)})
             subbands = pending.get()
+        if flaggers is not None:             # the solver and the imager get the GPUs' memory back
+            flaggers.stop()
+            flaggers = None
         log.info("Bad antennas (%d): %s", len(bad), bad)
         ctx["bad_antennas"] = bad
         ms_list = [s["ms"] for s in subbands]
@@ -873,6 +935,8 @@ def run(opts: Options) -> Dict:
         ok = False
     finally:
         workers.terminate()                  # no-op after a normal close; stops workers after a failure
+        if flaggers is not None:
+            flaggers.stop()
         cleaner.close()
         production.finalize(ctx, ok, skip_cleanup=opts.skip_cleanup, no_move_results=opts.no_move_results)
         if ok and not opts.keep_scratch and not resume:

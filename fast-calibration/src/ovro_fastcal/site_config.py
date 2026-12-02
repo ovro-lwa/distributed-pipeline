@@ -17,6 +17,10 @@ BADANTS_PYTHONS = (DEPLOYMENT_PYTHON, DEVELOPMENT_PYTHON)
 # Python with AOFlagger's bindings (>= 3.2.1); None runs the aoflagger executable
 AOFLAGGER_PYTHON = DEVELOPMENT_PYTHON
 
+# --aoflagger-engine gpu: directory to put on the GPU Python's path for the bit-exact GPU AOFlagger
+# (``ttcalx_imager.aoflag_gpu``, TTCalX branch exp/aoflag-gpu, python/ttcalx_imager/src)
+AOFLAG_GPU_PATH = os.environ.get("OVRO_FASTCAL_AOFLAG_GPU_PATH", "")
+
 # RAM-disk scratch directory and the archive polled with --watch
 SCRATCH_DIR = os.environ.get("OVRO_FASTCAL_SCRATCH_DIR", "/dev/shm/fastcal")
 SLOW_DIR = os.environ.get("OVRO_FASTCAL_SLOW_DIR", "/lustre/pipeline/slow")

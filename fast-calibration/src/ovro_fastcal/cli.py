@@ -35,6 +35,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--aoflagger-python", default=site_config.AOFLAGGER_PYTHON,
                     help="Python with AOFlagger's bindings (>= 3.2.1) for the strategy run; '' runs the "
                          "aoflagger executable on each subband MS instead (same flags, slower)")
+    ap.add_argument("--aoflagger-engine", default="cpu", choices=["cpu", "gpu"],
+                    help="gpu: run the strategy on the GPU (bit-exact port of AOFlagger 3.2.1, one flagging server "
+                         "per --aoflag-gpus device during the preparation; CPU bindings as fallback)")
+    ap.add_argument("--aoflag-gpus", default=None, help="GPU ids of the GPU flagging servers (default: --gpu-device)")
+    ap.add_argument("--aoflag-gpu-path", default=site_config.AOFLAG_GPU_PATH,
+                    help="directory with the ttcalx_imager package that has aoflag_gpu (TTCalX python/ttcalx_imager/src)")
     ap.add_argument("--keep-scratch", action="store_true", help="keep subband MSs and arrays")
     ap.add_argument("--write-calibrated-ms", action="store_true",
                     help="also write per-subband calibrated MSs (<subband>_cal.ms, DATA calibrated)")
@@ -166,6 +172,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                             skip_mnc_flagging=a.skip_mnc_flagging, single_source=a.single_source,
                             aoflagger_threads=a.aoflagger_threads,
                             aoflagger_python=a.aoflagger_python or None, keep_scratch=a.keep_scratch,
+                            aoflagger_engine=a.aoflagger_engine, aoflag_gpus=a.aoflag_gpus,
+                            aoflag_gpu_path=a.aoflag_gpu_path,
                             skip_delay=a.skip_delay_calibration, skip_imaging=a.skip_imaging, skip_qa=a.skip_qa,
                             no_move_results=a.no_move_results, skip_cleanup=a.skip_cleanup,
                             qa_workers=a.qa_workers, side_nice=a.side_nice,
