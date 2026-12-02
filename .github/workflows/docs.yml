@@ -14,9 +14,10 @@ permissions:
   pages: write
   id-token: write
 
-# Allow only one concurrent deployment
+# One run per ref: a newer push cancels an older run of the same branch, but pull-request runs
+# no longer cancel the deployment from main
 concurrency:
-  group: "pages"
+  group: pages-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
