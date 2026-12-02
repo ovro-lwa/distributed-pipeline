@@ -1,6 +1,8 @@
 """gpu_aoflag: row layout check and the file-queue hand-off (no GPU needed: the flagging is replaced)."""
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 
@@ -91,3 +93,105 @@ def test_timeout_withdraws_the_request(tmp_path):
         gpu_aoflag.flag_on_gpu(q, "18MHz", "/data", "s.lua", timeout=0.2)
     assert not os.path.exists(os.path.join(q, "18MHz" + gpu_aoflag.REQ))
     assert os.path.exists(os.path.join(q, "18MHz" + gpu_aoflag.CANCEL))
+
+
+def test_requests_wait_for_a_starting_server(tmp_path):
+    q = str(tmp_path)
+    with open(os.path.join(q, f"server_0{gpu_aoflag.STARTING}"), "w") as f:
+        f.write(str(os.getpid()))                                          # starting: a live pid
+    handled, stop = [], threading.Event()
+    late = threading.Timer(0.3, lambda: threading.Thread(target=_fake_server, args=(q, "0", handled, stop),
+                                                         daemon=True).start())
+    late.start()
+    try:
+        res = gpu_aoflag.flag_on_gpu(q, "18MHz", "/data/18", "s.lua", timeout=10)
+    finally:
+        stop.set()
+    assert res["data_dir"] == "/data/18" and handled == [("0", "18MHz")]
+
+
+def test_a_dead_starting_server_is_not_waited_for(tmp_path):
+    q = str(tmp_path)
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    with open(os.path.join(q, f"server_0{gpu_aoflag.STARTING}"), "w") as f:
+        f.write(str(p.pid))
+    assert gpu_aoflag.servers_available(q) == 0
+    with pytest.raises(gpu_aoflag.GpuFlagUnavailable, match="alive or starting"):
+        gpu_aoflag.flag_on_gpu(q, "18MHz", "/data", "s.lua", timeout=10)
+
+
+def test_restore_flags_writes_a_new_file(tmp_path):
+    d = str(tmp_path)
+    np.save(os.path.join(d, "flag.npy"), np.zeros((4, 3, 4), bool))
+    held = np.load(os.path.join(d, "flag.npy"), mmap_mode="r+")          # a withdrawn server's map
+    ino = os.stat(os.path.join(d, "flag.npy")).st_ino
+    want = np.ones((4, 3, 4), bool)
+    gpu_aoflag.restore_flags(d, want)
+    assert os.stat(os.path.join(d, "flag.npy")).st_ino != ino
+    held[:] = False                                                       # late writes go to the old inode
+    held.flush()
+    assert np.array_equal(np.load(os.path.join(d, "flag.npy")), want)
+    assert sorted(os.listdir(d)) == ["flag.npy"]
+
+
+def _fake_kernels(root, body):
+    pkg = root / "ttcalx_imager"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "aoflag_gpu.py").write_text(body)
+    return str(root)
+
+
+KERNELS = """
+def flag_hour(data, flags, rows=None, out=None, full_mask="or"):
+    return flags
+def check_strategy(path):
+    if path != "good.lua":
+        raise RuntimeError("other strategy")
+def matches_pin(pin):
+    return "abcdef0123".startswith(pin)
+def provenance():
+    return {"module": __file__, "source_sha256": "abcdef0123", "git_commit": None}
+"""
+
+
+@pytest.fixture
+def clean_modules(monkeypatch):
+    for m in [m for m in sys.modules if m == "ttcalx_imager" or m.startswith("ttcalx_imager.")]:
+        monkeypatch.delitem(sys.modules, m)
+    yield
+    for m in [m for m in sys.modules if m == "ttcalx_imager" or m.startswith("ttcalx_imager.")]:
+        del sys.modules[m]
+
+
+def test_load_kernels_checks_full_mask_strategy_and_pin(tmp_path, clean_modules, monkeypatch):
+    path = _fake_kernels(tmp_path, KERNELS)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    ag = gpu_aoflag.load_kernels(path, "good.lua", "abcdef0")
+    assert gpu_aoflag.kernel_provenance(ag)["source_sha256"] == "abcdef0123"
+    with pytest.raises(gpu_aoflag.KernelsRefused, match="aoflag-gpu-pin"):
+        gpu_aoflag.load_kernels(path, "good.lua", "1234567")
+    with pytest.raises(RuntimeError, match="other strategy"):
+        gpu_aoflag.load_kernels(path, "other.lua")
+
+
+def test_load_kernels_refuses_kernels_without_full_mask(tmp_path, clean_modules, monkeypatch):
+    path = _fake_kernels(tmp_path, "def flag_hour(data, flags, rows=None):\n    return flags\n"
+                                   "def check_strategy(path):\n    pass\n")
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    with pytest.raises(gpu_aoflag.KernelsRefused, match="full_mask"):
+        gpu_aoflag.load_kernels(path, "good.lua")
+
+
+def test_refused_kernels_stop_the_server_with_a_record(tmp_path, clean_modules, monkeypatch):
+    (tmp_path / "k").mkdir()
+    path = _fake_kernels(tmp_path / "k", KERNELS)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    q = tmp_path / "q"
+    q.mkdir()
+    (q / f"server_0{gpu_aoflag.STARTING}").write_text(str(os.getpid()))
+    assert gpu_aoflag.serve(str(q), "0", "good.lua", path, pin="1234567", warm_shape=None) == 2
+    rec = json.loads((q / "server_0.json").read_text())
+    assert "aoflag-gpu-pin" in rec["error"]
+    assert not (q / f"server_0{gpu_aoflag.STARTING}").exists()           # requests stop waiting at once

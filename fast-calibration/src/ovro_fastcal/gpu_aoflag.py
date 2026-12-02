@@ -13,32 +13,44 @@ atomically) and waits for ``<name>.done``; a free server claims a request by ren
 ``<name>.run.<device>`` (atomic: a request is claimed once) and writes ``<name>.done`` with its statistics
 or the error.  Each server touches ``server_<device>.alive`` every second; a worker whose servers are all
 gone, or that waits longer than its timeout, raises GpuFlagUnavailable and the caller runs the CPU worker
-(same flags), so a GPU problem costs time, never the run.
+(same flags), so a GPU problem costs time, never the run.  Requests made while the servers are still starting
+(``server_<device>.starting``, written by the pipeline with the server's pid and removed once it beats) wait for
+them instead of falling back.
 
 What a request does (``flag_data_dir``), equal to aoflag_worker.flag_subband:
   * every integration holds the same baselines in the same row order (correlator output; checked), so
     vis (nrow, nchan, 4) is the (n_time, n_baseline, nchan, 4) array flag_hour takes, rows in time order;
   * cross-correlation baselines whose time x frequency image is fully flagged are not run (AOFlagger only
     adds flags; aoflag_worker skips them too), autocorrelations are never flagged;
-  * the strategy's result is OR-ed into all 4 correlations of flag.npy, in place.
+  * the strategy's result is OR-ed into all 4 correlations of flag.npy, in place, block by block
+    (``flag_hour(..., full_mask="keep")``: a baseline the strategy does not run keeps its flags, as in
+    aoflag_worker).
+
+Kernels: TTCalX ``ttcalx_imager.aoflag_gpu`` (``--aoflag-gpu-path``) with ``full_mask`` and ``provenance()``;
+``--aoflag-gpu-pin`` (a prefix of its source hash or clean git commit) refuses other kernels.  Each server writes
+the kernels' provenance to ``server_<device>.json``; the pipeline records it in the run record.
 
 Server usage (started by pipeline.GpuFlaggers)::
 
     CUDA_VISIBLE_DEVICES=<d> <gpu-python> -m ovro_fastcal.gpu_aoflag serve <queue dir> <device label> \
-        <strategy.lua> <aoflag-gpu path>
+        <strategy.lua> <aoflag-gpu path> [<pin>]
 """
 from __future__ import annotations
 
+import inspect
 import json
+import logging
 import os
 import sys
 import time
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 
 import numpy as np
 
-REQ, DONE, ALIVE, CANCEL = ".req", ".done", ".alive", ".cancel"
+REQ, DONE, ALIVE, CANCEL, STARTING = ".req", ".done", ".alive", ".cancel", ".starting"
 ALIVE_SECONDS = 30.0          # a server whose heartbeat is older is taken as gone
+START_SECONDS = 300.0         # a starting server (CUDA, kernels, warm-up) is waited for at most this long
+log = logging.getLogger(__name__)
 GATHER_THREADS = int(os.environ.get("OVRO_FASTCAL_AOFLAG_GATHER_THREADS", "4"))
 
 
@@ -54,6 +66,7 @@ def _write_json_atomic(path: str, obj: Dict) -> None:
 
 
 def servers_alive(queue_dir: str) -> int:
+    """Servers whose heartbeat is fresh."""
     now = time.time()
     n = 0
     for name in os.listdir(queue_dir):
@@ -66,17 +79,52 @@ def servers_alive(queue_dir: str) -> int:
     return n
 
 
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def servers_starting(queue_dir: str) -> int:
+    """Servers still starting: a ``server_<d>.starting`` marker (the server's pid) younger than START_SECONDS
+    whose process runs."""
+    now = time.time()
+    n = 0
+    for name in os.listdir(queue_dir):
+        if name.startswith("server_") and name.endswith(STARTING):
+            p = os.path.join(queue_dir, name)
+            try:
+                with open(p) as f:
+                    pid = int(f.read().strip() or 0)
+                if pid > 0 and now - os.path.getmtime(p) < START_SECONDS and _pid_alive(pid):
+                    n += 1
+            except (OSError, ValueError):
+                pass
+    return n
+
+
+def servers_available(queue_dir: str) -> int:
+    """Servers that are alive or still starting (a request to them is answered or waited for)."""
+    return servers_alive(queue_dir) + servers_starting(queue_dir)
+
+
 # ---------------------------------------------------------------- client (preparation workers)
 
 def flag_on_gpu(queue_dir: str, name: str, data_dir: str, strategy: str, timeout: float = 600.0,
                 poll: float = 0.02) -> Dict:
     """Have a GPU server flag `data_dir` (flag.npy updated in place); returns its statistics.
 
-    Raises GpuFlagUnavailable when no server is alive (at submission or while waiting), on timeout, or
-    when the server failed; flag.npy is then unchanged or fully written (the server writes it once, at
-    the end), so the caller can run the CPU worker on the same directory."""
-    if servers_alive(queue_dir) == 0:
-        raise GpuFlagUnavailable(f"no GPU flagging server alive in {queue_dir}")
+    Raises GpuFlagUnavailable when no server is alive or starting (at submission or while waiting), on
+    timeout (`timeout` counts from the submission, waiting for a starting server included), or when the
+    server failed.  The server writes flag.npy block by block as results come back, so after a failure or a
+    withdrawal flag.npy may be partly written: the caller restores it (restore_flags, a new file, never a
+    write into the one a server may still have mapped) before it runs the CPU worker."""
+    if servers_available(queue_dir) == 0:
+        raise GpuFlagUnavailable(f"no GPU flagging server alive or starting in {queue_dir}")
     t0 = time.time()
     req = os.path.join(queue_dir, name + REQ)
     done = os.path.join(queue_dir, name + DONE)
@@ -89,7 +137,7 @@ def flag_on_gpu(queue_dir: str, name: str, data_dir: str, strategy: str, timeout
             raise GpuFlagUnavailable(f"GPU flagging of {name} not done after {timeout:.0f} s")
         if now - last_check > 2.0:
             last_check = now
-            if servers_alive(queue_dir) == 0:
+            if servers_available(queue_dir) == 0:
                 _withdraw(req)
                 raise GpuFlagUnavailable(f"GPU flagging servers in {queue_dir} stopped")
         time.sleep(poll)
@@ -99,6 +147,16 @@ def flag_on_gpu(queue_dir: str, name: str, data_dir: str, strategy: str, timeout
         raise GpuFlagUnavailable(f"GPU flagging of {name} failed on device {res.get('device')}: {res['error']}")
     res["stats"]["wait_s"] = round(time.time() - t0, 3)
     return res["stats"]
+
+
+def restore_flags(data_dir: str, flag: np.ndarray) -> None:
+    """Replace data_dir/flag.npy by `flag` through a new file and a rename: a GPU server that still has the old
+    flag.npy mapped (a withdrawn request) writes into the old, unlinked inode, never into the restored flags,
+    and no truncation happens under its map (SIGBUS)."""
+    path = os.path.join(data_dir, "flag.npy")
+    tmp = os.path.join(data_dir, f"flag.restore.{os.getpid()}.npy")
+    np.save(tmp, np.ascontiguousarray(flag))
+    os.replace(tmp, path)
 
 
 def _withdraw(req: str) -> None:
@@ -183,7 +241,7 @@ def _pipe(nt: int, cb: int, nf: int) -> _Pipe:
     return p
 
 
-def flag_data_dir(ag, data_dir: str, cancelled=lambda: False, blocks: int = 4) -> Dict:
+def flag_data_dir(ag, data_dir: str, cancelled: Callable[[], bool] = lambda: False, blocks: int = 4) -> Dict:
     """Flag one SubbandData directory on the current GPU (aoflag_worker.flag_subband's flags and statistics).
 
     The baselines go through the GPU in `blocks` blocks (copy of the next block overlapping the strategy on
@@ -228,7 +286,7 @@ def flag_data_dir(ag, data_dir: str, cancelled=lambda: False, blocks: int = 4) -
             full = init.all(axis=(0, 2)).get()
             rows = cross[~full[cross]]
             before += int(init[:, cross].sum())
-            out = ag.flag_hour(d, f, rows=rows)                    # synchronises before returning
+            out = ag.flag_hour(d, f, rows=rows, full_mask="keep")  # synchronises before returning
             after += int(out[:, cross].any(axis=3).sum())
             tc = time.perf_counter()
             ho = pipe.ho[:n].reshape(shp)
@@ -251,12 +309,38 @@ def flag_data_dir(ag, data_dir: str, cancelled=lambda: False, blocks: int = 4) -
                 back_s=round(t_back, 3), seconds=round(t2 - t0, 3))
 
 
-def _load_kernels(path: str, strategy: str):
+class KernelsRefused(RuntimeError):
+    """The aoflag_gpu module found cannot be used (too old, other strategy, not the pinned kernels)."""
+
+
+def load_kernels(path: str, strategy: str, pin: str = ""):
+    """TTCalX ``ttcalx_imager.aoflag_gpu`` from `path` (prepended to sys.path; "" = the environment's), checked:
+    flag_hour with full_mask (fast-calibration needs "keep"), the strategy, and `pin` when given."""
     if path and path not in sys.path:
         sys.path.insert(0, path)
     from ttcalx_imager import aoflag_gpu as ag
+    if "full_mask" not in inspect.signature(ag.flag_hour).parameters:
+        raise KernelsRefused(f"{ag.__file__}: flag_hour has no full_mask (TTCalX older than the GPU AOFlagger "
+                             "release)")
     ag.check_strategy(strategy)
+    if pin:
+        if not hasattr(ag, "matches_pin"):
+            raise KernelsRefused(f"{ag.__file__} has no provenance: cannot check --aoflag-gpu-pin {pin!r}")
+        if not ag.matches_pin(pin):
+            prov = kernel_provenance(ag)
+            raise KernelsRefused(f"{ag.__file__}: kernels (source {str(prov.get('source_sha256'))[:12]}, commit "
+                                 f"{prov.get('git_commit')}) do not match --aoflag-gpu-pin {pin!r}")
     return ag
+
+
+def kernel_provenance(ag) -> Dict:
+    """aoflag_gpu.provenance() (module, version, source hash, git commit), or at least the module file."""
+    if hasattr(ag, "provenance"):
+        try:
+            return dict(ag.provenance())
+        except Exception as e:
+            return {"module": getattr(ag, "__file__", "?"), "error": f"{type(e).__name__}: {e}"}
+    return {"module": getattr(ag, "__file__", "?")}
 
 
 def _warm(ag, nt: int = 6, nf: int = 192, nbl: int = 62128, blocks: int = 4) -> None:
@@ -278,18 +362,31 @@ def _warm(ag, nt: int = 6, nf: int = 192, nbl: int = 62128, blocks: int = 4) -> 
         shutil.rmtree(d, ignore_errors=True)
 
 
-def serve(queue_dir: str, device: str, strategy: str, kernels_path: str, poll: float = 0.02,
+def serve(queue_dir: str, device: str, strategy: str, kernels_path: str, pin: str = "", poll: float = 0.02,
           warm_shape: Optional[tuple] = (6, 192, 62128)) -> int:
+    """The server loop: load and check the kernels, warm up, write provenance, beat, answer requests until the
+    queue's ``stop`` file appears.  Returns the exit status (2: the kernels were refused or failed to load)."""
     import threading
     alive = os.path.join(queue_dir, f"server_{device}{ALIVE}")
+    starting = os.path.join(queue_dir, f"server_{device}{STARTING}")
     stop = os.path.join(queue_dir, "stop")
     t_start = time.time()
-    ag = _load_kernels(kernels_path, strategy)
-    if warm_shape:
-        _warm(ag, *warm_shape)
+    try:
+        ag = load_kernels(kernels_path, strategy, pin)
+        prov = kernel_provenance(ag)
+        _write_json_atomic(os.path.join(queue_dir, f"server_{device}.json"),
+                           {"device": device, "pid": os.getpid(), "kernels": prov})
+        if warm_shape:
+            _warm(ag, *warm_shape)
+    except Exception as e:
+        log.error("GPU_AOFLAG device %s unavailable: %s: %s", device, type(e).__name__, e)
+        _write_json_atomic(os.path.join(queue_dir, f"server_{device}.json"),
+                           {"device": device, "pid": os.getpid(), "error": f"{type(e).__name__}: {e}"})
+        _remove(starting)
+        return 2
     halt = threading.Event()
 
-    def beat():
+    def beat() -> None:
         while not halt.is_set():
             with open(alive, "w") as f:
                 f.write(str(os.getpid()))
@@ -297,7 +394,11 @@ def serve(queue_dir: str, device: str, strategy: str, kernels_path: str, poll: f
 
     hb = threading.Thread(target=beat, daemon=True)
     hb.start()
-    print(f"GPU_AOFLAG ready device {device} in {time.time() - t_start:.1f} s", flush=True)
+    while not os.path.exists(alive):
+        time.sleep(0.01)
+    _remove(starting)
+    log.info("GPU_AOFLAG ready device %s in %.1f s, kernels %s (source %s, commit %s)", device,
+             time.time() - t_start, prov.get("module"), str(prov.get("source_sha256"))[:12], prov.get("git_commit"))
     n = 0
     try:
         while not os.path.exists(stop):
@@ -322,23 +423,28 @@ def serve(queue_dir: str, device: str, strategy: str, kernels_path: str, poll: f
             except Exception as e:               # the worker falls back to the CPU
                 res = {"error": f"{type(e).__name__}: {e}", "device": device}
             _write_json_atomic(os.path.join(queue_dir, name + DONE), res)
-            print(f"GPU_AOFLAG {name} {json.dumps(res)}", flush=True)
+            log.info("GPU_AOFLAG %s %s", name, json.dumps(res))
             n += 1
     finally:
         halt.set()
-        try:
-            os.remove(alive)
-        except OSError:
-            pass
-    print(f"GPU_AOFLAG stop device {device} after {n} requests", flush=True)
+        _remove(alive)
+    log.info("GPU_AOFLAG stop device %s after %d requests", device, n)
     return 0
+
+
+def _remove(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 def main(argv=None) -> int:
     a = sys.argv[1:] if argv is None else argv
     if a and a[0] == "serve":
-        return serve(a[1], a[2], a[3], a[4] if len(a) > 4 else "")
-    print(__doc__)
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
+        return serve(a[1], a[2], a[3], a[4] if len(a) > 4 else "", a[5] if len(a) > 5 else "")
+    sys.stderr.write(__doc__)
     return 2
 
 
