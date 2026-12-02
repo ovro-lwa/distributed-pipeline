@@ -34,6 +34,8 @@ import json
 import mmap
 import os
 import re
+import shutil
+import stat
 import struct
 import threading
 from pathlib import Path
@@ -53,6 +55,8 @@ HEADER_ALIGN = 4096
 SHM_ROOT = "/dev/shm"
 # gsi3_<pid>_<ring>_<k>; gsi3_<pid>_<k> (the first layout) is cleaned up as well
 _NAME = re.compile(r"gsi3_(\d+)_(\d+)(?:_(\d+))?")
+# v3.aoflag_engine gpu: a batch's flag buffer and kept slots, gsi_aof_<pid>_<band>_b<batch> (a directory)
+_AOF_NAME = re.compile(r"gsi_aof_(\d+)_\d+_b\d+")
 _RING_IDS = itertools.count()
 
 # SnapArrays array fields, in file order (small first, DATA and FLAG last)
@@ -300,9 +304,10 @@ def _pid_alive(pid: int) -> bool:
 
 
 def cleanup_stale(root: PathLike = SHM_ROOT) -> List[str]:
-    """Remove our gsi3_<pid>_... slot files whose pid is gone; returns the removed paths.
+    """Remove our gsi3_<pid>_... slot files and gsi_aof_<pid>_... flag-buffer directories (v3.aoflag_engine
+    gpu) whose pid is gone; returns the removed paths.
 
-    Only files of this uid, with an exact slot name, whose pid does not run.  Race (accepted):
+    Only entries of this uid, with an exact name, whose pid does not run.  Race (accepted):
     if the pid of a crashed worker has been reused by a live process, its stale slots stay
     until that process exits; a live ring is never removed.
     """
@@ -313,6 +318,19 @@ def cleanup_stale(root: PathLike = SHM_ROOT) -> List[str]:
     except FileNotFoundError:
         return removed
     for name in names:
+        a = _AOF_NAME.fullmatch(name)
+        if a:
+            p = os.path.join(str(root), name)
+            try:
+                st = os.lstat(p)
+            except FileNotFoundError:
+                continue
+            pid = int(a.group(1))
+            if (stat.S_ISDIR(st.st_mode) and st.st_uid == uid and pid != os.getpid()
+                    and not _pid_alive(pid)):
+                shutil.rmtree(p, ignore_errors=True)
+                removed.append(p)
+            continue
         sol = name.endswith(".peelsol")          # a slot's peel.save_solutions directory
         m = _NAME.fullmatch(name[:-len(".peelsol")] if sol else name)
         if not m:
@@ -327,8 +345,6 @@ def cleanup_stale(root: PathLike = SHM_ROOT) -> List[str]:
             continue
         try:
             if sol:
-                import shutil
-                import stat
                 if not stat.S_ISDIR(st.st_mode):
                     continue
                 shutil.rmtree(p, ignore_errors=True)
@@ -414,20 +430,32 @@ class SlotRing:
     def detach(self, path: PathLike, dest: PathLike) -> None:
         """Move the slot file `path` (and its .peelsol) to `dest` on the same filesystem -- the snapshot leaves the
         ring without a copy -- and put a fresh file of the same allocated size in its place.  The caller still
-        holds the ring slot and releases it as usual; `dest` is the caller's to remove."""
+        holds the ring slot and releases it as usual; `dest` is the caller's to remove.
+
+        The fresh file is allocated first, under a temporary name: if that fails (OSError, e.g. ENOSPC) nothing
+        was moved and the ring is unchanged; then the moves and the rename of the fresh file into place."""
         path = Path(path)
         if path not in self.paths:
             raise ValueError(f"{path} is not a slot of this ring")
         size = os.stat(path).st_size
-        os.rename(path, dest)
+        fresh = Path(f"{path}.fresh")
+        fd = os.open(str(fresh), os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            try:
+                _allocate(fd, max(size, HEADER_ALIGN))
+            finally:
+                os.close(fd)
+            os.rename(path, dest)
+        except BaseException:
+            try:
+                fresh.unlink()
+            except OSError:
+                pass
+            raise
         sol = Path(f"{path}.peelsol")
         if sol.is_dir():
             os.rename(sol, f"{dest}.peelsol")
-        fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            _allocate(fd, max(size, HEADER_ALIGN))
-        finally:
-            os.close(fd)
+        os.replace(fresh, path)
 
     def _unlink_all(self) -> None:
         for p in self.paths:

@@ -7,7 +7,7 @@ spills: the records are appended to a GSIV file in the first ``v3.spill_dirs`` e
 ``need * 1.2`` free and memory-mapped from there (``HourStore`` memmap backend).
 
 Reservations: each batch writes ``/dev/shm/gsi3_mem_<uid>_<pid>.json`` with the bytes it keeps
-in RAM; ``reserved_by_others`` sums the files of live processes (stale ones are ignored), so
+in RAM (plus named extras such as the v3.aoflag_engine gpu flag buffer, ``reserve_extra``); ``reserved_by_others`` sums the files of live processes (stale ones are ignored), so
 two GPU processes on one node do not both count the same free RAM.
 
 ``MemoryGuard.check`` is called during the batch (every ``every`` snapshots): MemAvailable below
@@ -79,16 +79,44 @@ def reservation_path(root: str = "/dev/shm", pid: Optional[int] = None) -> Path:
     return Path(root) / f"{RES_PREFIX}{os.getuid()}_{pid or os.getpid()}.json"
 
 
-def reserve(nbytes: float, root: str = "/dev/shm", **info) -> Optional[Path]:
-    """Write this process's RAM reservation (None if the directory is not writable)."""
+def _own_reservation(root: str = "/dev/shm") -> dict:
+    try:
+        return json.loads(reservation_path(root).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_reservation(rec: dict, root: str = "/dev/shm") -> Optional[Path]:
     p = reservation_path(root)
     try:
         tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(dict(bytes=float(nbytes), pid=os.getpid(), **info)))
+        tmp.write_text(json.dumps(rec))
         os.replace(tmp, p)
         return p
     except OSError:
         return None
+
+
+def reserve(nbytes: float, root: str = "/dev/shm", **info) -> Optional[Path]:
+    """Write this process's RAM reservation (None if the directory is not writable).  ``bytes`` (what the other
+    processes count) is `nbytes` plus the named extras of reserve_extra, which are kept."""
+    extra = {k: float(v) for k, v in (_own_reservation(root).get("extra") or {}).items()}
+    rec = dict(info, base=float(nbytes), extra=extra, bytes=float(nbytes) + sum(extra.values()), pid=os.getpid())
+    return _write_reservation(rec, root)
+
+
+def reserve_extra(name: str, nbytes: float, root: str = "/dev/shm") -> Optional[Path]:
+    """Add (or with 0 remove) a named extra to this process's reservation, e.g. the v3.aoflag_engine gpu flag
+    buffer and kept slots in /dev/shm; the base reservation and the other extras are kept."""
+    rec = _own_reservation(root)
+    extra = {k: float(v) for k, v in (rec.get("extra") or {}).items()}
+    if nbytes > 0:
+        extra[name] = float(nbytes)
+    else:
+        extra.pop(name, None)
+    base = float(rec.get("base", 0.0))
+    rec.update(base=base, extra=extra, bytes=base + sum(extra.values()), pid=os.getpid())
+    return _write_reservation(rec, root)
 
 
 def unreserve(root: str = "/dev/shm") -> None:
