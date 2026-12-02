@@ -6,7 +6,7 @@ import os
 import numpy as np
 import pytest
 
-from ovro_fastcal import delay
+from ovro_fastcal import delay, selection
 
 NANT = 12
 REFANT = 5
@@ -49,11 +49,11 @@ def _taus(seed: int = 3) -> np.ndarray:
 
 
 def test_parse_uvrange_union_and_units():
-    assert delay.parse_uvrange(">5lambda,<350lambda") == [(5.0, np.inf, True), (-np.inf, 350.0, True)]
-    assert delay.parse_uvrange("0.1~2km") == [(100.0, 2000.0, False)]
-    assert delay.parse_uvrange("") == []
+    assert selection.parse_uvrange(">5lambda,<350lambda") == [(5.0, np.inf, True), (-np.inf, 350.0, True)]
+    assert selection.parse_uvrange("0.1~2km") == [(100.0, 2000.0, False)]
+    assert selection.parse_uvrange("") == []
     with pytest.raises(ValueError):
-        delay.parse_uvrange("<5parsec")
+        selection.parse_uvrange("<5parsec")
 
 
 def test_uvrange_mask_production_range_selects_all_rows():

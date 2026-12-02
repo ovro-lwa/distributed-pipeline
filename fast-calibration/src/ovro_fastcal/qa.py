@@ -150,7 +150,7 @@ def _collect(futures: Sequence[Future]) -> Dict[str, ImfitResult]:
             fits_file, result = fut.result()
         except Exception as exc:
             failed += 1
-            log.debug("QA image task failed: %s", exc)
+            log.warning("QA image task failed in its worker (redone serially): %s: %s", type(exc).__name__, exc)
             continue
         results[fits_file] = result
     if failed:

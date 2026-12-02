@@ -21,6 +21,7 @@ import logging
 import multiprocessing as mp
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -255,13 +256,13 @@ def sky_model(ctx: Dict, subbands: Sequence[Dict], single_source: Optional[str])
         ctx["concat_ms"] = saved
     if not ok or not ctx.get("model_sources"):
         raise RuntimeError("Sky model step found no calibrator sources")
-    date_str = ctx["obs_info"]["obs_mid_time"].datetime.strftime("%Y%m%d")
-    cl_path = os.path.join(ctx["qa_dir"], f"{date_str}_LST_{ctx['obs_info']['lst_hour']}_model.cl")
-    # add_sky_model names the file from the model epoch (nearest integration to the midpoint)
-    if not os.path.exists(cl_path):
-        cands = [f for f in os.listdir(ctx["qa_dir"]) if f.endswith("_model.cl")]
-        cl_path = os.path.join(ctx["qa_dir"], cands[0])
-    return model.read_component_list(cl_path)
+    # add_sky_model names the file <YYYYMMDD>_LST_<lst>_model.cl with the date of the model epoch (the
+    # integration nearest the midpoint), which can differ from the midpoint's date
+    pattern = re.compile(rf"^\d{{8}}_LST_{re.escape(str(ctx['obs_info']['lst_hour']))}_model\.cl$")
+    found = [f for f in os.listdir(ctx["qa_dir"]) if pattern.match(f)]
+    if len(found) != 1:
+        raise RuntimeError(f"Sky model step: expected one <date>_LST_<lst>_model.cl in {ctx['qa_dir']}, found {found}")
+    return model.read_component_list(os.path.join(ctx["qa_dir"], found[0]))
 
 
 # ---------------------------------------------------------------- step 3: bandpass

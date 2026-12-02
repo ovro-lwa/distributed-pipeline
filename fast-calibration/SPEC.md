@@ -85,40 +85,53 @@ defaults: solnorm=False, minblperant=4, refantmode='flex', fillgaps=0, parang=Fa
   are reduced to 5559840" (= the 90 x 352 autocorrelations).  The intended cut would be
   '5~350lambda'.  This production behaviour (probably unintended) is reproduced deliberately
   (`selection.py`).
-* No averaging across integrations: Calibrater::genericGatherAndSolve gathers one solution interval
-  per SPW (combine='obs,scan,field') from several VI2 chunks; after concat every 10-s integration
-  has its own OBSERVATION_ID/SCAN_NUMBER, i.e. is its own chunk and SolveDataBuffer.  The
-  time-averaging layer (AveragingTvi2) averages only within a chunk, so chi2, gradient and Hessian
-  sum over the 6 integrations separately (verified: the solution with time-averaged data differs
-  from CASA by up to ~1 sigma, the per-integration one agrees to 1e-3 sigma).
+* Solve data (`solvedata.py`; Calibrater::genericGatherAndSolve and its CalSolVi2Organizer layers):
+  with combine='obs,scan,field' the VI2 sort columns are ARRAY_ID, DATA_DESC_ID, TIME, FIELD_ID and
+  solint='inf' is an infinite interval, so each SPW is ONE chunk holding all 6 integrations.  The
+  calibrating layer calls VisEquation::collapse2 per integration, which for B (normalizable) divides
+  the data by the model (divideCorrByModel: V := V/M in double precision, W := W |M|^2, M := 1;
+  flagged samples W := 0; row WEIGHT := channel median of W).  B being normalizable, preavg is
+  DBL_MAX, so the time-averaging layer (AveragingTvi2, averaging time = solint) averages every
+  baseline over the 6 integrations: V = sum W V / sum W, W = sum W (single precision, time order),
+  model 1.  The solver therefore sees one SolveDataBuffer per SPW with one row per baseline.
+  Its chi2 differs from the per-integration chi2 sum_t W |V - g M g*|^2 only by a constant (same
+  gradient and Hessian), but CASA's convergence test, the initial guess and PARAMERR follow the
+  averaged data.  The weights come from SIGMA (resetWeightsUsingSigma); SIGMA is the same for every
+  row here, so the fast pipeline uses WEIGHT (a constant factor; rounding-level difference only).
 * One solution per SPW (15 intervals), solved channel by channel (B: freqDepPar), parallel hands only
   (SolveDataBuffer::enforceSolveWeights phandonly=true: cross-hand weights 0).
-* Initial guess (GJones::guessPar, once per SPW): first SolveDataBuffer (first integration), last
-  channel; baselines to the refant (or the first
-  antenna with data); g_j = conj(V_ref,j) or V_i,ref divided by sqrt(mean |V|), refant = sqrt(mean |V|),
-  zero entries set to that value.  Channels are solved from the last to the first, each starting
-  from the previous channel's solution (solveCPar is not reset).
-* Per channel (SolvableVisCal::verifyConstraints): antennas with fewer than 4 baselines (antenna
-  pairs with positive summed weight over the integrations) are removed iteratively; their gains are
-  reset to 1 and flagged.
+* Initial guess (GJones::guessPar, once per SPW): the averaged V/M of the last channel; baselines to
+  the refant (or the first antenna with data); g_j = conj(V_ref,j) or V_i,ref divided by
+  sqrt(mean |V|), refant = sqrt(mean |V|), zero entries set to that value.  Channels are solved from
+  the last to the first (Calibrater.cc: `for (ich=nChanSol-1; ich>-1; --ich)`), each starting from
+  the previous channel's solution: solveCPar is shared by the channels, guessPar runs once per SPW,
+  and only verifyConstraints resets the parameters of removed antennas to 1.
+* Per channel (SolvableVisCal::verifyConstraints): antennas with fewer than 4 baselines of positive
+  averaged weight are removed iteratively; their gains are reset to 1 and flagged.
 * Solver (VisCalSolver2::solve): R = g_i M conj(g_j) - V; gradient and diagonal Hessian per parameter,
   step = -grad/hess/2; optStepSize2 parabolic line search; chi2 = sum w |R|^2; converged after more than
   5 iterations with chi2 change < 10 % (any decrease counts); maxIter 50 -> "no good solution".
   Single precision for parameters and residuals, double for the sums.
-* Errors (getErrors): nDOF = max(2 (nWt - nParOK), 1), k2 = chi2/nDOF, err = 1/sqrt(hess/k2/2) at the
-  final parameters.  Empirically CASA's PARAMERR for a multi-integration interval behave as if chi2
-  were sum_baseline |sum_integration w R|^2: duplicating an integration as a second chunk leaves
-  CASA's PARAMERR unchanged (a plain chi2 would give 1/sqrt(2)), and with this chi2 the fast errors
-  match CASA's to 0.2-1 % (median; plain chi2: 2.0-2.3x smaller) with SNR flags differing in 4 of
-  270336 solutions (2 SPWs of the 2026-12-02 01:40 data).  The mechanism in the CASA code was not
-  identified; SNR = |g|/err (9999999 if err = 0); flagged if SNR <= minsnr.  A channel whose
-  solve fails keeps the previous channel's PARAMERR and SNR (CASA does not reset them).
-* Refant (SolvableVisJones::applyRefAnt, flex): per SPW, the first of [refant, refant, antennas by
-  distance from the refant] that has unflagged solutions in every polarisation; all gains divided by
-  its unit-amplitude gain per channel and polarisation (flagged/zero refant channels: divisor 1).
+* Errors (getErrors): nDOF = max(2 (nWt - nParOK), 1), k2 = chi2/nDOF, err = 1/sqrt(hess/k2/2) with
+  chi2, nWt (number of averaged samples with weight > 0) and the Hessian of the averaged data at the
+  final parameters.  This explains the earlier empirical finding that duplicating an integration
+  leaves PARAMERR unchanged (the averaged data stay the same, weights and chi2 double, nWt does not).
+  SNR = |g|/err (9999999 if err = 0); flagged if SNR <= minsnr.  A channel whose solve fails keeps the
+  previous channel's PARAMERR and SNR (CASA does not reset them).
+* Refant (SolvableVisJones::applyRefAnt, flex), SPWs in order: the reference is the first antenna of
+  [refant, last used, antennas by distance from the refant] with an unflagged solution in every
+  polarisation in use (pol 2 only if it has any unflagged solution in that SPW); the antenna used
+  becomes the second priority for the following SPWs (`refantchoices(1)=currrefant`) and is written
+  to ANTENNA2 (`ant2B=currrefant`).  All gains are divided by its unit-amplitude gain per channel and
+  polarisation (flagged/zero refant channels: divisor 1).  Without any candidate CASA flags every
+  solution of the SPW ("flagging all antennas strictly"); the fast table then has ANTENNA2 = -1 for
+  that SPW (CASA leaves the column's initial value, not checked).
 * Table (NewCalTable, VisCal 'B Jones', ParType Complex): one row per SPW and antenna, TIME = solution
-  time (SDBList::aggregateTimeCentroid: TIME_CENTROID weighted by the rows' summed weights; rows with
-  more than half of the channels flagged contribute TIME), INTERVAL 0, FIELD_ID 0, SCAN_NUMBER 1, OBSERVATION_ID 0, ANTENNA2 = refant, CPARAM/PARAMERR/
+  time (SDBList::aggregateTimeCentroid over the averaged rows: each baseline's TIME_CENTROID is the
+  mean over its integrations weighted by the row weight sum_corr WEIGHT after divideCorrByModel
+  (VbAvg::accumulateRowData; all-zero weights: the first integration's TIME), and the baselines are
+  weighted by their summed solve weights), INTERVAL 0, FIELD_ID 0, SCAN_NUMBER 1, OBSERVATION_ID 0,
+  ANTENNA2 = refant used, CPARAM/PARAMERR/
   SNR/FLAG (nchan, 2), WEIGHT empty; subtables OBSERVATION, ANTENNA, FIELD, SPECTRAL_WINDOW (15 rows),
   HISTORY (empty).
 * `.B.flagged`: `run_bandpass_flagging` (normalisation 40-55 MHz, scatter channels x7, template
@@ -130,15 +143,14 @@ defaults: solnorm=False, minblperant=4, refantmode='flex', fillgaps=0, parang=Fa
   flagged only for antenna-polarisations without any unflagged solution (verified: identical flags,
   |dV|/|V| 1e-7 on 2026-12-02 data).
 
-Fast pipeline: `bandpass.channel_solver` replicates the iteration above (as a generator yielding its
-chi2 / gradient / coherent-chi2 evaluations); `gpu_bandpass.solve_spws_casa` runs it for all 15 SPWs
-per channel in lockstep and evaluates the pending requests of all SPWs with fused CUDA kernels
-(single-precision residuals, double-precision sums); `cpu_kernels` (numba) is the CPU fallback.
-`gpu_bandpass.solve_spw_converged` (StefCal to convergence) is an option: it reaches the chi2
-minimum, which differs from CASA's unconverged solution by up to a few sigma on some solutions
-(validate.py FAIL), so it is not the default.  The table is written with casacore, `.B.flagged` by
-the production function; applycal calibrates the SubbandData directories in place (numba, one pass)
-and adds its flags to FLAG of the subband MSs.
+Fast pipeline: `solvedata` forms the model-divided, time-averaged data; `bandpass.channel_solver`
+replicates the iteration above (as a generator yielding its chi2 and gradient evaluations);
+`gpu_bandpass.solve_spws_casa` divides and averages each channel of all 15 SPWs on the GPU, runs the
+iteration for all SPWs in lockstep and evaluates the pending requests of all SPWs with fused CUDA
+kernels (single-precision residuals, double-precision sums); `solvedata.average_spw` plus
+`cpu_kernels` (numba) is the CPU path (`--solver cpu`).  The table is written with casacore,
+`.B.flagged` by the production function; applycal calibrates the SubbandData directories in place
+(numba, one pass) and adds its flags to FLAG of the subband MSs.
 
 ## Step 4: delay diagnostic
 
@@ -167,7 +179,5 @@ imfit spectra, scintillation, offsets, 3-colour image, PDF).
 
 ## Not reproduced exactly
 
-* The B solution TIME can differ from CASA's by a few ms (row-weight details); it is not used by
-  applycal (single solution, nearest).
 * Subtable contents differ where CASA concat merges metadata: FIELD and OBSERVATION have one row (the
   first integration's) instead of one per input file.

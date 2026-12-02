@@ -128,9 +128,9 @@ def channel_solver(par, parok, parerr, maxiter: int = 50):
         dchi = chi - lastchi
         # converged()
         conv = False
-        with np.errstate(over="ignore"):      # first iteration: (chi - DBL_MAX) / chi -> -inf, as in CASA
-            f = np.float64(dchi) / np.float64(chi)
-        if f <= 0.001:
+        with np.errstate(over="ignore"):      # CASA: Float fChiSq(dChiSq()/chiSq()); first iteration -> -inf
+            f = np.float32(np.float64(dchi) / np.float64(chi))
+        if np.float64(f) <= 0.001:
             if abs(dchi) < 0.1 * chi:
                 cvrg += 1
             if cvrg > 5:

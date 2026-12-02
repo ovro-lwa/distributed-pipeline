@@ -44,19 +44,25 @@ def baseline_slots(a1: np.ndarray, a2: np.ndarray, time: np.ndarray, nant: int,
                    selected: np.ndarray = None) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Rows of each integration per baseline.
 
-    Returns pa1, pa2 (npair,): the antennas of the averaged rows (baselines in index order), and slot
-    (nint, npair) int64: the row of integration t (time order) of each baseline, -1 if absent or not
-    selected (`selected`: rows inside the uvrange selection; default all)."""
+    Returns pa1, pa2 (npair,): the antennas of the averaged rows, in the order the baselines first
+    appear (VbAvg's BaselineIndex: rows of the first integration, then new baselines of later ones),
+    and slot (nint, npair) int64: the row of integration t (time order) of each baseline, -1 if absent
+    or not selected (`selected`: rows inside the uvrange selection; default all)."""
     a1 = np.asarray(a1, np.int64)
     a2 = np.asarray(a2, np.int64)
-    pairs, pair = np.unique(a1 * nant + a2, return_inverse=True)
-    _, tint = np.unique(np.asarray(time), return_inverse=True)
-    slot = np.full((int(tint.max()) + 1 if tint.size else 0, pairs.size), -1, np.int64)
     rows = np.arange(a1.size)
     if selected is not None:
         rows = rows[np.asarray(selected, bool)]
-    slot[tint[rows], pair[rows]] = rows
-    return pairs // nant, pairs % nant, slot
+    _, tint = np.unique(np.asarray(time), return_inverse=True)
+    nint = int(tint.max()) + 1 if tint.size else 0
+    rows = rows[np.lexsort((rows, tint[rows]))]          # time order, then row order
+    pairs, first, pair = np.unique(a1[rows] * nant + a2[rows], return_index=True, return_inverse=True)
+    rank = np.empty(pairs.size, np.int64)
+    rank[np.argsort(first, kind="stable")] = np.arange(pairs.size)
+    slot = np.full((nint, pairs.size), -1, np.int64)
+    slot[tint[rows], rank[pair]] = rows
+    ordered = pairs[np.argsort(first, kind="stable")]
+    return ordered // nant, ordered % nant, slot
 
 
 def divide_by_model(xp, V, M, W):
@@ -159,12 +165,26 @@ def averaged_time_centroid(time: np.ndarray, time_centroid: np.ndarray, row_flag
     return np.where(count > 0, tcacc / np.where(weight == 0, 1.0, weight), 0.0) + tfirst
 
 
+def pair_weight_sums(xp, w_by_chan):
+    """partialSums of the averaged rows' solve weights over correlation and channel, in single precision
+    and memory order (channel-major; the zeroed cross hands add nothing): w_by_chan (nchan, ..., 2)."""
+    acc = xp.zeros(w_by_chan.shape[1:-1], xp.float32)
+    for c in range(w_by_chan.shape[0]):
+        acc = acc + w_by_chan[c, ..., 0]
+        acc = acc + w_by_chan[c, ..., 1]
+    return acc
+
+
 def solution_time(pair_weight: np.ndarray, pair_centroid: np.ndarray, fallback: float) -> float:
     """SDBList::aggregateTimeCentroid: the averaged rows' TIME_CENTROIDs weighted by their summed solve
-    weights (parallel hands, all channels); `fallback` (the aggregate TIME) if there are none."""
-    w = np.asarray(pair_weight, np.float64)
-    tot = w.sum()
-    return float((w * pair_centroid).sum() / tot) if tot > 0 else float(fallback)
+    weights (pair_weight_sums); `fallback` (the aggregate TIME) if there are none.  Sequential double
+    sums in row order, as casacore's sum() (the products are ~5e9 s x weight, so the summation order
+    matters at the 1e-4 s level)."""
+    w = np.asarray(pair_weight, np.float32).astype(np.float64)
+    if not w.size:
+        return float(fallback)
+    tot = np.cumsum(w)[-1]
+    return float(np.cumsum(w * pair_centroid)[-1] / tot) if tot > 0 else float(fallback)
 
 
 def row_weight(wmed_parallel: np.ndarray, wmed_cross: np.ndarray) -> np.ndarray:
@@ -205,6 +225,6 @@ def average_spw(data: np.ndarray, model: np.ndarray, flag: np.ndarray, weight: n
                       axis=1)
     wrow = row_weight(channel_median(np, wpar, axis=0), wcross)
     tc = averaged_time_centroid(time[rows], time_centroid[rows], fl.all(axis=(1, 2)), wrow, slot)
-    sol_time = solution_time(wavg.sum(axis=(1, 2), dtype=np.float64), tc, float(np.mean(time[rows])))
+    sol_time = solution_time(pair_weight_sums(np, wavg.transpose(1, 0, 2)), tc, float(np.mean(time[rows])))
     return {"vis": vis, "model": np.ones((npair, nchan, 2), np.complex64), "w": wavg,
             "a1": pa1, "a2": pa2, "time": sol_time}

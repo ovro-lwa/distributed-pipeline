@@ -12,7 +12,7 @@ import pytest
 
 from ovro_fastcal import validate as v
 
-NSPW, NANT, NCHAN, NPOL = 4, 8, 64, 2
+NSPW, NANT, NCHAN, NPOL = 4, 24, 64, 2
 FREQ0, DFREQ = 50e6, 24e3
 
 
@@ -35,12 +35,14 @@ def make_solutions(seed: int = 0, snr: float = 100.0, delay: bool = False) -> v.
     chan = np.arange(shape[2])
     freqs = np.array([FREQ0 + s * NCHAN * DFREQ + chan * DFREQ for s in range(NSPW)])
     return v.CalSolutions("mem", "K Jones" if delay else "B Jones", param, err, snr_arr, flag,
-                          np.ones((NSPW, NANT), bool), freqs, [f"LWA{a:03d}" for a in range(NANT)], [0])
+                          np.ones((NSPW, NANT), bool), freqs, [f"LWA{a:03d}" for a in range(NANT)], [0],
+                          [[0]] * NSPW, np.full(NSPW, 5.0e9))
 
 
 def perturbed(sol: v.CalSolutions, fn: Callable[[np.ndarray], np.ndarray]) -> v.CalSolutions:
     return v.CalSolutions(sol.path, sol.vis_cal, fn(sol.param.copy()), sol.err.copy(), sol.snr.copy(),
-                          sol.flag.copy(), sol.present.copy(), sol.chan_freq, sol.antenna_names, sol.refants)
+                          sol.flag.copy(), sol.present.copy(), sol.chan_freq, sol.antenna_names, sol.refants,
+                          [list(a) for a in sol.antenna2], sol.time.copy())
 
 
 def bandpass_verdict(ref: v.CalSolutions, cand: v.CalSolutions) -> dict:
@@ -56,12 +58,15 @@ def test_identical_tables_pass() -> None:
     assert all(bandpass_verdict(ref, ref).values())
 
 
-def test_noise_at_paramerr_level_passes() -> None:
+def test_arithmetic_noise_passes_but_paramerr_level_noise_fails() -> None:
+    """The candidate solves the same data: differences must be far below PARAMERR."""
     ref = make_solutions()
     rng = np.random.default_rng(1)
-    noise = (rng.standard_normal(ref.shape) + 1j * rng.standard_normal(ref.shape)) / np.sqrt(2) * ref.err
-    verdict = bandpass_verdict(ref, perturbed(ref, lambda g: g + noise.astype(g.dtype)))
+    unit = (rng.standard_normal(ref.shape) + 1j * rng.standard_normal(ref.shape)) / np.sqrt(2) * ref.err
+    verdict = bandpass_verdict(ref, perturbed(ref, lambda g: g + (0.05 * unit).astype(g.dtype)))
     assert all(verdict.values()), verdict
+    verdict = bandpass_verdict(ref, perturbed(ref, lambda g: g + unit.astype(g.dtype)))
+    assert not verdict["gain_zref_p99"]
 
 
 def test_noise_well_above_paramerr_fails() -> None:
@@ -348,3 +353,36 @@ def test_tree_inventory_flags_storage_manager_files(tmp_path):
     inv = validate.tree_inventory(ref, cand)
     assert inv["extra"] == ["tables/calibration_<DATE>_<LST>.B/ANTENNA/table.f0i"]
     assert not inv["missing"]
+
+
+def test_array_wide_channel_offset_fails_below_per_solution_gate() -> None:
+    ref = make_solutions()
+    cand = perturbed(ref, lambda g: g)
+    cand.param[1, :, 10] *= np.float32(1.015)             # 1.5 err_r in every antenna of one channel
+    verdict = bandpass_verdict(ref, cand)
+    assert verdict["gain_zref_max"] and not verdict["chan_offset_z_max"]
+    diff = v.gain_differences(ref, cand)
+    worst = v.summarize_gains(ref, cand, diff)["chan_offset"]["worst"][0]
+    assert (worst["spw"], worst["chan"]) == (1, 10) and worst["amp_offset"] == pytest.approx(0.015, rel=1e-3)
+
+
+def test_paramerr_bias_time_and_refant_are_checked() -> None:
+    ref = make_solutions()
+    cand = perturbed(ref, lambda g: g)
+    cand.err[2] *= np.float32(1.01)
+    cand.time[0] += 0.01
+    cand.antenna2[3] = [5]
+    verdict = bandpass_verdict(ref, cand)
+    assert not verdict["paramerr_bias_worst_spw"] and not verdict["time"] and not verdict["antenna2"]
+
+
+def test_flag_disagreements_only_allowed_at_the_snr_threshold() -> None:
+    ref = make_solutions()
+    cand = perturbed(ref, lambda g: g)
+    ref.snr[0, 4, 7, 0] = 3.01
+    cand.snr[0, 4, 7, 0] = 2.99
+    cand.flag[0, 4, 7, 0] = True                          # SNR flip at the threshold: allowed
+    assert v.compare_flags(ref, cand)["off_snr_edge"] == 0
+    cand.flag[0, 6, 7, 0] = True                          # SNR 100: not a threshold flip
+    flags = v.compare_flags(ref, cand)
+    assert flags["off_snr_edge"] == 1 and flags["off_snr_edge_examples"][0]["antenna"] == 6

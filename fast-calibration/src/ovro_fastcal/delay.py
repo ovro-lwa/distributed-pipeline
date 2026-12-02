@@ -38,7 +38,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -46,10 +45,12 @@ from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from . import selection
+
 log = logging.getLogger(__name__)
 
 PAD_FACTOR = 8                  # KJones::solveOneSDB: nPadChan = nChan * 8
-C_LIGHT = 299792458.0
+C_LIGHT = selection.C_LIGHT
 
 ModelFn = Callable[[int, np.ndarray, np.ndarray, np.ndarray], np.ndarray]
 """model(spw_id, uvw (nrow, 3), freqs (nchan,), time (nrow,)) -> Stokes-I model (nrow, nchan)."""
@@ -98,53 +99,9 @@ class DelaySolution:
 # Selection
 # ----------------------------------------------------------------------------------------------
 
-_UNITS = {"": (1.0, False), "m": (1.0, False), "km": (1.0e3, False),
-          "lambda": (1.0, True), "klambda": (1.0e3, True), "mlambda": (1.0e6, True)}
-_NUM = r"([0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)"
-_RANGE = re.compile(rf"^{_NUM}\s*~\s*{_NUM}\s*([a-zA-Z]*)$")
-_BOUND = re.compile(rf"^([<>])\s*{_NUM}\s*([a-zA-Z]*)$")
-
-
-def parse_uvrange(uvrange: str) -> List[Tuple[float, float, bool]]:
-    """CASA uvrange string -> list of (lo, hi, in_lambda) ranges whose union is selected.
-
-    Supports 'a~b<unit>', '<a<unit>' and '>a<unit>' terms separated by commas (MSSelection treats
-    the list as a union), units m, km, lambda, klambda, Mlambda (default m). '' selects all rows.
-    """
-    ranges: List[Tuple[float, float, bool]] = []
-    for term in (t.strip() for t in uvrange.split(",")):
-        if not term:
-            continue
-        m = _RANGE.match(term)
-        if m:
-            lo, hi, unit = float(m.group(1)), float(m.group(2)), m.group(3)
-        else:
-            m = _BOUND.match(term)
-            if not m:
-                raise ValueError(f"Unsupported uvrange term: {term!r}")
-            value, unit = float(m.group(2)), m.group(3)
-            lo, hi = (value, np.inf) if m.group(1) == ">" else (-np.inf, value)
-        if unit.lower() not in _UNITS:
-            raise ValueError(f"Unsupported uvrange unit: {unit!r}")
-        scale, in_lambda = _UNITS[unit.lower()]
-        ranges.append((lo * scale, hi * scale, in_lambda))
-    return ranges
-
-
 def uvrange_mask(uvw: np.ndarray, ref_freq: float, uvrange: str) -> np.ndarray:
-    """Rows selected by `uvrange` (MSSelection: sqrt(u^2 + v^2), lambda at the SPW REF_FREQUENCY)."""
-    ranges = parse_uvrange(uvrange)
-    if not ranges:
-        return np.ones(uvw.shape[0], bool)
-    uvdist = np.hypot(uvw[:, 0], uvw[:, 1])
-    sel = np.zeros(uvw.shape[0], bool)
-    for lo, hi, in_lambda in ranges:
-        d = uvdist * (ref_freq / C_LIGHT) if in_lambda else uvdist
-        if np.isfinite(lo) and np.isfinite(hi):
-            sel |= (d >= lo) & (d <= hi)
-        else:
-            sel |= (d > lo) & (d < hi)
-    return sel
+    """Rows selected by `uvrange` (selection.select_rows, CASA MSSelection semantics)."""
+    return selection.select_rows(uvw, ref_freq, uvrange)
 
 
 def _parallel_hands(ncorr: int) -> List[int]:

@@ -219,7 +219,7 @@ def solve_spws_casa(subbands, sources, nant: int, refant: int, minblperant: int 
     V = cp.zeros((nspw, nrow, 2), cp.complex64)
     Wd = cp.zeros((nspw, nrow, 2), cp.float32)
     wpar = cp.empty((nchan, nspw, nrow, 2), cp.float32)       # model-weighted W of every channel (row WEIGHT)
-    pair_weight = cp.zeros((nspw, npair), cp.float64)
+    wavg = cp.empty((nchan, nspw, npair, 2), cp.float32)      # averaged weights (solution TIME)
     ones = cp.ones((nspw, npair), cp.complex64)
     for ich in range(nchan - 1, -1, -1):
         for i, x in enumerate(subbands):                       # host -> device without a host-side stack
@@ -231,7 +231,7 @@ def solve_spws_casa(subbands, sources, nant: int, refant: int, minblperant: int 
         wpar[ich] = Wm
         Va, Wa = solvedata.time_average(cp, Vm, Wm, slot)
         del Vm, Wm
-        pair_weight += Wa.sum(axis=2, dtype=cp.float64)
+        wavg[ich] = Wa
         if ich == nchan - 1:                                   # GJones::guessPar: averaged data, last channel
             Vl, Wl = cp.asnumpy(Va), cp.asnumpy(Wa)
             par = [bandpass.guess_par(Vl[i], Wl[i] <= 0, pa1_h[i], pa2_h[i], nant, refant) for i in range(nspw)]
@@ -281,7 +281,8 @@ def solve_spws_casa(subbands, sources, nant: int, refant: int, minblperant: int 
             o["flag"][:, ich] = ~parok[i]
             o["paramerr"][:, ich] = parerr[i]
             o["snr"][:, ich] = snr[i]
-    pw = cp.asnumpy(pair_weight)
+    pw = cp.asnumpy(solvedata.pair_weight_sums(cp, wavg))
+    del wavg
     for i, x in enumerate(subbands):
         med = cp.asnumpy(solvedata.channel_median(cp, wpar[:, i, :nrows[i]], axis=0))
         wrow = solvedata.row_weight(med, np.asarray(x["wmed_cross"]))

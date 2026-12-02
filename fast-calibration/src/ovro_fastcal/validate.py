@@ -4,8 +4,9 @@ Both arguments are result directories in the production layout
 (``<results>/<date>/<LST>h/successful/<timestamp>/`` with ``tables/`` and ``QA/``);
 a ``<LST>h`` or ``successful`` directory resolves to its newest timestamp.  The
 comparison covers the bandpass tables (``.B`` and ``.B.flagged``), the diagnostic
-delay table (``.K``) and the QA products, and ends in a PASS/FAIL verdict per
-criterion.  Thresholds are the named constants below.
+delay table (``.K``), the QA products (images, CSVs, PDFs), the flag versions and the
+file tree, and ends in a PASS/FAIL verdict per criterion.  Thresholds are the named
+constants below, with their justification.
 
     python -m ovro_fastcal.validate REF CAND [--json out.json] [--plots DIR]
 
@@ -33,12 +34,28 @@ import numpy as np
 log = logging.getLogger("ovro_fastcal.validate")
 
 # --- Thresholds ---------------------------------------------------------------
-# Gains: z = |g_c - g_r| / sqrt(err_r^2 + err_c^2) per solution (err = PARAMERR),
-# after removing the phase common to all antennas.  A candidate that differs from
-# the reference by noise of PARAMERR rms has z Rayleigh-distributed with
-# sigma = 1/2: 99th percentile 1.5, P(z > 3) ~ 1e-8.
+# The candidate solves the SAME data as the reference, so its gains should differ from CASA's only by
+# arithmetic (rounding, GPU summation order) amplified by CASA's unconverged iteration, far below the
+# noise.  The noise unit is the reference PARAMERR (err_r): for two solves of independent data of the
+# same quality, |g_c - g_r| / err_r is Rayleigh with sigma = sqrt(2) (p99 4.3, P(> 5) = 4e-6); the
+# thresholds below are fractions of that.  Calibration: two runs of the fast pipeline on the same input
+# (GPU summation order only) differ by at most 0.03 err_r; CASA itself is deterministic (two CASA runs
+# of the same data give identical tables), so CASA-vs-CASA has no spread to calibrate against.
+#
+# Per solution: z_ref = |g_c - g_r| / err_r after removing the phase common to all antennas.
+GAIN_ZREF_P99_MAX = 0.5        # 99 % of solutions agree to half their error
+GAIN_ZREF_MAX = 3.0            # no solution off by 3 err_r (independent data: 1 % of solutions would be)
+GAIN_ZREF_N5_MAX = 0           # none off by 5 err_r
+# Combined-error z = |g_c - g_r| / sqrt(err_r^2 + err_c^2) (kept for continuity with earlier reports).
 GAIN_Z99_MAX = 2.0
 GAIN_Z3_FRAC_MAX = 1e-3
+# Array-wide offset per (spw, channel, pol): median over antennas of (|g_c|/|g_r| - 1) / (err_r/|g_r|),
+# and of the phase difference in the same units, times sqrt(N)/1.2533 (the standard error of a median).
+# Pure noise gives N(0, 1) per channel and at most ~4.1 over the 2 x 5760 channel-pols of a table;
+# 5 is beyond noise even for independent data.  Catches a channel solved from a different start (e.g.
+# the first channel of a SPW) whose gains move together.
+CHAN_OFFSET_Z_MAX = 5.0
+CHAN_OFFSET_MIN_ANTENNAS = 10
 # Coherent per (spw, antenna, pol) mean of (g_c/g_r - 1) over channels, in units of
 # its own standard error: catches systematics below the per-channel noise (slopes,
 # per-antenna scale errors).  Same Rayleigh scale as z under pure noise.
@@ -47,11 +64,22 @@ BLOCK_MIN_CHANNELS = 16
 # Median |g_c|/|g_r| - 1, over all solutions and per spectral window.
 GAIN_AMP_BIAS_MAX = 0.005
 SPW_AMP_BIAS_MAX = 0.005
+# PARAMERR: median err_c/err_r - 1 per spectral window.  A bias b moves SNR = |g|/err by -b and flips
+# the minsnr flag of solutions within |b| of the threshold; 0.2 % keeps such flips to a few per table.
+SPW_PARAMERR_BIAS_MAX = 0.002
 # Flags: fraction of solutions flagged in exactly one table; antenna-polarisations
 # fully flagged in one table but not the other.  Two CASA solves of different data
 # (22h vs 23h of one night) already disagree on only 0.17-0.37 % of raw .B flags.
 FLAG_DISAGREE_MAX = 0.001
 ANTPOL_FLAG_DIFF_MAX = 0
+# Raw .B flags: a solution flagged in one table only is acceptable only at the SNR threshold (minsnr,
+# CASA's SNR > minsnr rule), i.e. with the SNR of either table within SNR_EDGE_FRAC of minsnr;
+# anything else (minblperant, failed solve, refant) must agree exactly.
+BANDPASS_MINSNR = 3.0
+SNR_EDGE_FRAC = 0.01
+FLAG_OFF_EDGE_MAX = 0
+# Solution TIME per spw and the refant written to ANTENNA2 per spw must match.
+TIME_TOL_S = 1e-3
 # Median SNR_c/SNR_r - 1.
 SNR_BIAS_MAX = 0.10
 # Delays: (tau_c - tau_r) / sqrt(err_r^2 + err_c^2) after removing the per (spw, pol)
@@ -70,6 +98,10 @@ WCS_PIX_TOL = 0.1
 APPLYCAL_REL_TOL = 1e-4
 APPLYCAL_TIMEOUT_S = 900
 APPLYCAL_CHANNEL_STEP = 24
+# Flag versions (ms/*.flagversions): identical version list and bitwise identical FLAG/FLAG_ROW.
+FLAGVERSION_ROWS_PER_READ = 200000
+# QA PDFs: same page count and, per page, the same words once numbers (axis tick labels, values) and
+# run-specific tokens (dates, times, paths) are removed.
 
 Z_LEVELS = (3.0, 5.0)
 # J2000 positions (deg) of the QA calibrators.
@@ -150,6 +182,8 @@ class CalSolutions:
     chan_freq: np.ndarray  # [spw, channel] Hz, NaN-padded
     antenna_names: List[str]
     refants: List[int]
+    antenna2: List[List[int]]   # [spw]: ANTENNA2 values of the spw's rows
+    time: np.ndarray            # [spw] TIME of the spw's rows (NaN if none)
 
     @property
     def shape(self) -> Tuple[int, ...]:
@@ -166,6 +200,7 @@ def load_caltable(path: Path) -> CalSolutions:
         param, err = t.getcol(pcol), t.getcol("PARAMERR")
         flag, snr = t.getcol("FLAG"), t.getcol("SNR")
         spw, ant, ant2 = t.getcol("SPECTRAL_WINDOW_ID"), t.getcol("ANTENNA1"), t.getcol("ANTENNA2")
+        times = t.getcol("TIME")
         vis_cal = str(t.getkeyword("VisCal")) if "VisCal" in t.keywordnames() else ""
     with table(path + "/SPECTRAL_WINDOW", ack=False) as s:
         freqs = [np.atleast_1d(s.getcell("CHAN_FREQ", i)) for i in range(s.nrows())]
@@ -187,8 +222,10 @@ def load_caltable(path: Path) -> CalSolutions:
     chan_freq = np.full((nspw, max((len(f) for f in freqs), default=0)), np.nan)
     for i, f in enumerate(freqs):
         chan_freq[i, :len(f)] = f
+    ant2_spw = [sorted({int(x) for x in ant2[spw == s]}) for s in range(nspw)]
+    time_spw = np.array([float(np.mean(times[spw == s])) if (spw == s).any() else math.nan for s in range(nspw)])
     return CalSolutions(path, vis_cal, dense["param"], dense["err"], dense["snr"], dflag, present,
-                        chan_freq, names, sorted({int(x) for x in ant2}))
+                        chan_freq, names, sorted({int(x) for x in ant2}), ant2_spw, time_spw)
 
 
 def _subtables(tab: Any) -> List[str]:
@@ -310,7 +347,13 @@ class GainDiff:
     """Per-solution differences of two gain tables, NaN where not comparable."""
 
     valid: np.ndarray            # [spw, ant, chan, pol] both unflagged with errors
-    z: np.ndarray                # after common-phase removal
+    z: np.ndarray                # after common-phase removal, combined errors
+    z_ref: np.ndarray            # after common-phase removal, in reference PARAMERR units
+    err_ratio: np.ndarray        # err_c / err_r
+    chan_amp_z: np.ndarray       # [spw, chan, pol] array-wide amplitude offset / its error
+    chan_phase_z: np.ndarray     # [spw, chan, pol] array-wide phase offset / its error
+    chan_amp: np.ndarray         # [spw, chan, pol] median |g_c|/|g_r| - 1
+    chan_phase_deg: np.ndarray   # [spw, chan, pol] median phase difference
     z_raw: np.ndarray            # before
     amp_ratio: np.ndarray
     dphase_deg: np.ndarray
@@ -339,6 +382,19 @@ def gain_differences(ref: CalSolutions, cand: CalSolutions) -> GainDiff:
         return np.where(valid, x, np.nan)
 
     z = masked(np.abs(gc_aligned - gr) / np.sqrt(safe_sig2))
+    err_r = np.where(valid, ref.err.astype(float), 1.0)
+    z_ref = masked(np.abs(gc_aligned - gr) / err_r)
+    # array-wide offsets per channel, in units of the reference relative error
+    rel_err = err_r / np.abs(np.where(valid, gr, 1.0))
+    n_ant = valid.sum(axis=1)
+    scale = np.sqrt(np.maximum(n_ant, 1)) / 1.2533
+    enough_ant = n_ant >= CHAN_OFFSET_MIN_ANTENNAS
+    amp_dev = masked(np.abs(gc) / np.abs(np.where(valid, gr, 1.0)) - 1.0)
+    ph_dev = masked(np.angle(gc * np.conj(np.where(valid, gr, 1.0))))
+    chan_amp = _nanmedian(amp_dev, axis=1)
+    chan_phase = _nanmedian(ph_dev, axis=1)
+    chan_amp_z = np.where(enough_ant, _nanmedian(amp_dev / rel_err, axis=1) * scale, np.nan)
+    chan_phase_z = np.where(enough_ant, _nanmedian(ph_dev / rel_err, axis=1) * scale, np.nan)
     z_raw = masked(np.abs(gc - gr) / np.sqrt(safe_sig2))
     safe_gr = np.where(valid, gr, 1.0)
     ratio = gc_aligned / safe_gr
@@ -348,7 +404,9 @@ def gain_differences(ref: CalSolutions, cand: CalSolutions) -> GainDiff:
     mean = np.sum(w * delta, axis=2) / np.where(wsum > 0, wsum, 1.0)
     enough = nchan >= BLOCK_MIN_CHANNELS
     return GainDiff(
-        valid=valid, z=z, z_raw=z_raw,
+        valid=valid, z=z, z_ref=z_ref, err_ratio=masked(cand.err.astype(float) / err_r),
+        chan_amp_z=chan_amp_z, chan_phase_z=chan_phase_z, chan_amp=np.where(enough_ant, chan_amp, np.nan),
+        chan_phase_deg=np.where(enough_ant, np.degrees(chan_phase), np.nan), z_raw=z_raw,
         amp_ratio=masked(np.abs(ratio)), dphase_deg=masked(np.degrees(np.angle(ratio))),
         rel_sigma=masked(np.sqrt(safe_sig2) / np.abs(safe_gr)),
         common_phase_deg=np.where(valid.any(axis=1), np.degrees(common), np.nan),
@@ -373,6 +431,9 @@ def summarize_gains(ref: CalSolutions, cand: CalSolutions, diff: GainDiff) -> Di
             "phase_median_deg": _median(diff.dphase_deg[s]), "phase_robust_std_deg": robust_std(diff.dphase_deg[s]),
             "z_p99": distribution(diff.z[s])["p99"], "block_z_max": float(np.nanmax(diff.block_z[s]))
             if np.isfinite(diff.block_z[s]).any() else math.nan,
+            "z_ref_max": float(np.nanmax(diff.z_ref[s])), "paramerr_ratio_median": _median(diff.err_ratio[s]),
+            "time_diff_s": float(cand.time[s] - ref.time[s]) if s < cand.time.size else math.nan,
+            "antenna2": {"ref": ref.antenna2[s], "cand": cand.antenna2[s] if s < len(cand.antenna2) else None},
         })
     snr_ratio = np.where(v & (ref.snr > 0), cand.snr / np.where(ref.snr > 0, ref.snr, 1.0), np.nan)
     common = diff.common_phase_deg
@@ -381,6 +442,15 @@ def summarize_gains(ref: CalSolutions, cand: CalSolutions, diff: GainDiff) -> Di
         "z": distribution(diff.z),
         "z_before_phase_alignment": distribution(diff.z_raw),
         "worst": _worst_solutions(diff.z, ref, 10),
+        "z_ref": {**distribution(diff.z_ref), "n_gt_3": int(np.sum(diff.z_ref > 3)),
+                  "n_gt_5": int(np.sum(diff.z_ref > 5))},
+        "worst_z_ref": _worst_solutions(diff.z_ref, ref, 10),
+        "chan_offset": _channel_offsets(diff, ref),
+        "paramerr_ratio": distribution(diff.err_ratio, ()),
+        "time_diff_s_max": float(np.nanmax(np.abs(cand.time - ref.time))) if cand.time.size == ref.time.size
+        else math.nan,
+        "antenna2_mismatch_spws": [s for s in range(len(ref.antenna2))
+                                   if s >= len(cand.antenna2) or cand.antenna2[s] != ref.antenna2[s]],
         "block_z": distribution(diff.block_z),
         "worst_blocks": _worst_blocks(diff, ref, 10),
         "amp_ratio_median": _median(diff.amp_ratio), "amp_ratio_robust_std": robust_std(diff.amp_ratio),
@@ -404,6 +474,25 @@ def _worst_solutions(z: np.ndarray, ref: CalSolutions, n: int) -> List[Dict[str,
         out.append({"spw": int(s), "antenna": int(a), "name": _ant_name(ref, a), "chan": int(c),
                     "pol": int(p), "z": float(flat[idx])})
     return out
+
+
+def _channel_offsets(diff: GainDiff, ref: CalSolutions, n: int = 10) -> Dict[str, Any]:
+    """Largest array-wide amplitude and phase offsets per (spw, channel, pol)."""
+    zz = np.fmax(np.abs(diff.chan_amp_z), np.abs(diff.chan_phase_z))
+    flat = np.where(np.isfinite(zz), zz, -np.inf).ravel()
+    worst = []
+    for idx in np.argsort(flat)[::-1][:n]:
+        if not np.isfinite(flat[idx]):
+            break
+        s, c, p = np.unravel_index(idx, zz.shape)
+        f = ref.chan_freq[s, c] if c < ref.chan_freq.shape[1] else math.nan
+        worst.append({"spw": int(s), "chan": int(c), "pol": int(p), "freq_mhz": float(f / 1e6),
+                      "amp_offset": float(diff.chan_amp[s, c, p]), "amp_z": float(diff.chan_amp_z[s, c, p]),
+                      "phase_offset_deg": float(diff.chan_phase_deg[s, c, p]),
+                      "phase_z": float(diff.chan_phase_z[s, c, p])})
+    finite = flat[np.isfinite(flat)]
+    return {"max_z": float(finite.max()) if finite.size else math.nan,
+            "n_gt_5": int(np.sum(finite > CHAN_OFFSET_Z_MAX)), "worst": worst}
 
 
 def _worst_blocks(diff: GainDiff, ref: CalSolutions, n: int) -> List[Dict[str, Any]]:
@@ -442,6 +531,13 @@ def compare_flags(ref: CalSolutions, cand: CalSolutions) -> Dict[str, Any]:
               for a, p in zip(*np.nonzero(rdead != cdead))]
     per_spw = [{"spw": s, "disagree_frac": float((ref_only[s] | cand_only[s]).sum() / rows[s].sum())}
                for s in range(rf.shape[0]) if rows[s].any()]
+    dis = ref_only | cand_only
+    edge = np.minimum(np.abs(ref.snr - BANDPASS_MINSNR), np.abs(cand.snr - BANDPASS_MINSNR)) \
+        <= SNR_EDGE_FRAC * BANDPASS_MINSNR
+    off = dis & ~edge
+    off_list = [{"spw": int(s), "antenna": int(a), "chan": int(c), "pol": int(p), "ref_flag": bool(rf[s, a, c, p]),
+                 "snr_ref": float(ref.snr[s, a, c, p]), "snr_cand": float(cand.snr[s, a, c, p])}
+                for s, a, c, p in list(zip(*np.nonzero(off)))[:20]]
     return {
         "n_solutions": int(total),
         "ref_flagged": int((rf & rows).sum()), "cand_flagged": int((cf & rows).sum()),
@@ -450,6 +546,7 @@ def compare_flags(ref: CalSolutions, cand: CalSolutions) -> Dict[str, Any]:
         "missing_rows_cand": int((ref.present & ~cand.present).sum()),
         "extra_rows_cand": int((cand.present & ~ref.present).sum()),
         "antpol_full_flag_diff": antpol,
+        "off_snr_edge": int(off.sum()), "off_snr_edge_examples": off_list,
         "per_antenna": per_ant[:40],
         "per_spw": per_spw,
     }
@@ -649,6 +746,96 @@ def tree_inventory(ref: ResultDir, cand: ResultDir) -> Dict[str, Any]:
 
     rf, cf = set(files(ref)), set(files(cand))
     return {"n_ref": len(rf), "n_cand": len(cf), "missing": sorted(rf - cf), "extra": sorted(cf - rf)}
+
+
+def compare_flagversions(ref: ResultDir, cand: ResultDir) -> Dict[str, Any]:
+    """ms/*.flagversions: the version list and every flags.* table (FLAG, FLAG_ROW) bitwise."""
+    from casacore.tables import table
+
+    rdirs, cdirs = sorted((ref.root / "ms").glob("*.flagversions")), sorted((cand.root / "ms").glob("*.flagversions"))
+    if not rdirs:
+        return {"skipped": "reference has no flag versions", "ok": None}
+    if not cdirs:
+        return {"error": "candidate has no flag versions", "ok": False}
+    fr, fc = rdirs[0], cdirs[0]
+
+    def version_list(d: Path, res: ResultDir) -> List[str]:
+        f = d / "FLAG_VERSION_LIST"
+        return [res.normalise(x) for x in f.read_text().splitlines()] if f.is_file() else []
+
+    out: Dict[str, Any] = {"list_ref": version_list(fr, ref), "list_cand": version_list(fc, cand), "versions": {}}
+    out["list_equal"] = out["list_ref"] == out["list_cand"]
+    names = sorted(p.name for p in fr.iterdir() if p.name.startswith("flags."))
+    for name in names:
+        if not (fc / name).is_dir():
+            out["versions"][name] = {"missing": True, "identical": False}
+            continue
+        with table(str(fr / name), ack=False) as a, table(str(fc / name), ack=False) as b:
+            e: Dict[str, Any] = {"nrow": [a.nrows(), b.nrows()]}
+            if a.nrows() == b.nrows():
+                nd = ndr = 0
+                for r0 in range(0, a.nrows(), FLAGVERSION_ROWS_PER_READ):
+                    k = min(FLAGVERSION_ROWS_PER_READ, a.nrows() - r0)
+                    nd += int(np.count_nonzero(a.getcol("FLAG", r0, k) != b.getcol("FLAG", r0, k)))
+                    ndr += int(np.count_nonzero(a.getcol("FLAG_ROW", r0, k) != b.getcol("FLAG_ROW", r0, k)))
+                e.update(flag_diff=nd, flag_row_diff=ndr)
+            e["identical"] = a.nrows() == b.nrows() and e.get("flag_diff") == 0 and e.get("flag_row_diff") == 0
+        out["versions"][name] = e
+    out["extra_in_cand"] = sorted(p.name for p in fc.iterdir() if p.name.startswith("flags.") and p.name not in names)
+    out["ok"] = bool(out["list_equal"] and names and all(v["identical"] for v in out["versions"].values())
+                     and not out["extra_in_cand"])
+    return out
+
+
+_NUMERIC = re.compile(r"^[-+\u2212]?(\d+([.,:]\d+)*|\.\d+)([eE][-+\u2212]?\d+)?(%|s|ms|deg|Jy|MHz|h)?$")
+
+
+def _pdf_pages(path: Path, res: ResultDir) -> Tuple[Optional[int], List[List[str]]]:
+    """Page count (pdfinfo) and per page the sorted words of pdftotext, without numbers (tick labels,
+    measured values) and run-specific tokens (dates, times, paths)."""
+    info = subprocess.run(["pdfinfo", str(path)], capture_output=True, text=True).stdout
+    m = re.search(r"Pages:\s+(\d+)", info)
+    text = subprocess.run(["pdftotext", str(path), "-"], capture_output=True, text=True).stdout
+    pages = []
+    for page in text.split("\f"):
+        words = []
+        for w in res.normalise(page).split():
+            core = w.strip(",;:()[]{}'\"")
+            if not core or _NUMERIC.match(core) or "/" in core or re.match(r"^\d{4}-\d{2}-\d{2}", core):
+                continue
+            words.append(core)
+        pages.append(sorted(words))
+    while pages and not pages[-1]:
+        pages.pop()
+    return (int(m.group(1)) if m else None), pages
+
+
+def compare_pdfs(ref: ResultDir, cand: ResultDir) -> Dict[str, Any]:
+    """Every PDF under QA/: page count and per-page words apart from numbers (see _pdf_pages)."""
+    out: Dict[str, Any] = {}
+    for rp in sorted(ref.qa.rglob("*.pdf")):
+        key = ref.normalise(str(rp.relative_to(ref.qa)))
+        cands = [p for p in cand.qa.rglob("*.pdf") if cand.normalise(str(p.relative_to(cand.qa))) == key]
+        if not cands:
+            out[key] = {"missing": True, "ok": False}
+            continue
+        try:
+            nr, pr = _pdf_pages(rp, ref)
+            nc, pc = _pdf_pages(cands[0], cand)
+        except OSError as exc:            # pdfinfo / pdftotext not installed
+            out[key] = {"skipped": f"{type(exc).__name__}: {exc}", "ok": None}
+            continue
+        diff_pages = [i for i in range(max(len(pr), len(pc)))
+                      if (pr[i] if i < len(pr) else []) != (pc[i] if i < len(pc) else [])]
+        example = []
+        if diff_pages:
+            i = diff_pages[0]
+            a, b = set(pr[i] if i < len(pr) else []), set(pc[i] if i < len(pc) else [])
+            example = [f"-{w}" for w in sorted(a - b)][:8] + [f"+{w}" for w in sorted(b - a)][:8]
+        out[key] = {"pages": [nr, nc], "pages_equal": nr == nc, "text_diff_pages": diff_pages[:20],
+                    "n_text_diff_pages": len(diff_pages), "example": example,
+                    "ok": nr == nc and not diff_pages}
+    return out
 
 
 def _read_image(path: Path) -> Tuple[np.ndarray, Any]:
@@ -924,7 +1111,24 @@ def bandpass_criteria(label: str, cmp: Dict[str, Any]) -> List[Dict[str, Any]]:
         return [_criterion(f"{label}.compared", False, None, "comparable", cmp["error"])]
     g, f = cmp["gains"], cmp["flags"]
     spw_bias = max((abs(s["amp_ratio_median"] - 1.0) for s in g["per_spw"]), default=math.nan)
+    err_bias = max((abs(s["paramerr_ratio_median"] - 1.0) for s in g["per_spw"]), default=math.nan)
+    zr, co = g["z_ref"], g["chan_offset"]
+    worst_co = co["worst"][0] if co["worst"] else {}
     out = [
+        _criterion(f"{label}.gain_zref_p99", zr["p99"] < GAIN_ZREF_P99_MAX, zr["p99"], f"< {GAIN_ZREF_P99_MAX}",
+                   "per solution, units of reference PARAMERR"),
+        _criterion(f"{label}.gain_zref_max", zr["max"] < GAIN_ZREF_MAX, zr["max"], f"< {GAIN_ZREF_MAX}",
+                   f"n > 3: {zr['n_gt_3']}; worst {g['worst_z_ref'][:1]}"),
+        _criterion(f"{label}.gain_zref_n_gt_5", zr["n_gt_5"] <= GAIN_ZREF_N5_MAX, zr["n_gt_5"],
+                   f"<= {GAIN_ZREF_N5_MAX}"),
+        _criterion(f"{label}.chan_offset_z_max", co["max_z"] < CHAN_OFFSET_Z_MAX, co["max_z"],
+                   f"< {CHAN_OFFSET_Z_MAX}", f"array-wide offset per channel; worst {worst_co}"),
+        _criterion(f"{label}.paramerr_bias_worst_spw", err_bias < SPW_PARAMERR_BIAS_MAX, err_bias,
+                   f"< {SPW_PARAMERR_BIAS_MAX}", "median err_c/err_r - 1"),
+        _criterion(f"{label}.time", g["time_diff_s_max"] < TIME_TOL_S, g["time_diff_s_max"], f"< {TIME_TOL_S} s",
+                   "solution TIME per spw"),
+        _criterion(f"{label}.antenna2", not g["antenna2_mismatch_spws"], len(g["antenna2_mismatch_spws"]),
+                   "same refant per spw", f"spws {g['antenna2_mismatch_spws'][:5]}"),
         _criterion(f"{label}.gain_z_p99", g["z"]["p99"] < GAIN_Z99_MAX, g["z"]["p99"], f"< {GAIN_Z99_MAX}"),
         _criterion(f"{label}.gain_z_frac_gt_3", g["z"]["frac_gt_3"] < GAIN_Z3_FRAC_MAX, g["z"]["frac_gt_3"],
                    f"< {GAIN_Z3_FRAC_MAX}"),
@@ -940,6 +1144,10 @@ def bandpass_criteria(label: str, cmp: Dict[str, Any]) -> List[Dict[str, Any]]:
         _criterion(f"{label}.snr_bias", abs(g["snr_ratio_median"] - 1.0) < SNR_BIAS_MAX,
                    g["snr_ratio_median"] - 1.0, f"|x| < {SNR_BIAS_MAX}"),
     ]
+    if label == "B":
+        out.append(_criterion(f"{label}.flag_off_snr_edge", f["off_snr_edge"] <= FLAG_OFF_EDGE_MAX, f["off_snr_edge"],
+                              f"<= {FLAG_OFF_EDGE_MAX}", f"flag disagreements with SNR not within "
+                              f"{SNR_EDGE_FRAC:.0%} of {BANDPASS_MINSNR:g}; e.g. {f['off_snr_edge_examples'][:2]}"))
     schema = cmp.get("schema")
     if schema is not None:
         out.insert(0, _criterion(f"{label}.schema", schema["ok"], len(schema["issues"]), "no issues",
@@ -1021,7 +1229,7 @@ def _compare_table_pair(label: str, ref_path: Path, cand_path: Path, delay: bool
     return out
 
 
-SECTIONS = ("B", "B.flagged", "K", "QA", "inventory")
+SECTIONS = ("B", "B.flagged", "K", "QA", "inventory", "flagversions", "pdf")
 
 
 def validate(ref_dir: Path, cand_dir: Path, run_casa: bool = True,
@@ -1068,6 +1276,25 @@ def validate(ref_dir: Path, cand_dir: Path, run_casa: bool = True,
                                              len(inv["missing"]) + len(inv["extra"]), "identical file list",
                                              f"{inv['n_ref']} ref / {inv['n_cand']} cand files; missing e.g. "
                                              f"{inv['missing'][:3]}; extra e.g. {inv['extra'][:3]}"))
+    if "flagversions" in wanted:
+        fv = compare_flagversions(ref, cand)
+        report["flagversions"] = fv
+        bad = [n for n, v in fv.get("versions", {}).items() if not v["identical"]]
+        report["criteria"].append(_criterion("flagversions.identical", fv.get("ok"), len(bad), "bitwise identical",
+                                             fv.get("error") or fv.get("skipped") or
+                                             f"list equal {fv.get('list_equal')}; differing {bad[:3]}"))
+    if "pdf" in wanted:
+        pdfs = compare_pdfs(ref, cand)
+        report["pdf"] = pdfs
+        checked = {k: v for k, v in pdfs.items() if v.get("ok") is not None}
+        pages_bad = [k for k, v in checked.items() if v.get("missing") or not v.get("pages_equal")]
+        text_bad = [k for k, v in checked.items() if v.get("missing") or v.get("n_text_diff_pages")]
+        report["criteria"].append(_criterion("pdf.page_count", not pages_bad if checked else None, len(pages_bad),
+                                             "same page count", f"{len(pdfs)} PDFs; e.g. {pages_bad[:2]}"))
+        report["criteria"].append(_criterion(
+            "pdf.text", not text_bad if checked else None, len(text_bad), "same words apart from numbers",
+            "; ".join(f"{k}: {pdfs[k].get('n_text_diff_pages')} pages, e.g. {pdfs[k].get('example', [])[:6]}"
+                      for k in text_bad[:2])))
     failed = [c["name"] for c in report["criteria"] if c["passed"] is False]
     report["verdict"] = "FAIL" if failed else "PASS"
     report["failed"] = failed
@@ -1130,7 +1357,13 @@ def format_report(report: Dict[str, Any]) -> str:
                       f"phase {_fmt(g['phase_median_deg'])} +- {_fmt(g['phase_robust_std_deg'])} deg; "
                       f"common phase removed: median |.| {_fmt(g['common_phase_deg']['median_abs'])} deg, "
                       f"max {_fmt(g['common_phase_deg']['max_abs'])} deg; expected relative sigma "
-                      f"{_fmt(g['expected_rel_sigma_median'])}"]
+                      f"{_fmt(g['expected_rel_sigma_median'])}",
+                      f"{label}: z in reference PARAMERR units: p99 {_fmt(g['z_ref']['p99'])}, max "
+                      f"{_fmt(g['z_ref']['max'])}, n > 3: {g['z_ref']['n_gt_3']}, n > 5: {g['z_ref']['n_gt_5']}; "
+                      f"largest array-wide channel offset {_fmt(g['chan_offset']['max_z'])} sigma "
+                      f"{g['chan_offset']['worst'][:1]}; PARAMERR ratio per spw "
+                      f"{[round(x['paramerr_ratio_median'] - 1, 5) for x in g['per_spw']]}; "
+                      f"|dTIME| max {_fmt(g['time_diff_s_max'])} s"]
     k = report.get("K")
     if k and "error" not in k:
         lines += ["", f"K: {k['n_compared']} delays; |dtau| median {_fmt(k['abs_diff_ns']['median'])} ns, "
