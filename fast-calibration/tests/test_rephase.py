@@ -234,3 +234,14 @@ def test_fused_multiply_add_single_rounding():
         c = -float(np.float64(a) * np.float64(b))          # cancels the rounded product: fma keeps its error
         exact = float(Fraction(a) * Fraction(b) + Fraction(c))
         assert call(a, b, c) == exact
+
+
+def test_read_raw_subband_with_small_columns_given(tmp_path, three_files):
+    from ovro_fastcal import prepare
+    small = prepare.read_raw_small(three_files)
+    a = prepare.read_raw_subband(three_files, small=small)
+    b = prepare.read_raw_subband(three_files)
+    for k in ("data", "flag", "uvw", "time", "sigma"):
+        np.testing.assert_array_equal(np.asarray(a[k]), np.asarray(b[k]))
+    with pytest.raises(ValueError):
+        prepare.read_raw_subband(three_files, small={k: v[:5] for k, v in small.items()})

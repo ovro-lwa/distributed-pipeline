@@ -214,6 +214,54 @@ def write_solve_inputs(cols: Dict[str, np.ndarray], out_dir: str) -> str:
     return out_dir
 
 
+class SolveInputWriter:
+    """write_solve_inputs in two passes, so that the larger one overlaps the flagging.
+
+    write_data() lays out the visibilities and weights (which the flags do not change) directly in the
+    memory-mapped .npy files of `out_dir`; finish(flag) applies the final flags (zeros where XX / YY are
+    flagged, the XY / YX counts, fully flagged rows) and writes the small arrays and meta.json.  The result
+    equals write_solve_inputs(cols with those flags, out_dir).  Both passes release the GIL."""
+
+    def __init__(self, cols: Dict[str, np.ndarray], out_dir: str):
+        self.cols, self.out_dir = cols, out_dir
+        self.rows = np.nonzero(cols["antenna1"] != cols["antenna2"])[0]
+        self.weight = solvedata.weights_from_sigma(cols["sigma"])
+        self.vis = self.w = None
+
+    def write_data(self) -> None:
+        from .cpu_kernels import solve_layout_data
+        os.makedirs(self.out_dir, exist_ok=True)
+        nchan = self.cols["data"].shape[1]
+        shape = (nchan, self.rows.size, 2)
+        self.vis = np.lib.format.open_memmap(os.path.join(self.out_dir, "vis.npy"), "w+", np.complex64, shape)
+        self.w = np.lib.format.open_memmap(os.path.join(self.out_dir, "w.npy"), "w+", np.float32, shape)
+        solve_layout_data(self.cols["data"], self.weight, self.rows, self.vis, self.w)
+
+    def finish(self, flag: np.ndarray) -> str:
+        import json
+        from .cpu_kernels import solve_layout_flags
+        if self.vis is None:
+            self.write_data()
+        cols, rows = self.cols, self.rows
+        nchan = cols["data"].shape[1]
+        nok_cross = np.empty((rows.size, 2), np.int64)
+        row_flagged = np.empty(rows.size, bool)
+        solve_layout_flags(flag, rows, self.vis, self.w, nok_cross, row_flagged)
+        self.vis.flush()
+        self.w.flush()
+        wmed_cross = np.stack([solvedata.constant_median(self.weight[rows, 1 + h], nok_cross[:, h], nchan)
+                               for h in range(2)], axis=1)
+        arrays = {"uvw": cols["uvw"][rows], "antenna1": cols["antenna1"][rows].astype(np.int64),
+                  "antenna2": cols["antenna2"][rows].astype(np.int64), "time": cols["time"][rows],
+                  "time_centroid": cols["time_centroid"][rows], "wmed_cross": wmed_cross, "row_flagged": row_flagged}
+        for k, v in arrays.items():
+            np.save(os.path.join(self.out_dir, f"{k}.npy"), np.ascontiguousarray(v))
+        with open(os.path.join(self.out_dir, "meta.json"), "w") as f:
+            json.dump({"freqs": np.asarray(cols["freqs"]).tolist(), "ref_freq": float(cols["ref_freq"]),
+                       "phase_dir": np.asarray(cols["phase_dir"]).tolist()}, f)
+        return self.out_dir
+
+
 def export_solve_inputs(ms: str, out_dir: str) -> str:
     """write_solve_inputs for a subband MS on disk; returns out_dir."""
     return write_solve_inputs(read_subband(ms), out_dir)
@@ -236,8 +284,8 @@ def load_solve_inputs(in_dir: str) -> Dict[str, np.ndarray]:
 RAW_SMALL_COLUMNS = ("FLAG_ROW", "WEIGHT", "SIGMA", "UVW", "ANTENNA1", "ANTENNA2", "TIME", "TIME_CENTROID")
 
 
-def _read_raw_file(path: str, vis: np.ndarray, flag: np.ndarray) -> Dict[str, np.ndarray]:
-    """DATA and FLAG of one input MS into the given (rows, nchan, ncorr) views; returns its small columns."""
+def _read_raw_file(path: str, vis: np.ndarray, flag: np.ndarray) -> None:
+    """DATA and FLAG of one input MS into the given (rows, nchan, ncorr) views."""
     from casacore.tables import table
     t = table(path, ack=False)
     try:
@@ -245,20 +293,31 @@ def _read_raw_file(path: str, vis: np.ndarray, flag: np.ndarray) -> Dict[str, np
             raise ValueError(f"{path}: {t.nrows()} rows, expected {vis.shape[0]}")
         t.getcolnp("DATA", vis)
         t.getcolnp("FLAG", flag)
-        return {c.lower(): t.getcol(c) for c in RAW_SMALL_COLUMNS}
     finally:
         t.close()
 
 
-def read_raw_subband(files: Sequence[str], out_dir: Optional[str] = None, threads: int = 1) -> Dict[str, np.ndarray]:
+def read_raw_small(files: Sequence[str]) -> Dict[str, np.ndarray]:
+    """The scalar and small array columns (RAW_SMALL_COLUMNS, lower-case keys) of a subband's input MSs,
+    concatenated in file order: what the new UVW need, read before the visibilities."""
+    from casacore.tables import table
+    parts = []
+    for f in files:
+        with table(f, ack=False) as t:
+            parts.append({c.lower(): t.getcol(c) for c in RAW_SMALL_COLUMNS})
+    return {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
+
+
+def read_raw_subband(files: Sequence[str], out_dir: Optional[str] = None, threads: int = 1,
+                     small: Optional[Dict[str, np.ndarray]] = None) -> Dict[str, np.ndarray]:
     """The columns read_subband returns, read directly from a subband's input MSs (no concatenated MS).
 
     Rows are the files' rows in file order (= build_subband_ms), FIELD_ID 0 implied; DATA and FLAG go
     straight into vis.npy / flag.npy of `out_dir` (the SubbandData directory, created; memory-mapped, so
     nothing is copied again when it is saved) or into memory without `out_dir`.  The phase centre is the
-    input's (FIELD PHASE_DIR of files[0]): rephase.rephase_columns does chgcentre's rotation.  Every
-    file must have the subband's SPECTRAL_WINDOW and the same number of rows.  `threads` > 1 reads
-    files concurrently."""
+    input's (FIELD PHASE_DIR of files[0]): rephase does chgcentre's rotation.  Every file must have the
+    subband's SPECTRAL_WINDOW and the same number of rows.  `threads` > 1 reads files concurrently;
+    `small`: read_raw_small(files) if already read."""
     from casacore.tables import table
     if not files:
         raise ValueError("no input files")
@@ -266,6 +325,9 @@ def read_raw_subband(files: Sequence[str], out_dir: Optional[str] = None, thread
         n1 = t.nrows()
         ncorr = t.getcell("DATA", 0).shape[1] if n1 else 4
     meta = subband_metadata_from_file(files[0])
+    for f in files[1:]:
+        if not np.array_equal(subband_metadata_from_file(f)["freqs"], meta["freqs"]):
+            raise ValueError(f"{f}: channel frequencies differ from {files[0]}")
     nchan = meta["freqs"].size
     nrow = n1 * len(files)
     if out_dir:
@@ -279,13 +341,13 @@ def read_raw_subband(files: Sequence[str], out_dir: Optional[str] = None, thread
     if threads > 1:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(min(threads, len(files))) as pool:
-            parts = list(pool.map(lambda k: _read_raw_file(files[k], vis[sl[k]], flag[sl[k]]), range(len(files))))
+            list(pool.map(lambda k: _read_raw_file(files[k], vis[sl[k]], flag[sl[k]]), range(len(files))))
     else:
-        parts = [_read_raw_file(f, vis[s], flag[s]) for f, s in zip(files, sl)]
-    out = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
-    for f in files[1:]:
-        if not np.array_equal(subband_metadata_from_file(f)["freqs"], meta["freqs"]):
-            raise ValueError(f"{f}: channel frequencies differ from {files[0]}")
+        for f, s_ in zip(files, sl):
+            _read_raw_file(f, vis[s_], flag[s_])
+    out = dict(small) if small is not None else read_raw_small(files)
+    if out["time"].size != nrow:
+        raise ValueError(f"{files[0]}...: {out['time'].size} rows in the small columns, {nrow} expected")
     out.update(data=vis, flag=flag, freqs=meta["freqs"], ref_freq=meta["ref_freq"], times=np.unique(out["time"]),
                phase_dir=read_phase_centre(files[0]))
     return out

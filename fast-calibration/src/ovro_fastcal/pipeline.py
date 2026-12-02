@@ -233,7 +233,6 @@ def prepare_subband_direct(args) -> Dict:
     prepare_subband.  The subband MS that later steps open for its subtables and the delay step's first
     integration is the first input file with its rows rotated (prepare.write_first_integration_ms),
     written in a thread while the flags are computed."""
-    from concurrent.futures import ThreadPoolExecutor
     files, out_ms, spw_id, ctx_obs, bad_ants, flagger = args
     opts = flagger["direct"]
     tim: Dict[str, float] = {}
@@ -247,42 +246,63 @@ def prepare_subband_direct(args) -> Dict:
 
     data_dir = out_ms.replace(".ms", "_data")
     cols = read_and_rephase(files, out_ms, data_dir, ctx_obs, opts, tim, lap)
-    with ThreadPoolExecutor(max_workers=1) as ms_writer:
-        ms_done = ms_writer.submit(prepare.write_first_integration_ms, files[0], out_ms, cols)
-        nflag, stats = _flag_arrays(cols, out_ms, data_dir, spw_id, bad_ants, flagger, lap)
-        ms_done.result()
+    solve = prepare.SolveInputWriter(cols, out_ms.replace(".ms", "_solve"))
+
+    def while_flagging():                # the subband MS and the flag-independent half of the solve inputs
+        prepare.write_first_integration_ms(files[0], out_ms, cols)
+        solve.write_data()
+
+    nflag, stats = _flag_arrays(cols, out_ms, data_dir, spw_id, bad_ants, flagger, lap, while_flagging)
     prepare.write_ms_flags(out_ms, cols["flag"], cols["flag_row"])
-    return _export_subband(files, out_ms, data_dir, cols, nflag, stats, tim, lap)
+    return _export_subband(files, out_ms, data_dir, cols, nflag, stats, tim, lap, solve)
 
 
 def read_and_rephase(files: Sequence[str], out_ms: str, data_dir: str, ctx_obs: Dict, opts: Dict,
                      tim: Optional[Dict[str, float]] = None, lap=None) -> Dict:
     """The direct preparation's input: the subband's input MSs read into `data_dir` (prepare.read_raw_subband)
     and rotated to the phase centre production's set_phase_center would give chgcentre (rephase).
-    opts: read_threads, uvw_engine ("chgcentre" or "measures"), rotate_threads."""
+
+    The small columns are read first; the phase centre and the new UVW (chgcentre -only-uvw, a subprocess)
+    are then computed in a thread while DATA and FLAG are read.  opts: read_threads, uvw_engine
+    ("chgcentre" or "measures"), rotate_threads."""
+    from concurrent.futures import ThreadPoolExecutor
     from . import rephase
     lap = lap or (lambda _name: None)
-    cols = prepare.read_raw_subband(files, data_dir, threads=opts.get("read_threads", 1))
-    lap("read")
-    cmd = production.chgcentre_command(ctx_obs, out_ms)
-    if cmd is not None:
-        _, _, ra_str, dec_str = cmd
+    engine = opts.get("uvw_engine", "chgcentre")
+    small = prepare.read_raw_small(files)
+
+    def uvw_job():
+        t0 = time.time()
+        cmd = production.chgcentre_command(ctx_obs, out_ms)
+        if cmd is None:
+            return None, None, time.time() - t0
         extra = {}
-        if opts.get("uvw_engine") == "measures":
+        if engine == "measures":
             extra = dict(telescope=prepare.read_telescope_name(files[0]),
                          antenna_xyz=prepare.read_antenna_positions(files[0]))
-        sub = rephase.rephase_columns(cols, ra_str, dec_str, files[0], engine=opts.get("uvw_engine", "chgcentre"),
-                                      chgcentre=cmd[0], work_ms=out_ms.replace(".ms", "_uvw.ms"),
-                                      threads=opts.get("rotate_threads", 1), **extra)
-        if tim is not None:
-            tim.update({f"rephase_{k}": round(v, 3) for k, v in sub.items()})
+        uvw = rephase.new_uvw(small, cmd[2], cmd[3], files[0], engine=engine, chgcentre=cmd[0],
+                              work_ms=out_ms.replace(".ms", "_uvw.ms"), **extra)
+        return cmd, uvw, time.time() - t0
+
+    with ThreadPoolExecutor(max_workers=1) as ex:
+        fut = ex.submit(uvw_job)
+        cols = prepare.read_raw_subband(files, data_dir, threads=opts.get("read_threads", 1), small=small)
+        lap("read")
+        cmd, uvw, t_uvw = fut.result()
+    t0 = time.time()
+    if cmd is not None:
+        rephase.apply_rephase(cols, uvw, cmd[2], cmd[3], threads=opts.get("rotate_threads", 1))
+    if tim is not None:
+        tim.update(rephase_uvw_thread=round(t_uvw, 3), rephase_rotate=round(time.time() - t0, 3))
     lap("rephase")
     return cols
 
 
-def _flag_arrays(cols: Dict, out_ms: str, data_dir: str, spw_id: int, bad_ants, flagger: Dict, lap) -> Tuple[int, Dict]:
+def _flag_arrays(cols: Dict, out_ms: str, data_dir: str, spw_id: int, bad_ants, flagger: Dict, lap,
+                 while_flagging=None) -> Tuple[int, Dict]:
     """Antenna flags and AOFlagger (Python bindings or GPU servers) on the arrays of one subband, saved as its
-    SubbandData directory; cols["flag"] holds the final flags afterwards.  Returns (antenna-flagged rows,
+    SubbandData directory; cols["flag"] holds the final flags afterwards.  `while_flagging` (a callable)
+    runs in a thread while AOFlagger works (it must not depend on the flags).  Returns (antenna-flagged rows,
     AOFlagger statistics)."""
     raw_prefix = flagversions.save_flags(cols["flag"], cols["flag_row"], out_ms.replace(".ms", "_flags_raw"))
     if isinstance(bad_ants, str):
@@ -296,6 +316,9 @@ def _flag_arrays(cols: Dict, out_ms: str, data_dir: str, spw_id: int, bad_ants, 
         for k in prepare.DIRECT_EXTRA_ARRAYS:
             np.save(os.path.join(data_dir, f"{k}.npy"), cols[k])
     lap("flag_ants")
+    from concurrent.futures import ThreadPoolExecutor
+    side_pool = ThreadPoolExecutor(max_workers=1) if while_flagging else None
+    side = side_pool.submit(while_flagging) if side_pool else None
     stats = None
     gpu_error = None
     if flagger.get("gpu_queue"):
@@ -320,14 +343,22 @@ def _flag_arrays(cols: Dict, out_ms: str, data_dir: str, spw_id: int, bad_ants, 
             stats["gpu_fallback"] = gpu_error
     cols["flag"] = np.load(os.path.join(data_dir, "flag.npy"))
     lap("aoflagger")
+    if side is not None:
+        side.result()
+        side_pool.shutdown()
+        lap("export_wait")
     return nflag, stats
 
 
 def _export_subband(files: Sequence[str], out_ms: str, data_dir: str, cols: Dict, nflag: int, stats: Dict,
-                    tim: Dict[str, float], lap) -> Dict:
-    """Flag backup before applycal and bandpass solve inputs of one prepared subband; its result record."""
+                    tim: Dict[str, float], lap, solve: Optional["prepare.SolveInputWriter"] = None) -> Dict:
+    """Flag backup before applycal and bandpass solve inputs of one prepared subband (completing `solve` if
+    its first pass ran during the flagging); its result record."""
     flagversions.save_flags(cols["flag"], cols["flag_row"], out_ms.replace(".ms", "_flags_preapply"))
-    solve_dir = prepare.write_solve_inputs(cols, out_ms.replace(".ms", "_solve"))
+    if solve is not None:
+        solve_dir = solve.finish(cols["flag"])
+    else:
+        solve_dir = prepare.write_solve_inputs(cols, out_ms.replace(".ms", "_solve"))
     lap("export")
     return {"ms": out_ms, "files": sorted(os.path.basename(f.rstrip("/")) for f in files),
             "solve_dir": solve_dir, "data_dir": data_dir, "freqs": cols["freqs"],

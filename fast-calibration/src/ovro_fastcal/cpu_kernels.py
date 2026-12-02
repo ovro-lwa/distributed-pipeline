@@ -104,6 +104,51 @@ def solve_layout(data, flag, weight, rows, vis_out, w_out, nok_cross_out, flagge
                         flagged_out[k] = False
 
 
+@numba.njit(cache=True, nogil=True)
+def solve_layout_data(data, weight, rows, vis_out, w_out):
+    """First pass of solve_layout, before the flags are known: vis_out = DATA (XX, YY) where the row weight is
+    positive, else 0, and w_out = WEIGHT, in the channel-major layout.  solve_layout_flags completes it."""
+    nchan = data.shape[1]
+    block = 64
+    for r0 in range(0, rows.size, block):
+        r1 = min(rows.size, r0 + block)
+        for c in range(nchan):
+            for k in range(r0, r1):
+                r = rows[k]
+                for h in range(2):
+                    w = weight[r, 3 * h]
+                    w_out[c, k, h] = w
+                    vis_out[c, k, h] = data[r, c, 3 * h] if w > 0 else np.complex64(0)
+
+
+@numba.njit(cache=True, nogil=True)
+def solve_layout_flags(flag, rows, vis_out, w_out, nok_cross_out, flagged_out):
+    """Second pass of solve_layout: zero vis_out and w_out where XX / YY are flagged and count the unflagged
+    XY / YX channels and fully flagged rows.  After solve_layout_data, the result equals solve_layout."""
+    nchan = flag.shape[1]
+    for k in range(rows.size):
+        r = rows[k]
+        n0 = 0
+        n1 = 0
+        any_ok = False
+        for c in range(nchan):
+            for h in range(2):
+                if flag[r, c, 3 * h]:
+                    w_out[c, k, h] = np.float32(0.0)
+                    vis_out[c, k, h] = np.complex64(0)
+                else:
+                    any_ok = True
+            if not flag[r, c, 1]:
+                n0 += 1
+                any_ok = True
+            if not flag[r, c, 2]:
+                n1 += 1
+                any_ok = True
+        nok_cross_out[k, 0] = n0
+        nok_cross_out[k, 1] = n1
+        flagged_out[k] = not any_ok
+
+
 @numba.njit(cache=True)
 def apply_bandpass(vis, flag, a1, a2, J, bad):
     """In place: vis[r, :, k] /= J[a1, :, p] conj(J[a2, :, q]) for k = (p, q) in XX XY YX YY, and flag

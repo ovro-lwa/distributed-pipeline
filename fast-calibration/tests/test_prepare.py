@@ -69,3 +69,20 @@ def test_build_subband_ms_matches_taql_concatenation(tmp_path):
     assert (a.getcol("FIELD_ID") == 0).all()
     a.close()
     b.close()
+
+
+def test_solve_input_writer_two_passes_equal_write_solve_inputs(tmp_path):
+    cols = _columns(np.random.default_rng(11))
+    cols["flag"][2] = True                               # a fully flagged row
+    cols["flag"][4, :, 1:3] = True                       # cross hands only
+    ref = prepare.load_solve_inputs(prepare.write_solve_inputs(cols, str(tmp_path / "ref")))
+    writer = prepare.SolveInputWriter(cols, str(tmp_path / "two"))
+    writer.write_data()                                  # before the flags are final ...
+    final = cols["flag"].copy()
+    final[1, 3] = True                                   # ... AOFlagger adds some
+    cols_final = dict(cols, flag=final)
+    ref = prepare.load_solve_inputs(prepare.write_solve_inputs(cols_final, str(tmp_path / "ref")))
+    two = prepare.load_solve_inputs(writer.finish(final))
+    for k in prepare.SOLVE_INPUT_ARRAYS:
+        np.testing.assert_array_equal(np.asarray(two[k]), np.asarray(ref[k]), err_msg=k)
+    np.testing.assert_array_equal(two["freqs"], ref["freqs"])

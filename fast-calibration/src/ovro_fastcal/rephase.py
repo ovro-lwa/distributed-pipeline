@@ -187,27 +187,39 @@ def uvw_with_measures(antenna_xyz: np.ndarray, telescope: str, antenna1: np.ndar
     return out
 
 
-def rephase_columns(cols: Dict[str, np.ndarray], ra_str: str, dec_str: str, template_ms: str, *,
-                    engine: str = "chgcentre", chgcentre: Optional[str] = None, work_ms: Optional[str] = None,
-                    telescope: str = "", antenna_xyz: Optional[np.ndarray] = None, threads: int = 1) -> Dict[str, float]:
-    """chgcentre on the columns of one subband, in place: new UVW, rotated DATA, new phase_dir.
-
-    cols: prepare.read_raw_subband output (data, uvw, antenna1, antenna2, time, freqs, ...).  Returns the
-    seconds spent on the UVW and on the rotation."""
-    import time as _time
+def new_uvw(cols: Dict[str, np.ndarray], ra_str: str, dec_str: str, template_ms: str, *, engine: str = "chgcentre",
+            chgcentre: Optional[str] = None, work_ms: Optional[str] = None, telescope: str = "",
+            antenna_xyz: Optional[np.ndarray] = None) -> np.ndarray:
+    """chgcentre's new UVW of the rows of `cols` (antenna1, antenna2, time, uvw) for the phase centre
+    (ra_str, dec_str): by the chgcentre binary on a metadata-only MS (engine "chgcentre") or by
+    python-casacore measures (engine "measures", needs telescope and antenna_xyz)."""
     if engine not in UVW_ENGINES:
         raise ValueError(f"unknown UVW engine {engine!r} (one of {UVW_ENGINES})")
-    t0 = _time.time()
-    ra, dec = parse_ra(ra_str), parse_dec(dec_str)
     if engine == "chgcentre":
         if not chgcentre or not work_ms:
             raise ValueError("the chgcentre UVW engine needs the chgcentre binary and a work MS path")
-        new_uvw = uvw_with_chgcentre(chgcentre, template_ms, cols["antenna1"], cols["antenna2"], cols["time"],
-                                     cols["uvw"], ra_str, dec_str, work_ms)
-    else:
-        new_uvw = uvw_with_measures(antenna_xyz, telescope, cols["antenna1"], cols["antenna2"], cols["time"], ra, dec)
+        return uvw_with_chgcentre(chgcentre, template_ms, cols["antenna1"], cols["antenna2"], cols["time"],
+                                  cols["uvw"], ra_str, dec_str, work_ms)
+    return uvw_with_measures(antenna_xyz, telescope, cols["antenna1"], cols["antenna2"], cols["time"],
+                             parse_ra(ra_str), parse_dec(dec_str))
+
+
+def apply_rephase(cols: Dict[str, np.ndarray], uvw: np.ndarray, ra_str: str, dec_str: str, threads: int = 1) -> None:
+    """In place: rotate cols["data"] from cols["uvw"] to `uvw` and set uvw and phase_dir as chgcentre leaves them."""
+    rotate(cols["data"], uvw, cols["uvw"], cols["freqs"], threads=threads)
+    cols["uvw"] = uvw
+    cols["phase_dir"] = np.array(field_direction(parse_ra(ra_str), parse_dec(dec_str)))
+
+
+def rephase_columns(cols: Dict[str, np.ndarray], ra_str: str, dec_str: str, template_ms: str, *,
+                    engine: str = "chgcentre", chgcentre: Optional[str] = None, work_ms: Optional[str] = None,
+                    telescope: str = "", antenna_xyz: Optional[np.ndarray] = None, threads: int = 1) -> Dict[str, float]:
+    """chgcentre on the columns of one subband, in place: new UVW (new_uvw), rotated DATA and new phase_dir
+    (apply_rephase).  cols: prepare.read_raw_subband output.  Returns the seconds of the two parts."""
+    import time as _time
+    t0 = _time.time()
+    uvw = new_uvw(cols, ra_str, dec_str, template_ms, engine=engine, chgcentre=chgcentre, work_ms=work_ms,
+                  telescope=telescope, antenna_xyz=antenna_xyz)
     t1 = _time.time()
-    rotate(cols["data"], new_uvw, cols["uvw"], cols["freqs"], threads=threads)
-    cols["uvw"] = new_uvw
-    cols["phase_dir"] = np.array(field_direction(ra, dec))
+    apply_rephase(cols, uvw, ra_str, dec_str, threads=threads)
     return {"uvw": t1 - t0, "rotate": _time.time() - t1}
