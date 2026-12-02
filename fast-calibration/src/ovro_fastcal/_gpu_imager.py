@@ -131,6 +131,19 @@ def plans(N: int, eps: float = NUFFT_EPS, pruned: bool = True) -> list:
     return _PLANS[key]
 
 
+# cuFFT plans kept per thread (CuPy's default is 16): a 512 x 512 product with WSClean's small inversion uses
+# ~30 FFT sizes per pass over its channels (each channel's coarse size, the padded size, rfft and irfft), so
+# with 16 every plan was rebuilt on every pass (~0.1 s for the padded 616 x 616 size)
+FFT_PLAN_CACHE_SIZE = 128
+
+
+def size_plan_cache() -> None:
+    """Let this thread's CuPy cuFFT plan cache hold FFT_PLAN_CACHE_SIZE plans (the same plans, made once)."""
+    cache = cp.fft.config.get_plan_cache()
+    if cache.get_size() < FFT_PLAN_CACHE_SIZE:
+        cache.set_size(FFT_PLAN_CACHE_SIZE)
+
+
 def release_plans(large: bool) -> None:
     """Drop the NUFFT plans and CuPy's cached cuFFT plans of the finished product; after a large image also
     the pruned-FFT buffers and kernel calibrations (kept after small images: the next small product
@@ -1033,6 +1046,7 @@ class ProductImager:
         """Channel images with their own fitted beams; MFS = weighted channel averages, MFS beam.  The beam
         fits (CPU) run in parallel threads.  stages: timing record when run in another thread."""
         st = stages or self.stages
+        size_plan_cache()
         N, scale = self.spec.size, self.spec.scale_deg
         live = [i for i, w in enumerate(c.sumw) if w > 0]
         jobs = [(c.psf[i], c.theo[i]) for i in live]
@@ -1202,6 +1216,7 @@ def run(req: ImagingRequest) -> Dict:
     t0 = time.perf_counter()
     st = Stages()
     with st("start-up: CUDA and cuFFT"):          # overlaps the preparation of the Stokes-I set
+        size_plan_cache()
         plans(64, NUFFT_EPS, req.nufft_pruned)
     with st("wait for the Stokes-I set"):
         wait_for(os.path.join(req.set_dir, "READY"), req.wait_seconds)
