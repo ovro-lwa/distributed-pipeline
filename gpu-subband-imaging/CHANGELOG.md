@@ -2,6 +2,31 @@
 
 Earlier versions (v1-v4): the "Versions" table in [README.md](README.md).
 
+## Unreleased: GPU AOFlagger (`feature/gsi-aoflag-gpu`, on `gsi-v5.1` d9097cf; TTCalX `feature/aoflag-gpu` on v0.5.0)
+
+`v3.aoflag: hour` (AOFlagger after peeling on the band-hour) on the GPU. Off by default (`v3.aoflag_engine: cpu`
+in code); [deploy/config-lst-v5.1-aoflag-gpu-template](deploy/config-lst-v5.1-aoflag-gpu-template) is the v5.1
+template plus `v3.aoflag_engine: gpu` and the kernel pin (`tests/test_deploy_aoflag_gpu_template.py`).
+
+| option | default | template | what it does |
+|---|---|---|---|
+| `v3.aoflag_engine` | `cpu` | `gpu` | pass 1 moves each peeled slot out of the ring (no copy) and fills a /dev/shm flag buffer (\|V\| of the 4 correlations + the OR of their flags, 17 B per sample) in background threads; the band's engine runs TTCalX `aoflag_gpu.flag_hour_amp` (bit-exact AOFlagger 3.2.1) on it; pass 2 ORs the mask into each slot as it is imaged. No flagging process, no slot round trip through disk. |
+| `v3.aoflag_gpu_module` | `""` | `""` | `""` = the imager environment's `ttcalx_imager.aoflag_gpu`; a path = that file |
+| `v3.aoflag_gpu_pin` | `""` | `cb50580775b5` | refuse other kernels (prefix of `source_sha256()` or of a clean TTCalX commit) |
+| `v3.aoflag_gpu_keep` | `auto` | `auto` | `shm`: slots moved to /dev/shm; `disk`: copied to `aoflag_dir`; `auto`: shm when it has room after the other gsi processes' reservations and `ram_reserve_gb` |
+| `v3.aoflag_gpu_fill_threads` | 2 | 2 | background buffer-fill threads (keep shm) |
+| `v3.aoflag_gpu_mem_gb` | 6 | 6 | the kernels' GPU work memory |
+
+- Same flags as the CPU flagger: 0 differing of 4,270,430,208 flags (all rows, all 4 correlations, with injected single-correlation flags and NaNs) on the 73 MHz LST 06h band-hour of 2026-12-02, CPU aoflag_hour vs pass 1 + engine op aoflag + pass 2; identical band-hour flag fractions in every CPU / GPU pair (73 MHz LST 06h and 09h, 55 MHz LST 03h).
+- Products (CPU vs GPU engine, same inputs): 73 MHz LST 06h (two pairs) and LST 09h: the same 781 files, the same snapshot sets, the same QA rejections; image differences equal to the CPU-vs-CPU rerun floor (inside the horizon: deep worst 0.04-0.09 rms, 10-min worst 2.05 rms on the same image in CPU vs CPU and CPU vs GPU).
+- Time per band-hour: 73 MHz LST 06h, two pairs on lwacalim05 (work_root and aoflag copies in /dev/shm): wall CPU 855 / 888 s, GPU 828 / 817 s (-48 s, -5.5 %); AOFlagger phase 43.9 / 42.8 s -> 6.7 / 6.8 s (4.0 s of flagging); pass-2 slot loads 31-33 s -> 10 s; pass-1 saves 37 s -> 7 s (background); 55 MHz LST 03h: AOFlagger phase 41-44 s (CPU), 17.6-18.3 s (first GPU kernels) -> 6.0 s. A cold kernel cache adds one 12-30 s compile (deploy/warm_cupy_cache.py prevents it).
+- Robustness: any GPU problem (no room, failed fill, kernels without `flag_hour_amp`, other strategy, pin
+  mismatch, engine error) logs `V3_AOFLAG_GPU ... -> the CPU flagger runs` with the reason, flags on the CPU
+  (same flags) and records `v3.aoflag.stats.gpu_fallback`; the kernels' provenance is in `provenance.json`
+  (`v3.aoflag.stats.kernels`). The buffer and kept slots are reserved in the node's RAM reservations
+  (`memory.reserve_extra`); `cleanup_stale` removes those of dead workers; `SlotRing.detach` leaves the ring
+  unchanged when /dev/shm is full.
+
 ## v5.1 (`release/gsi-v5.1`, 2026-11-25; on `gsi-v5` e3bf59a; TTCalX v0.5.0 unchanged)
 
 Per-batch overheads: Julia JIT, prep CPU, feed starvation of the first peel pass, the idle GPU during the hour

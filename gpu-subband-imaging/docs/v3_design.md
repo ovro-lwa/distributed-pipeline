@@ -507,3 +507,44 @@ needs `archive: iv` and `layout: lst` (and `snapshot_io: shm` without kept MSes)
 - **No per-snapshot MSes:** orca tools that need visibilities (hot baselines, AOFlagger post-concat) need `archive: full` + `export-ms`, or in-engine statistics.
 - **Batch granularity:** one batch is one band-hour (about 20–45 min). A late failure costs more. The local checkpoint and replay limit this.
 - **Two processes per node** must coordinate RAM through the reservation files. The `auto` policy assumes MemAvailable is honest; with swap full on a RAM-poor node, keep `ram_reserve_gb` ≥ 16.
+
+## 10. AOFlagger after peeling on the GPU (`v3.aoflag_engine: gpu`)
+
+`v3.aoflag: hour` flags the whole band-hour after peeling (time x frequency per cross baseline, strategy
+`cal.aoflagger_strategy`). With `aoflag_engine: cpu` (default) pass 1 copies every peeled slot to `aoflag_dir`, a
+separate process runs AOFlagger's Python bindings on the copies (`v3/aoflag_hour.py`, `aoflag_procs` processes),
+and pass 2 loads the flagged copies back for imaging. With `aoflag_engine: gpu` (`v3/aoflag_gpu_path.py`):
+
+```
+pass 1 (worker)  peel -> ring slot --rename--> /dev/shm/gsi_aof_<pid>_<band>_b<batch>/slots/<k>.slot   (no copy)
+                                     \--fill (background threads)--> amp.f32 (t, row, chan, 4) |V| float32
+                                                                      mask.u8 (t, row, chan) OR of the 4 flags
+flagging (engine) op aoflag: blocks of 2048 baselines gathered into pinned memory (4 threads), H2D on a side
+                 stream, TTCalX ttcalx_imager.aoflag_gpu.flag_hour_amp (bit-exact AOFlagger 3.2.1) in place;
+                 cross baselines with a full initial mask are not run; mask.u8 becomes the final mask
+pass 2 (worker)  each kept slot: mask[t] OR-ed into the 4 correlations of its cross rows -> engine image_slot
+```
+
+- **Exactness.** |V| is computed as the kernels compute it from complex data (`sqrtf(re*re + im*im)`, float32,
+  no fused multiply-add), and the strategy only reads |V| of each correlation and the OR of the 4 flags, so the
+  mask is the one AOFlagger ORs into every correlation. Autocorrelation rows are in the buffer (contiguous fills)
+  but never flagged. Checked: 0 differing flags on real band-hours (all rows, all correlations).
+- **Buffer.** 17 bytes per sample, all rows: ~18 GB for a 358-snapshot band-hour at 48 channels. With the slots
+  kept in /dev/shm (`aoflag_gpu_keep: auto` when it has room, or `shm`) the fill runs in `aoflag_gpu_fill_threads`
+  background threads from the moved slot file, off the peel loop, and is waited for once before the flagging
+  (`phase=aoflag_fill_wait`); with copies on disk (`disk`, or `auto` without room) the fill reads the ring slot
+  in the saver thread before the copy.
+- **Memory.** The buffer and the kept slots (~40 GB per band-hour at 48 channels) are registered as the
+  `aoflag_gpu` extra of the batch's RAM reservation (`memory.reserve_extra`); the room check subtracts what the
+  other gsi processes of the node reserved and `ram_reserve_gb`. `slots.cleanup_stale` removes the
+  `gsi_aof_<pid>_...` directory of a worker that died. Moving a slot out of the ring allocates the replacement
+  first (`SlotRing.detach`): a full /dev/shm aborts the batch with the ring unchanged.
+- **Kernels.** `aoflag_gpu_module: ""` imports `ttcalx_imager.aoflag_gpu` in the engine (the imager environment's
+  TTCalX); a path loads that file instead. `aoflag_gpu_pin` (a prefix of `aoflag_gpu.source_sha256()` or of a
+  clean TTCalX commit) refuses other kernels. The kernels' `provenance()` (module, version, source hash, commit)
+  goes into the band-hour's `provenance.json` (`v3.aoflag.stats.kernels`).
+- **Fallback.** No room for the buffer, a failed fill, no `flag_hour_amp`, another strategy, a pin mismatch or any
+  engine error: the worker logs `V3_AOFLAG_GPU ... -> the CPU flagger runs ...` with the reason, runs the CPU
+  flagger on the kept slots (same flags) and records the reason as `v3.aoflag.stats.gpu_fallback`.
+
+Measured (2026-12-02, lwacalim05, RTX A4000): 73 MHz LST 06h, two CPU / GPU pairs: AOFlagger phase 43.9 / 42.8 s -> 6.7 / 6.8 s, wall 855 / 888 s -> 828 / 817 s; buffer fill 0.08 s per snapshot in the background, waited for 0.08-0.12 s; flags 0 differing of 4.27e9; products at the CPU rerun floor (CHANGELOG).

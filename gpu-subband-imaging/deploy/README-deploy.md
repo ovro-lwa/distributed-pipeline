@@ -244,3 +244,21 @@ Rollback to v5: stop the v5.1 loop (`screen -S daily_v5_1 -X quit`, `pgrep -af d
 zest servers exit by themselves after 30 min idle (or `pkill -u pipeline -f 'gpu_subband_imaging[.]v3[.]zest_server'`
 on each GPU node; v5 does not use them). A night v5.1 stopped in the middle is redone on v5 with
 `G=/opt/devel/pipeline/gsi-v5 night_guarded.sh <date>` under v5's own run label.
+
+## GPU AOFlagger (`config-lst-v5.1-aoflag-gpu-template`)
+
+The v5.1 template plus `v3.aoflag_engine: gpu` and `v3.aoflag_gpu_pin` (the TTCalX kernels' source hash
+prefix). The engine imports `ttcalx_imager.aoflag_gpu` from the imager venv, so the venv's TTCalX must be
+`feature/aoflag-gpu` (v0.5.0 plus the GPU AOFlagger; the rest of TTCalX is v0.5.0 unchanged). Check before the
+first night, with the venv's Python:
+
+```
+python -c "from ttcalx_imager import aoflag_gpu as a; p = a.provenance(); print(p['source_sha256'][:12], p['git_commit'])"
+```
+
+The hash must start with the template's pin. With an older TTCalX, or another hash, every band-hour logs
+`V3_AOFLAG_GPU ... -> the CPU flagger runs ...` and flags on the CPU (same flags, the v5.1 time). Rollback:
+the v5.1 template (`aoflag_engine` defaults to `cpu`). The flag buffer and kept slots use ~60 GB of /dev/shm per
+band-hour at 48 channels while a band-hour is flagged; `auto` falls back to copies on `aoflag_dir` when
+/dev/shm has no room.
+
