@@ -459,6 +459,26 @@ def apply_subband(args) -> Dict:
 
 # ---------------------------------------------------------------- driver
 
+class RecordBuffer(logging.Handler):
+    """Keeps the log records of a step that runs before the production log file exists."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.INFO)
+        self.records: List[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+def write_to_production_log(records: Sequence[logging.LogRecord]) -> None:
+    """Write earlier records to the production log file only (the console already showed them)."""
+    for h in logging.getLogger("OVRO_Pipeline").handlers:
+        if isinstance(h, logging.FileHandler):
+            for r in records:
+                if r.levelno >= h.level:
+                    h.handle(r)
+
+
 def _share_production_log_handlers() -> None:
     """Send this package's log records to the production pipeline log (QA/pipeline_<id>.log) and console."""
     pkg = logging.getLogger("ovro_fastcal")
@@ -612,7 +632,15 @@ def prepare_on_arrival(opts: Options, scratch: str, pool) -> Dict:
             staged = [os.path.join(opts.input_dir, arrival.staged_name(f)) for f in files]
             state["obs"] = utils.analyze_observation_metadata(staged)
             state["ctx"] = {"obs_info": state["obs"]}
-            state["bad"] = resolve_bad_antennas(state["ctx"], opts)
+            # the production log file does not exist yet: keep the lookup's records for it (run())
+            pkg = logging.getLogger("ovro_fastcal")
+            buf = RecordBuffer()
+            pkg.addHandler(buf)
+            try:
+                state["bad"] = resolve_bad_antennas(state["ctx"], opts)
+            finally:
+                pkg.removeHandler(buf)
+            state["bad_log"] = buf.records
             state["t_flagdata"] = time.time()
             log.info("Arrival: provisional midpoint %s from %d MHz; bad antennas (%d): %s",
                      state["obs"]["obs_mid_time"].isot, band, len(state["bad"]), state["bad"])
@@ -630,7 +658,7 @@ def prepare_on_arrival(opts: Options, scratch: str, pool) -> Dict:
     if not results:
         raise RuntimeError("Arrival mode: no subband became ready")
     return {"subbands": results, "obs": state["obs"], "bad": state["bad"], "t_flagdata": state["t_flagdata"],
-            "bad_source": state["ctx"].get("bad_antennas_source"),
+            "bad_source": state["ctx"].get("bad_antennas_source"), "bad_log": state.get("bad_log", []),
             "timeline": {"start": t_start, "ready": {b: watcher.ready_at[b] for b in ready},
                          "all_ready": t_all_ready, "prepared": {b: r["prepared_at"] for b, r in results.items()},
                          "all_prepared": time.time()}}
@@ -702,6 +730,7 @@ def run(opts: Options) -> Dict:
                 raise RuntimeError(f"{scratch} was prepared from other input files than {opts.input_dir}")
             log.info("Preparation reused from %s", scratch)
         elif pre is not None:
+            write_to_production_log(pre["bad_log"])
             bad, t_flagdata = pre["bad"], pre["t_flagdata"]
             ctx["bad_antennas_source"] = pre["bad_source"]
             ctx["bad_antennas"] = bad

@@ -66,3 +66,28 @@ def test_scratch_cleaner(tmp_path):
     on.remove([str(d) for d in dirs] + [None])
     on.close()
     assert not any(d.exists() for d in dirs)
+
+
+def test_records_before_the_log_file_reach_it(tmp_path):
+    import logging
+
+    from ovro_fastcal import pipeline
+    pkg = logging.getLogger("ovro_fastcal")
+    buf = pipeline.RecordBuffer()
+    pkg.addHandler(buf)
+    try:
+        logging.getLogger("ovro_fastcal.pipeline").warning("ERROR: anthealth.get_badants failed")
+    finally:
+        pkg.removeHandler(buf)
+    prod = logging.getLogger("OVRO_Pipeline")
+    fh = logging.FileHandler(tmp_path / "pipeline.log")
+    console = logging.StreamHandler()
+    prod.addHandler(fh)
+    prod.addHandler(console)
+    try:
+        pipeline.write_to_production_log(buf.records)
+    finally:
+        prod.removeHandler(fh)
+        prod.removeHandler(console)
+        fh.close()
+    assert "ERROR: anthealth.get_badants failed" in (tmp_path / "pipeline.log").read_text()
