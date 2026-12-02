@@ -19,6 +19,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--bad-antennas", default=None,
                     help="comma-separated antenna indices to flag instead of the MNC lookup (reproducible reruns)")
     ap.add_argument("--skip_mnc_flagging", action="store_true", help="no antenna-health flagging")
+    ap.add_argument("--badants-python", default=None,
+                    help="comma-separated interpreters for the MNC bad-antenna helper, tried in order")
     ap.add_argument("--single_source", default=None, help="restrict the sky model to one source")
     ap.add_argument("--aoflagger-threads", type=int, default=2)
     ap.add_argument("--keep-scratch", action="store_true", help="keep subband MSs and arrays")
@@ -59,16 +61,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         imaging_overrides["extra_env"] = {"CASARCFILES": a.casarc}
     if a.gpu_python:
         imaging_overrides["gpu_python"] = a.gpu_python
-    solver_opts = {"solver": a.solver, "gpu_device": a.gpu_device, "gpu_mode": a.gpu_mode, "gpu_workers": a.gpu_workers}
+    run_opts = {"solver": a.solver, "gpu_device": a.gpu_device, "gpu_mode": a.gpu_mode, "gpu_workers": a.gpu_workers}
+    if a.badants_python:
+        run_opts["badants_pythons"] = tuple(p for p in a.badants_python.split(",") if p.strip())
     if a.gpu_python:
-        solver_opts["gpu_python"] = a.gpu_python
+        run_opts["gpu_python"] = a.gpu_python
     opts = pipeline.Options(input_dir=os.path.abspath(a.data_folder), output_base=os.path.abspath(a.output_dir),
                             scratch_dir=a.scratch_dir, nproc=a.nproc, bad_antennas=bad,
                             skip_mnc_flagging=a.skip_mnc_flagging, single_source=a.single_source,
                             aoflagger_threads=a.aoflagger_threads, keep_scratch=a.keep_scratch,
                             skip_delay=a.skip_delay_calibration, skip_imaging=a.skip_imaging, skip_qa=a.skip_qa,
                             no_move_results=a.no_move_results, skip_cleanup=a.skip_cleanup,
-                            qa_workers=a.qa_workers, write_calibrated_ms=a.write_calibrated_ms, imaging_overrides=imaging_overrides, **solver_opts)
+                            qa_workers=a.qa_workers, write_calibrated_ms=a.write_calibrated_ms, imaging_overrides=imaging_overrides, **run_opts)
     ctx = pipeline.run(opts)
     return 0 if ctx.get("success") else 1
 

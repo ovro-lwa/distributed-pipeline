@@ -44,6 +44,8 @@ class Options:
     scratch_dir: str
     nproc: int = 15
     bad_antennas: Optional[List[int]] = None      # None: production MNC lookup
+    badants_pythons: Sequence[str] = ("/opt/devel/pipeline/envs/deployment/bin/python",
+                                      "/opt/devel/pipeline/envs/development/bin/python")
     skip_mnc_flagging: bool = False
     single_source: Optional[str] = None
     aoflagger_threads: int = 2
@@ -108,9 +110,18 @@ def resolve_bad_antennas(ctx: Dict, opts: Options) -> List[int]:
     if opts.skip_mnc_flagging:
         return []
     cfg = production.module("pipeline_config")
-    dp = production.module("data_preparation")
-    return flagging.combine_bad_antennas(dp.identify_bad_antennas_mnc(ctx), cfg.ADDITIONAL_BAD_ANTENNAS,
-                                         cfg.FALLBACK_BAD_ANTENNAS)
+    helper = cfg.get_mnc_helper_path(str(production.VENDOR_DIR))
+    mjd = ctx["obs_info"]["obs_mid_time"].mjd
+    mnc, source, failures = flagging.mnc_bad_antennas(helper, mjd, opts.badants_pythons,
+                                                      os.path.join(opts.scratch_dir, "badants_home"))
+    if mnc is None:
+        log.warning("Bad-antenna lookup failed with every interpreter %s; falling back to "
+                    "ADDITIONAL_BAD_ANTENNAS as production does.\n%s", list(opts.badants_pythons), failures)
+    else:
+        log.info("Bad-antenna lookup (MNC anthealth at MJD %.6f) answered by %s: %d antennas %s",
+                 mjd, source, len(mnc), mnc)
+    ctx["bad_antennas_source"] = source or "fallback"
+    return flagging.combine_bad_antennas(mnc, cfg.ADDITIONAL_BAD_ANTENNAS, cfg.FALLBACK_BAD_ANTENNAS)
 
 
 # ---------------------------------------------------------------- step 2: sky model
@@ -345,7 +356,7 @@ def run(opts: Options) -> Dict:
     _share_production_log_handlers()
     ok = True
     plotter = None
-    fv_thread = None
+    fv_future = None
     scratch = os.path.join(opts.scratch_dir, os.path.basename(ctx["working_dir"]))
     try:
         ctx["antenna_mapping"] = utils.load_antenna_mapping()
@@ -403,9 +414,8 @@ def run(opts: Options) -> Dict:
             p.map(apply_subband, jobs)
         ctx["calibrated_data"] = cal_data
         tim["3c_applycal"] = time.time() - t0
-        fv_thread = threading.Thread(target=write_flag_versions, name="flagversions",
-                                     args=(ctx, groups, ms_list, t_flagdata, time.time()), daemon=True)
-        fv_thread.start()
+        fv_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="flagversions")
+        fv_future = fv_pool.submit(write_flag_versions, ctx, groups, ms_list, t_flagdata, time.time())
 
         # delay (CPU, MS reads) and imaging (GPU subprocesses) are independent: run them concurrently;
         # QA of each image starts as soon as the imager has written it
@@ -440,9 +450,10 @@ def run(opts: Options) -> Dict:
             tw = time.time()
             plotter.wait()
             tim["3d_bandpass_plots_wait"] = time.time() - tw
-        if fv_thread is not None:
+        if fv_future is not None:
             tw = time.time()
-            fv_thread.join()
+            fv_future.result()                       # re-raises a failure of the writer
+            fv_pool.shutdown()
             tim["3e_flagversions_wait"] = time.time() - tw
         json.dump({"timings": tim, "bad_antennas": bad, "model_sources": ctx.get("model_sources"),
                    "subbands": {os.path.basename(s["ms"]): s["timings"] for s in subbands},

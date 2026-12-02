@@ -57,8 +57,8 @@ def write_flag_version(flagversions_dir: str, name: str, files_by_subband: Dict[
     for k, (sb, i) in enumerate(order):
         a = arrays[sb]
         sl = slice(i * rows_per_file, (i + 1) * rows_per_file)
-        t.putcol("FLAG", np.ascontiguousarray(a["flag"][sl]), startrow=k * rows_per_file)
-        t.putcol("FLAG_ROW", np.ascontiguousarray(a["flag_row"][sl]), startrow=k * rows_per_file)
+        t.putcol("FLAG", np.ascontiguousarray(a["flag"][sl]), startrow=k * rows_per_file, nrow=rows_per_file)
+        t.putcol("FLAG_ROW", np.ascontiguousarray(a["flag_row"][sl]), startrow=k * rows_per_file, nrow=rows_per_file)
     t.close()
     return path
 
