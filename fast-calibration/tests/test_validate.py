@@ -317,6 +317,13 @@ def test_validate_end_to_end(tmp_path: Path) -> None:
     assert {"B.amp_bias", "B.flagged.amp_bias", "QA.inventory", "QA.image_flux"} <= set(report["failed"])
     assert (tmp_path / "plots" / "B_z_hist.png").is_file()
 
+    report = v.validate(ref, bad, run_casa=False, only=["K", "QA"], plots=tmp_path / "plots_only")
+    names = {c["name"] for c in report["criteria"]}
+    assert "B" not in report and "inventory" not in report and not any(n.startswith("B") for n in names)
+    assert "QA.image_flux" in report["failed"]
+    with pytest.raises(ValueError):
+        v.validate(ref, bad, run_casa=False, only=["X"])
+
 
 def test_gsi_loader_check(tmp_path: Path) -> None:
     pytest.importorskip("casacore.tables")

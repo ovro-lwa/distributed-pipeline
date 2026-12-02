@@ -8,8 +8,9 @@ the ends), so flagged solution channels do not flag data; data are flagged only 
 polarisation has no unflagged solution at all.  Checked against CASA applycal on 2026-12-02 data:
 identical flags, |dV|/|V| median 1e-7 (float32).
 The preparation step leaves each subband's flagged, uncalibrated visibilities as a SubbandData
-directory (data.py) on the RAM disk; apply_to_subband_data calibrates it in place (memory-mapped), so the imager reads calibrated data without another pass over the MS.  Optionally a
-calibrated copy of the subband MS is written as well.  The applycal flags are added to FLAG of the
+directory (data.py) on the RAM disk; apply_to_subband_data calibrates it in place (memory-mapped),
+so the imager reads calibrated data without another pass over the MS.  Optionally a calibrated copy
+of the subband MS is written as well.  The applycal flags are added to FLAG of the
 subband MS (the delay step reads them there, as production's gaincal does after applycal).
 `calibrate` (numpy) defines the operation; cpu_kernels.apply_bandpass does the same in one pass.
 """

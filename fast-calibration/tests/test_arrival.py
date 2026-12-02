@@ -139,3 +139,9 @@ def test_file_mtimes(tmp_path):
     _write_tar(p)
     os.utime(p, (1000.0, 1234.0))
     assert arrival.file_mtimes({55: [p]}) == {55: [1234.0]}
+
+
+def test_staged_name():
+    from ovro_fastcal.arrival import staged_name
+    assert staged_name("/x/20261202_020908_18MHz.ms.tar") == "20261202_020908_18MHz.ms"
+    assert staged_name("/x/20261202_020908_18MHz.ms/") == "20261202_020908_18MHz.ms"

@@ -1021,15 +1021,26 @@ def _compare_table_pair(label: str, ref_path: Path, cand_path: Path, delay: bool
     return out
 
 
+SECTIONS = ("B", "B.flagged", "K", "QA", "inventory")
+
+
 def validate(ref_dir: Path, cand_dir: Path, run_casa: bool = True,
-             gsi_src: Optional[Path] = None, plots: Optional[Path] = None) -> Dict[str, Any]:
-    """Run every comparison and return the report (JSON-serialisable after `to_jsonable`)."""
+             gsi_src: Optional[Path] = None, plots: Optional[Path] = None,
+             only: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+    """Run the comparisons (all, or the SECTIONS in `only`) and return the report (JSON-serialisable
+    after `to_jsonable`)."""
+    wanted = set(SECTIONS if not only else only)
+    unknown = wanted - set(SECTIONS)
+    if unknown:
+        raise ValueError(f"unknown sections {sorted(unknown)}; choose from {SECTIONS}")
     ref, cand = resolve_result_dir(ref_dir), resolve_result_dir(cand_dir)
     log.info("Reference %s, candidate %s", ref.root, cand.root)
     report: Dict[str, Any] = {"reference": str(ref.root), "candidate": str(cand.root), "criteria": []}
     fastcal = _import_gsi_fastcal(gsi_src)
     for label, rp, cp in (("B", ref.bandpass, cand.bandpass), ("B.flagged", ref.bandpass_flagged,
                                                                    cand.bandpass_flagged)):
+        if label not in wanted:
+            continue
         cmp = _compare_table_pair(label, rp, cp, delay=False)
         if cmp is None:
             continue
@@ -1043,18 +1054,20 @@ def validate(ref_dir: Path, cand_dir: Path, run_casa: bool = True,
                 cmp["gsi_loader"] = check_gsi_loader(fastcal, cmp["_cand"])
         report[label] = cmp
         report["criteria"] += bandpass_criteria(label, cmp)
-    kcmp = _compare_table_pair("K", ref.delay, cand.delay, delay=True)
+    kcmp = _compare_table_pair("K", ref.delay, cand.delay, delay=True) if "K" in wanted else None
     if kcmp is not None:
         report["K"] = kcmp
         report["criteria"] += delay_criteria(kcmp)
-    report["QA"] = compare_qa(ref, cand)
-    report["criteria"] += qa_criteria(report["QA"])
-    inv = tree_inventory(ref, cand)
-    report["inventory"] = inv
-    report["criteria"].append(_criterion("inventory.tree", not inv["missing"] and not inv["extra"],
-                                         len(inv["missing"]) + len(inv["extra"]), "identical file list",
-                                         f"{inv['n_ref']} ref / {inv['n_cand']} cand files; missing e.g. "
-                                         f"{inv['missing'][:3]}; extra e.g. {inv['extra'][:3]}"))
+    if "QA" in wanted:
+        report["QA"] = compare_qa(ref, cand)
+        report["criteria"] += qa_criteria(report["QA"])
+    if "inventory" in wanted:
+        inv = tree_inventory(ref, cand)
+        report["inventory"] = inv
+        report["criteria"].append(_criterion("inventory.tree", not inv["missing"] and not inv["extra"],
+                                             len(inv["missing"]) + len(inv["extra"]), "identical file list",
+                                             f"{inv['n_ref']} ref / {inv['n_cand']} cand files; missing e.g. "
+                                             f"{inv['missing'][:3]}; extra e.g. {inv['extra'][:3]}"))
     failed = [c["name"] for c in report["criteria"] if c["passed"] is False]
     report["verdict"] = "FAIL" if failed else "PASS"
     report["failed"] = failed
@@ -1123,9 +1136,10 @@ def format_report(report: Dict[str, Any]) -> str:
         lines += ["", f"K: {k['n_compared']} delays; |dtau| median {_fmt(k['abs_diff_ns']['median'])} ns, "
                   f"p99 {_fmt(k['abs_diff_ns']['p99'])} ns; z p99 {_fmt(k['z']['p99'])}; common offset max "
                   f"{_fmt(k['common_offset_ns']['max_abs'])} ns"]
-    inv = report["QA"]["inventory"]
-    lines += ["", f"QA: {inv['n_ref']} reference files, {inv['n_cand']} candidate files, "
-              f"{len(inv['missing'])} missing, {len(inv['extra'])} extra"]
+    if "QA" in report:
+        inv = report["QA"]["inventory"]
+        lines += ["", f"QA: {inv['n_ref']} reference files, {inv['n_cand']} candidate files, "
+                  f"{len(inv['missing'])} missing, {len(inv['extra'])} extra"]
     return "\n".join(lines)
 
 
@@ -1184,7 +1198,8 @@ def make_plots(report: Dict[str, Any], outdir: Path) -> None:
         ax.set(xlabel="antenna index", ylabel="median dtau (ns)", title="K: candidate - reference")
         fig.savefig(outdir / "K_delay_diff.png", dpi=120, bbox_inches="tight")
         plt.close(fig)
-    rows = [(n, s, r) for n, img in report["QA"]["images"].items() for s, r in img.get("sources", {}).items()
+    rows = [(n, s, r) for n, img in report.get("QA", {}).get("images", {}).items()
+            for s, r in img.get("sources", {}).items()
             if "peak_ratio" in r]
     if rows:
         fig, ax = plt.subplots(figsize=(9, 4))
@@ -1212,6 +1227,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--json", type=Path, help="write the full report as JSON")
     parser.add_argument("--plots", type=Path, help="write diagnostic PNGs to this directory")
     parser.add_argument("--no-casa", action="store_true", help="skip the CASA applycal probe")
+    parser.add_argument("--only", default=None,
+                        help=f"comma-separated sections to compare (default all): {','.join(SECTIONS)}")
     parser.add_argument("--gsi-src", type=Path, default=_default_gsi_src(),
                         help="gpu-subband-imaging src/ directory for the fastcal loader check")
     parser.add_argument("-v", "--verbose", action="store_true")
@@ -1219,7 +1236,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     report = validate(args.reference, args.candidate, run_casa=not args.no_casa,
-                      gsi_src=args.gsi_src, plots=args.plots)
+                      gsi_src=args.gsi_src, plots=args.plots,
+                      only=[x.strip() for x in args.only.split(",") if x.strip()] if args.only else None)
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps(to_jsonable(report), indent=1))

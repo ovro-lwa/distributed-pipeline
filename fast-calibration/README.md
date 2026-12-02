@@ -61,6 +61,10 @@ instead (same flags, ~40 s slower).  `--aoflagger-threads` (default 2) is the nu
 `--cpus` and moves the delay step, QA and plot workers to the rest (measured: no gain on
 lwacalim01, so off by default).
 
+Rerun everything after the preparation (e.g. after a solver or QA change) from a `--keep-scratch`
+run: `--from-stage solve --resume-scratch <scratch-dir>/<stamp>` (the subband data are restored to
+their state before applycal; the scratch directory is kept).
+
 `--solver cpu` runs the CASA-replica solver with numba on the CPU (about 10 min); `--gpu-mode
 converged` minimises chi2 to convergence instead of following CASA's iteration scheme (differs from
 CASA by up to a few sigma on some solutions; not the default).
@@ -95,25 +99,48 @@ on a small real-data subset with the production CASA steps on the same subset.
 directory with a CASA reference (production layout) and prints PASS/FAIL per criterion (thresholds at
 the top of `validate.py`).
 
-2026-12-02, main input (02:09 UTC, LST 23h), production result vs fast result (same input files and
-bad-antenna list):
+2026-12-02 production results vs fast results (same input files; bad antennas as production:
+MNC lookup failed, ADDITIONAL list):
 
-| table | gain z p99 | z > 3 | block z p99 | amp bias | flag disagreement | SNR bias |
-|---|---|---|---|---|---|---|
-| .B | 0.047 | 1.3e-4 | 0.47 | -3e-9 | 1.8e-4 | -0.04 % |
-| .B.flagged | 0.0057 | 2.7e-5 | 0.16 | -3e-9 | 1.2e-4 | -0.04 % |
+| input | table | gain z p99 | z > 3 | block z p99 | amp bias | flag disagreement | SNR bias |
+|---|---|---|---|---|---|---|---|
+| main 02:09 UTC | .B | 0.047 | 1.3e-4 | 0.47 | -8e-9 | 1.8e-4 | -0.04 % |
+| main 02:09 UTC | .B.flagged | 0.0057 | 2.7e-5 | 0.16 | -7e-9 | 1.2e-4 | -0.04 % |
+| backup 03:09 UTC | .B | 0.0036 | 1.3e-5 | 0.063 | -2e-8 | 9.8e-5 | -0.5 % |
+| backup 03:09 UTC | .B.flagged | 0.0012 | 0 | 0.025 | -2e-8 | 8.4e-6 | -0.5 % |
 
-The per-subband AOFlagger flags equal production's full-band flags (checked against the production
-flag version in the channels where the gains differ most).  The largest per-channel differences
-(median amplitude ratio 0.96-1.02, common phase up to 8.8 deg) occur in 3 of 2880 channels (21.06,
-21.92 and 27.16 MHz, the last channel of its subband where the solve starts from CASA's initial
-guess), with identical data flags and the refant unflagged in both tables: low-SNR channels in which
-CASA's unconverged 6-7 step iteration amplifies single-precision rounding differences.
+All other criteria pass for both inputs: no antenna-polarisation flagged in one table only, CASA
+applycal of the fast tables, K delays (|dtau| p99 0.0017 ns, identical flags), QA image geometry,
+Cyg A / Cas A fluxes within 2 % or 1 sigma (48 image measurements, 240 CSV rows), and the result
+tree (723 files, same names).  The post-AOFlagger flag version (flags.applycal_1, every visibility
+of the concatenated MS) is bitwise identical to production's.  QA.image_noise fails: the Cas A /
+Cyg A scintillation snapshot images differ in rms by up to 15 % (main) / 10 % (backup), GPU imager
+vs WSClean, under investigation in `imaging`; the full-sky images agree within 0.7-1.7 %.
 
-K delays: |dtau| p99 0.0017 ns, identical flags.  QA: identical image geometry, Cyg A / Cas A fluxes
-within 2 % or 1 sigma in all 48 image measurements and 240 CSV rows, full-sky image noise within
-0.7-1.7 %.  The Cas A scintillation snapshot images differ in rms by up to 15 % (GPU imager vs WSClean,
-under investigation in `imaging`).
+The largest per-channel gain differences (main: median amplitude ratio 0.96-1.02, common phase up to
+8.8 deg) occur in 3 of 2880 channels (21.06, 21.92 and 27.16 MHz, the last channel of its subband
+where the solve starts from CASA's initial guess), with identical data flags and the refant
+unflagged in both tables: low-SNR channels in which CASA's unconverged 6-7 step iteration amplifies
+single-precision rounding differences.
 
-Wall time for the same night (production 178 min): about 7.5 min on one node with two A4000 GPUs
-(prep 2 min, bandpass 1.3 min, applycal 0.6 min, imaging 2 min, QA 0.6 min).
+With the live MNC list (57 antennas, `deployment` env), the production CASA code run per subband
+on 41, 55 and 73 MHz agrees with the fast tables on those SPWs: .B z p99 0.0009, flag disagreement
+4e-5; .B.flagged (production flagging of the fast .B with the three CASA SPWs substituted) z p99
+0.0010; all criteria pass.
+
+Wall time (main input, lwacalim01, 2 x A4000, cores 0-23; production 178 min):
+
+| step | s |
+|---|---|
+| 1 preparation (TaQL build 14, chgcentre 5, read 6, AOFlagger 59, export 5 per subband; 15 in parallel) | 95 |
+| 2 sky model | 0.4 |
+| 3 bandpass solve (GPU, CASA iteration scheme) / table / .B.flagged / applycal | 13 / 0.1 / 3 / 3 |
+| 4 delay (concurrent with imaging) | 20 |
+| 5 imaging (Stokes-I set 15, GPU imager ~105) | 123 |
+| 6 QA after imaging | 8 |
+| total (incl. start-up and bad-antenna lookup) | 251 (4:11) |
+
+With `--watch` (replay of the 2026-12-02 archive arrival: every file final 94 s after t0) the
+results are complete 356 s after t0; production starts staging at t0 + 749 s.
+
+`validate --only B,B.flagged,K,QA,inventory` restricts the comparison to some sections.

@@ -30,8 +30,9 @@ PDFUNITE = os.environ.get("PDFUNITE_BIN", "pdfunite")
 ANTENNAS_PER_TASK = 8
 
 
-def _init_worker(cpus: Optional[Sequence[int]]) -> None:
-    """Pool initializer: single-threaded numerics, CPU pinning, quiet production logger.
+def _init_worker(cpus: Optional[Sequence[int]], iers_a: Optional[str] = None, nice: int = 0) -> None:
+    """Pool initializer: single-threaded numerics, CPU pinning, `nice` added to the priority, astropy
+    offline (the parent's IERS-A file, offline.use_offline_astropy), quiet production logger.
 
     The production messages of these functions are logged once by the parent instead.
     """
@@ -39,7 +40,10 @@ def _init_worker(cpus: Optional[Sequence[int]]) -> None:
         os.environ[var] = "1"
     if cpus:
         os.sched_setaffinity(0, set(cpus))
-    from . import production
+    if nice:
+        os.nice(nice)
+    from . import offline, production
+    offline.use_offline_astropy(iers_a)
     production.module("bandpass_calibration").logger.setLevel(logging.ERROR)
 
 
@@ -82,13 +86,16 @@ class BandpassPlots:
     """
 
     def __init__(self, bp_path: str, flagged_path: str, context: Dict, n_workers: int = 24,
-                 cpus: Optional[Sequence[int]] = None) -> None:
+                 cpus: Optional[Sequence[int]] = None, nice: int = 0) -> None:
         self.bp_path = bp_path
         self.flagged_path = flagged_path
         self.context = {k: context[k] for k in ("qa_dir", "ood_dir", "web_bp_dir", "time_identifier")
                         if k in context}
         self.n_workers = max(1, n_workers)
         self.cpus = list(cpus) if cpus else None
+        self.nice = nice
+        from . import offline
+        self.iers_a = offline.cached_iers_a()
         self.elapsed: Optional[float] = None
         self._thread: Optional[threading.Thread] = None
         self._error: Optional[BaseException] = None
@@ -127,7 +134,7 @@ class BandpassPlots:
         parts = [f"{pdf}.part{i:03d}" for i in range(len(chunks))]
         with ProcessPoolExecutor(max_workers=min(self.n_workers, len(chunks) + 1),
                                  mp_context=mp.get_context("spawn"), initializer=_init_worker,
-                                 initargs=(self.cpus,)) as pool:
+                                 initargs=(self.cpus, self.iers_a, self.nice)) as pool:
             summary = pool.submit(_flag_summary_png, self.flagged_path, flags0, flags1, freqs, ants,
                                   self.context)
             futures: List[Future] = [

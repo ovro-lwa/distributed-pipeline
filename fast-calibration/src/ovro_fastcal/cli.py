@@ -47,7 +47,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                     help="persistent directory for the imager's request files and CuPy kernel cache")
     ap.add_argument("--casarc", default=None, help="CASARCFILES for the imager environment")
     ap.add_argument("--gpu-python", default=None, help="Python of the GPU imaging environment")
-    ap.add_argument("--qa-workers", type=int, default=24)
+    ap.add_argument("--qa-workers", type=int, default=12)
+    ap.add_argument("--side-nice", type=int, default=9,
+                    help="niceness added to the delay step, QA and plot workers, which overlap imaging")
     ap.add_argument("--solver", default="gpu", choices=["gpu", "cpu"],
                     help="gpu: converged solve on the GPU; cpu: replica of CASA's iteration scheme")
     ap.add_argument("--gpu-device", default="0", help="GPU id(s) for the bandpass solver, e.g. 0,1 (one solver process per GPU)")
@@ -66,6 +68,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                     help="polls without a size change before a file counts as complete (--watch)")
     ap.add_argument("--arrival-timeout", type=float, default=3600.0,
                     help="seconds to wait for missing subbands before continuing without them (--watch)")
+    ap.add_argument("--from-stage", default="prepare", choices=["prepare", "solve"],
+                    help="solve: reuse the preparation of a --keep-scratch run (--resume-scratch) and rerun "
+                         "everything after it")
+    ap.add_argument("--resume-scratch", default=None,
+                    help="scratch run directory (<scratch-dir>/<stamp>) of a --keep-scratch run, for --from-stage")
     ap.add_argument("-v", "--verbose", action="store_true")
     return ap.parse_args(argv)
 
@@ -120,10 +127,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                             aoflagger_python=a.aoflagger_python or None, keep_scratch=a.keep_scratch,
                             skip_delay=a.skip_delay_calibration, skip_imaging=a.skip_imaging, skip_qa=a.skip_qa,
                             no_move_results=a.no_move_results, skip_cleanup=a.skip_cleanup,
-                            qa_workers=a.qa_workers, write_calibrated_ms=a.write_calibrated_ms, cpus=cpus, imager_cpus=imager_cpus,
+                            qa_workers=a.qa_workers, side_nice=a.side_nice,
+                            write_calibrated_ms=a.write_calibrated_ms, cpus=cpus, imager_cpus=imager_cpus,
                             imaging_overrides=imaging_overrides, **run_opts)
     if a.watch:
         opts.arrival = arrival_options(a)
+    if a.from_stage != "prepare":
+        if a.watch or not a.resume_scratch:
+            raise SystemExit("--from-stage solve needs --resume-scratch and cannot be combined with --watch")
+        opts.from_stage, opts.resume_scratch = a.from_stage, os.path.abspath(a.resume_scratch)
     ctx = pipeline.run(opts)
     return 0 if ctx.get("success") else 1
 

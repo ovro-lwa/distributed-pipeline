@@ -70,13 +70,17 @@ def _image_pattern(context: Dict) -> "re.Pattern[str]":
                       rf"scintillation_{tid}-t[^/]{{4}}-[^/]{{4}})-image\.fits$")
 
 
-def _init_worker(cpus: Optional[Sequence[int]]) -> None:
-    """Pool initializer: single-threaded numerics, CPU pinning, production qa imported once."""
+def _init_worker(cpus: Optional[Sequence[int]], iers_a: Optional[str] = None, nice: int = 0) -> None:
+    """Pool initializer: single-threaded numerics, CPU pinning, `nice` added to the priority, astropy
+    offline (the parent's IERS-A file, offline.use_offline_astropy), production qa imported once."""
     for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
         os.environ[var] = "1"
     if cpus:
         os.sched_setaffinity(0, set(cpus))
-    from . import production
+    if nice:
+        os.nice(nice)
+    from . import offline, production
+    offline.use_offline_astropy(iers_a)
     production.module("qa")
 
 
@@ -163,7 +167,7 @@ class QAWorkerPool:
     The pool starts its workers immediately so their CASA imports overlap imaging.
     """
 
-    def __init__(self, context: Dict, n_workers: int = 24, cpus: Optional[Sequence[int]] = None):
+    def __init__(self, context: Dict, n_workers: int = 24, cpus: Optional[Sequence[int]] = None, nice: int = 0):
         self.context = context
         self.workers = worker_count(n_workers, n_workers)
         self._pattern = _image_pattern(context)
@@ -174,10 +178,11 @@ class QAWorkerPool:
         self._futures: Dict[str, Future] = {}
         self._three_color: Optional[Future] = None
         self._t0 = time.time()
+        from . import offline
         self._pool = ProcessPoolExecutor(max_workers=self.workers,
                                          mp_context=mp.get_context("spawn"),
                                          initializer=_init_worker,
-                                         initargs=(list(cpus) if cpus else None,))
+                                         initargs=(list(cpus) if cpus else None, offline.cached_iers_a(), nice))
         self._pool.submit(_ready)
 
     def __enter__(self) -> "QAWorkerPool":

@@ -33,7 +33,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from . import applycal, bandpass, caltable, data, flagging, flagversions, model, plots, prepare, production, qa, selection, solvedata
+from . import (applycal, bandpass, caltable, data, flagging, flagversions, model, plots, prepare, production, qa,
+               selection, solvedata)
 
 log = logging.getLogger(__name__)
 
@@ -68,7 +69,10 @@ class Options:
     no_move_results: bool = False
     cpus: Sequence[int] = tuple(range(24))        # cores of the run (calim: 24-47 belong to the data recorders)
     imager_cpus: Optional[Sequence[int]] = None   # imager's share during imaging; delay, QA, plots get the rest
+    side_nice: int = 9                            # added niceness of the work overlapping imaging (delay, QA, plots)
     arrival: Optional["ArrivalOptions"] = None    # start on file arrival (cli --watch) instead of a staged input_dir
+    from_stage: str = "prepare"                   # "prepare" (full run) or "solve" (reuse resume_scratch)
+    resume_scratch: Optional[str] = None          # scratch run directory of a --keep-scratch run (from_stage solve)
     timings: Dict[str, float] = field(default_factory=dict)
 
 
@@ -93,10 +97,14 @@ def side_cpus(opts: Options) -> List[int]:
     return rest or list(opts.cpus)
 
 
-def _pin_thread(cpus: Optional[Sequence[int]]) -> None:
-    """Restrict the calling thread (and the threads it starts) to `cpus` (Linux: per-thread affinity)."""
+def _pin_thread(cpus: Optional[Sequence[int]], nice: int = 0) -> None:
+    """Restrict the calling thread (and the threads it starts) to `cpus` and lower its priority by `nice`
+    (Linux: affinity and niceness are per thread)."""
     if cpus and hasattr(os, "sched_setaffinity"):
         os.sched_setaffinity(0, set(cpus))
+    if nice and hasattr(os, "setpriority"):
+        tid = threading.get_native_id()
+        os.setpriority(os.PRIO_PROCESS, tid, min(19, os.getpriority(os.PRIO_PROCESS, tid) + nice))
 WORKER_ENV = {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "KMP_BLOCKTIME": "0",
               "NUMPY_MADVISE_HUGEPAGE": "0"}
 
@@ -402,9 +410,10 @@ def write_flag_versions(ctx: Dict, groups: Dict[str, List[str]], ms_list: Sequen
 
 
 def delay_step(ctx: Dict, sources: Sequence[model.PointSource], ms_list: Sequence[str], nant: int,
-               cpus: Optional[Sequence[int]] = None) -> None:
-    """Step 4: K diagnostic on the first integration of DATA (with the applycal flags), on `cpus`."""
-    _pin_thread(cpus)
+               cpus: Optional[Sequence[int]] = None, nice: int = 0) -> None:
+    """Step 4: K diagnostic on the first integration of DATA (with the applycal flags), on `cpus`, at
+    `nice` lower priority (it runs alongside imaging and is not on the critical path)."""
+    _pin_thread(cpus, nice)
     from . import delay
     settings = delay.production_settings(ctx)
 
@@ -431,6 +440,59 @@ def imaging_step(ctx: Dict, cal_data: Sequence[str], metadata_ms: str, opts: Opt
     res = imaging.run_imaging(cal_data, Path(ctx["website_dir"]), date_str=obs["obs_date"], lst_str=obs["lst_hour"],
                               config=config, sources=ctx.get("model_sources"), metadata_ms=metadata_ms)
     return bool(res.get("success"))
+
+
+PREPARED_FILE = "prepared.json"
+
+
+def save_prepared(scratch: str, subbands: Sequence[Dict], bad: Sequence[int], bad_source: Optional[str],
+                  t_flagdata: float) -> str:
+    """Record the preparation results in the scratch directory (for --from-stage solve)."""
+    keep = ("ms", "files", "solve_dir", "data_dir", "n_rows_antflag", "timings")
+    rec = {"subbands": [dict({k: s[k] for k in keep if k in s}, freqs=np.asarray(s["freqs"]).tolist(),
+                             times=np.asarray(s["times"]).tolist()) for s in subbands],
+           "bad_antennas": list(bad), "bad_antennas_source": bad_source, "t_flagdata": t_flagdata}
+    path = os.path.join(scratch, PREPARED_FILE)
+    with open(path, "w") as f:
+        json.dump(rec, f)
+    return path
+
+
+def restore_uncalibrated(args) -> str:
+    """Rebuild one subband's data directory as the preparation left it (worker, --from-stage solve).
+
+    applycal calibrates the directory in place and adds its flags to the MS; DATA of the MS is
+    unchanged and the flags before applycal are kept as the flag backup, so both are restored."""
+    ms, data_dir, spw_id = args
+    from casacore.tables import table
+    cols = prepare.read_subband(ms)
+    prefix = ms.replace(".ms", "_flags_preapply")
+    cols["flag"], cols["flag_row"] = np.load(f"{prefix}.flag.npy"), np.load(f"{prefix}.flag_row.npy")
+    tb = table(ms, readonly=False, ack=False)
+    tb.putcol("FLAG", cols["flag"])
+    tb.putcol("FLAG_ROW", cols["flag_row"])
+    tb.close()
+    shutil.rmtree(data_dir, ignore_errors=True)
+    return data.SubbandData.from_columns(cols, spw_id, os.path.basename(ms)).save(data_dir)
+
+
+def load_prepared(scratch: str, pool) -> Dict:
+    """Preparation results of a kept scratch directory, with the data directories made uncalibrated again."""
+    with open(os.path.join(scratch, PREPARED_FILE)) as f:
+        rec = json.load(f)
+    subbands = rec["subbands"]
+    for s in subbands:
+        s["freqs"], s["times"] = np.asarray(s["freqs"]), np.asarray(s["times"])
+    calibrated = []
+    for i, s in enumerate(subbands):
+        with open(os.path.join(s["data_dir"], "meta.json")) as f:
+            if json.load(f).get("calibrated"):
+                calibrated.append((s["ms"], s["data_dir"], i))
+    if calibrated:
+        log.info("Restoring %d calibrated data directories to their state before applycal", len(calibrated))
+        pool.map(restore_uncalibrated, calibrated)
+    rec["subbands"] = subbands
+    return rec
 
 
 def _prepare_jobs(groups: Dict[str, List[str]], scratch: str, obs: Dict, bad: Sequence[int], opts: Options,
@@ -513,7 +575,10 @@ def run(opts: Options) -> Dict:
     utils = production.module("pipeline_utils")
     cfg = production.module("pipeline_config")
     tim = opts.timings
-    scratch = os.path.join(opts.scratch_dir, time.strftime("%Y%m%d_%H%M%S"))
+    resume = opts.from_stage == "solve"
+    if resume and not opts.resume_scratch:
+        raise ValueError("from_stage 'solve' needs resume_scratch (a --keep-scratch run's scratch directory)")
+    scratch = opts.resume_scratch if resume else os.path.join(opts.scratch_dir, time.strftime("%Y%m%d_%H%M%S"))
     pre = None
     workers = _pool(opts.nproc)          # preparation, (CPU solve) and applycal workers, spawned once
     if opts.arrival is not None:
@@ -534,7 +599,11 @@ def run(opts: Options) -> Dict:
         ctx["antenna_mapping"] = utils.load_antenna_mapping()
         groups = prepare.group_by_subband(ctx["obs_info"]["ms_files"])
         os.makedirs(scratch, exist_ok=True)
-        if pre is not None:
+        prepared = load_prepared(scratch, workers) if resume else None
+        if prepared is not None:
+            bad, t_flagdata = prepared["bad_antennas"], prepared["t_flagdata"]
+            ctx["bad_antennas_source"] = prepared["bad_antennas_source"]
+        elif pre is not None:
             bad, t_flagdata = pre["bad"], pre["t_flagdata"]
             ctx["bad_antennas_source"] = pre["bad_source"]
         else:
@@ -544,7 +613,12 @@ def run(opts: Options) -> Dict:
         ctx["bad_antennas"] = bad
 
         t0 = time.time()
-        if pre is not None:
+        if prepared is not None:
+            subbands = prepared["subbands"]
+            if [s["files"] for s in subbands] != [sorted(os.path.basename(f) for f in fl) for fl in groups.values()]:
+                raise RuntimeError(f"{scratch} was prepared from other input files than {opts.input_dir}")
+            log.info("Preparation reused from %s", scratch)
+        elif pre is not None:
             subbands = adopt_arrival(ctx, pre, groups, scratch, opts, workers)
             tl = pre["timeline"]
             log.info("Arrival mode: subbands ready at +%s s, all ready +%.1f s, all prepared +%.1f s after start",
@@ -554,6 +628,8 @@ def run(opts: Options) -> Dict:
             subbands = workers.map(prepare_subband, _prepare_jobs(groups, scratch, ctx["obs_info"], bad, opts, cfg))
         ms_list = [s["ms"] for s in subbands]
         tim["1_data_preparation"] = time.time() - t0
+        if opts.keep_scratch and not resume:
+            save_prepared(scratch, subbands, bad, ctx.get("bad_antennas_source"), t_flagdata)
 
         t0 = time.time()
         sources = sky_model(ctx, subbands, opts.single_source)
@@ -582,7 +658,7 @@ def run(opts: Options) -> Dict:
         if flagged:
             ctx["calibration_tables"]["bandpass_flagged"] = flagged
             plotter = plots.BandpassPlots(bp_path, flagged, ctx, n_workers=opts.plot_workers,
-                                           cpus=side_cpus(opts)).start()
+                                           cpus=side_cpus(opts), nice=opts.side_nice).start()
         ctx["calibration_tables"]["bandpass"] = table_to_apply
         tim["3b_bandpass_flagging"] = time.time() - t0
 
@@ -601,7 +677,8 @@ def run(opts: Options) -> Dict:
 
         # delay (CPU, MS reads) and imaging (GPU subprocesses) are independent: run them concurrently;
         # QA of each image starts as soon as the imager has written it
-        qa_pool = None if opts.skip_qa else qa.QAWorkerPool(ctx, n_workers=opts.qa_workers, cpus=side_cpus(opts))
+        qa_pool = None if opts.skip_qa else qa.QAWorkerPool(ctx, n_workers=opts.qa_workers, cpus=side_cpus(opts),
+                                                          nice=opts.side_nice)
         watcher = None
         if qa_pool is not None and not opts.skip_imaging:
             watcher = FitsWatcher([ctx["web_spec_dir"], ctx["web_scint_dir"], ctx["web_allsky_dir"]], qa_pool.submit)
@@ -614,8 +691,8 @@ def run(opts: Options) -> Dict:
             return r
 
         with ThreadPoolExecutor(max_workers=2) as ex:
-            fut_delay = None if opts.skip_delay else ex.submit(timed, "4_delay", delay_step, ctx, sources, ms_list, nant,
-                                                                 side_cpus(opts))
+            fut_delay = None if opts.skip_delay else ex.submit(timed, "4_delay", delay_step, ctx, sources, ms_list,
+                                                                 nant, side_cpus(opts), opts.side_nice)
             fut_img = None if opts.skip_imaging else ex.submit(timed, "5_imaging", imaging_step, ctx, cal_data,
                                                                 ms_list[0], opts)
             if fut_delay is not None:
@@ -649,7 +726,7 @@ def run(opts: Options) -> Dict:
     finally:
         workers.terminate()                  # no-op after a normal close; stops workers after a failure
         production.finalize(ctx, ok, skip_cleanup=opts.skip_cleanup, no_move_results=opts.no_move_results)
-        if ok and not opts.keep_scratch:
+        if ok and not opts.keep_scratch and not resume:
             shutil.rmtree(scratch, ignore_errors=True)
     ctx["success"] = ok
     return ctx
