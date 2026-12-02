@@ -110,6 +110,7 @@ class ProductRequest:
     per_interval: bool = False
     chan_avg: int = 1             # channels averaged before gridding (bandwidth smearing; small fields only)
     accuracy: float = 1e-4        # gridding accuracy (NUFFT and w-term factorisation)
+    w_bins: int = 1               # w-term factorisation in this many |w| bins (1: one factorisation)
     cost: float = 1.0             # expected GPU time (seconds), for sharing products between GPUs
 
 
@@ -173,6 +174,11 @@ class ImagingConfig:
     source_accuracy: float = 1e-5              # scintillation (snapshot) source images
     spectrum_accuracy: float = 1e-5            # source spectrum images
     fullsky_accuracy: float = 1e-4
+    # full-sky images: the w-term factorisation in this many |w| bins, each about its centre (1: one over the
+    # whole range).  Each sample is spread for fewer terms (41-64 MHz: 13 terms in one bin, 6 in six)
+    # at the cost of more small FFTs, ~20 % less GPU time per band; the factorisation error stays below
+    # fullsky_accuracy, so the images agree with one bin to that accuracy (as two runs agree), not bitwise
+    fullsky_w_bins: int = 6
     shm_dir: Optional[str] = None              # directory for the shared Stokes-I set (None: in the run's scratch)
     cpu_affinity: Optional[str] = None         # taskset -c list for the imager processes
     nice: int = 0
@@ -268,7 +274,7 @@ def plan_targets(dirs: Mapping[str, Path], time_identifier: str, sources: Sequen
                            accuracy=config.source_accuracy, cost=PRODUCT_COST["scintillation"])]))
     targets.append(TargetRequest(name="Zenith", kind="zenith", radec=zenith, products=[
         ProductRequest(str(dirs["allsky"] / f"FullSky_zenith_{band}_{time_identifier}"), "fullsky", config.fullsky,
-                       lo, hi, accuracy=config.fullsky_accuracy,
+                       lo, hi, accuracy=config.fullsky_accuracy, w_bins=config.fullsky_w_bins,
                        cost=FULLSKY_COST.get(band, PRODUCT_COST["fullsky"]))
         for band, lo, hi in FULLSKY_BANDS]))
     return targets

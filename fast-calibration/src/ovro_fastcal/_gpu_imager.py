@@ -113,14 +113,14 @@ _bk_conj_times = cp.ElementwiseKernel(
     "float32 m, int32 j, float32 t, raw float32 br, raw float32 bi", "complex64 out",
     _BK + "out = m * conj(b);", "fastcal_bk_conj_times")
 
-_PLANS: Dict[Tuple[int, float, bool], list] = {}
+_PLANS: Dict[Tuple[int, float, bool, int], list] = {}
 
 
-def plans(N: int, eps: float = NUFFT_EPS, pruned: bool = True) -> list:
+def plans(N: int, eps: float = NUFFT_EPS, pruned: bool = True, wbin: int = 0) -> list:
     """[type-1 plan, type-2 plan, sample set of each] for N x N images, made once per process: cuFINUFFT, or
     ttcalx_imager's pruned-FFT NUFFT (cuFINUFFT spreading with a pruned fine-grid FFT, the same transform to
-    float32 rounding)."""
-    key = (N, eps, pruned)
+    float32 rounding).  wbin: one pair of plans per w bin (each holds the points of its bin)."""
+    key = (N, eps, pruned, wbin)
     if key not in _PLANS:
         if pruned:
             from ttcalx_imager.pruned import PrunedPlan
@@ -155,6 +155,37 @@ def release_plans(large: bool) -> None:
         pruned.clear()
 
 
+@dataclass(frozen=True)
+class WBins:
+    """n equal bins of the folded |w| range [0, wmax] [lambda] (``WGridder`` with w bins)."""
+
+    n: int
+    wmax: float
+
+    @property
+    def width(self) -> float:
+        return self.wmax / self.n
+
+    def centres(self) -> List[float]:
+        return [(b + 0.5) * self.width for b in range(self.n)]
+
+    def order(self, wabs: cp.ndarray) -> Tuple[cp.ndarray, List[int], cp.ndarray]:
+        """(permutation that orders the samples by bin, keeping their order within a bin; the first sample of
+        each bin and the end; each sample's w - lower edge of its bin, float32, in the new order)."""
+        b = cp.minimum(cp.floor(wabs / np.float32(self.width)), self.n - 1).astype(cp.int32)
+        order = cp.empty(wabs.size, cp.int64)
+        wl = cp.empty(wabs.size, cp.float32)
+        starts = [0]
+        for k in range(self.n):          # a stable partition (no sort: little extra memory)
+            idx = cp.flatnonzero(b == k)
+            lo, hi = starts[-1], starts[-1] + int(idx.size)
+            order[lo:hi] = idx
+            wl[lo:hi] = cp.maximum(wabs[idx] - np.float32(k * self.width), 0)
+            starts.append(hi)
+            del idx
+        return order, starts, wl
+
+
 class WGridder:
     """Gridding and degridding of an N x N image with the full w-term, on WSClean's pixel grid.
 
@@ -169,7 +200,11 @@ class WGridder:
     """
 
     def __init__(self, N: int, scale_rad: float, wmax: float, tol: float = SVD_TOL, eps: float = NUFFT_EPS,
-                 pruned: bool = True):
+                 pruned: bool = True, wbins: int = 1):
+        """wbins > 1: the w range is cut into that many equal bins (``WBins``), each factorised about its centre
+        (a_k(w - w_b) b_k(t) exp(-2 pi i w_b t), b_k tables per bin): fewer terms K, so each sample is spread
+        fewer times, for more (cheap) FFTs.  The factorisation error stays below ``tol`` in every bin.  The
+        samples must then be ordered by bin (``Samples(..., wbins=WBins(...))``)."""
         self.N, self.sc = N, scale_rad
         j = (cp.arange(N, dtype=cp.float64) - N // 2) * scale_rad
         r2 = j[:, None] ** 2 + (j[None, :] + scale_rad) ** 2         # raw [ix(l), iy(m)], m one row up
@@ -180,15 +215,17 @@ class WGridder:
         half = max(-0.5 * lo, 1e-12)
         span = max(wmax, 1e-6) * 2 * half
         n = 513 + 64 * int(math.ceil(span))
-        wg = np.linspace(0.0, max(wmax, 1e-6), n)
+        self.wbins = WBins(max(int(wbins), 1), max(wmax, 1e-6)) if wbins > 1 else None
+        width = self.wbins.width if self.wbins else max(wmax, 1e-6)
+        wg = np.linspace(0.0, width, n)                  # w, or w - (lower edge of its bin)
         tg = np.linspace(-half, half, n)
-        M = np.exp(-2j * np.pi * np.outer(wg, tg))
+        M = np.exp(-2j * np.pi * np.outer(wg - (0.5 * width if self.wbins else 0.0), tg))
         U, S, Vh = np.linalg.svd(M, full_matrices=False)
         K = 1
         while K < len(S) and np.abs(M - (U[:, :K] * S[:K]) @ Vh[:K]).max() >= tol:
             K += 1
         self.K = K
-        self.wmax = float(wg[-1])
+        self.wmax = float(wg[-1]) if not self.wbins else self.wbins.wmax
         self.inv_dw = np.float32((n - 1) / wg[-1])
         A = U[:, :K] * S[:K]
         self.a_re = [cp.asarray(A[:, k].real, cp.float32) for k in range(K)]
@@ -198,49 +235,87 @@ class WGridder:
         self.bj = cp.clip(cp.floor(x), 0, n - 2).astype(cp.int32)
         self.bt = (x - self.bj).astype(cp.float32)
         del x
-        self.b_re = [cp.asarray(Vh[k].real, cp.float32) for k in range(K)]
-        self.b_im = [cp.asarray(Vh[k].imag, cp.float32) for k in range(K)]
+        # b tables per bin: b_k(t) exp(-2 pi i w_b t) with w_b the bin centre (one bin: b_k(t))
+        centres = self.wbins.centres() if self.wbins else [0.0]
+        Bt = [Vh[:K] * np.exp(-2j * np.pi * wc * tg)[None, :] for wc in centres] if self.wbins else [Vh[:K]]
+        self.b_re = [[cp.asarray(b[k].real, cp.float32) for k in range(K)] for b in Bt]
+        self.b_im = [[cp.asarray(b[k].imag, cp.float32) for k in range(K)] for b in Bt]
         self._plan_key = (N, eps, pruned)
+
+    def _plans(self, b: int) -> list:
+        return plans(*self._plan_key, b)
 
     @property
     def plans(self) -> list:
-        return plans(*self._plan_key)
+        return self._plans(0)
 
     def release(self) -> None:
         """Drop this size's NUFFT plans: they keep the last sample coordinates and sort buffers on the GPU."""
-        _PLANS.pop(self._plan_key, None)
+        for b in range(self.wbins.n if self.wbins else 1):
+            _PLANS.pop(self._plan_key + (b,), None)
 
-    def _setpts(self, t: int, s: "Samples") -> None:
-        """Point the type-t plan at the samples, in this grid's pixel scale (the samples' x, y are for theirs)."""
+    def _ranges(self, s: "Samples") -> List[Tuple[int, int, int]]:
+        """(bin, first, end) of the samples' non-empty w bins (one range of all samples without bins)."""
+        if self.wbins is None:
+            return [(0, 0, s.npts)]
+        if s.wbins != self.wbins:
+            raise ValueError("samples not ordered by this gridder's w bins")
+        return [(b, lo, hi) for b, (lo, hi) in enumerate(zip(s.bin_starts[:-1], s.bin_starts[1:])) if hi > lo]
+
+    def _setpts(self, t: int, s: "Samples", b: int = 0, lo: int = 0, hi: Optional[int] = None) -> list:
+        """Point the type-t plan (of w bin b) at the samples lo:hi, in this grid's pixel scale (the samples'
+        x, y are for theirs); returns the plans."""
+        pl = self._plans(b)
         key = (s.token, self.sc)
-        if self.plans[t + 1] != key:
+        if pl[t + 1] != key:
             if cp.cuda.runtime.memGetInfo()[0] < 64 * s.npts + (1 << 30):
                 cp.get_default_memory_pool().free_all_blocks()
-            self.plans[t - 1].setpts(*s.coords(self.sc))
-            self.plans[t + 1] = key
+            x, y = s.coords(self.sc)
+            if hi is not None:
+                x, y = x[lo:hi], y[lo:hi]
+            pl[t - 1].setpts(x, y)
+            pl[t + 1] = key
+        return pl
 
     def grid(self, s: "Samples", vis: cp.ndarray) -> cp.ndarray:
         """Weighted, unnormalised image (WSClean [y, x] order) of unfolded visibilities ``vis``."""
-        self._setpts(1, s)
         c = cp.where(s.flip, cp.conj(vis), vis) * s.wt
         c *= _phase_c(-2 * np.pi * self.c0, s.wf, s.y, self.sc / s.sc)
         acc = cp.zeros((self.N, self.N), cp.float32)
-        ca = cp.empty_like(c)
         n = np.int32(self.a_re[0].size)
-        for k in range(self.K):
-            _ak_times(c, s.wf, self.a_re[k], self.a_im[k], self.inv_dw, n, ca)
-            _bk_acc_re(self.plans[0].execute(ca), self.bj, self.bt, self.b_re[k], self.b_im[k], acc)
+        if self.wbins is None:
+            pl = self._setpts(1, s)
+            ca = cp.empty_like(c)
+            for k in range(self.K):
+                _ak_times(c, s.wf, self.a_re[k], self.a_im[k], self.inv_dw, n, ca)
+                _bk_acc_re(pl[0].execute(ca), self.bj, self.bt, self.b_re[0][k], self.b_im[0][k], acc)
+            return acc.T[::-1, :]
+        for b, lo, hi in self._ranges(s):
+            pl = self._setpts(1, s, b, lo, hi)
+            cb, wl = c[lo:hi], s.wl[lo:hi]
+            ca = cp.empty_like(cb)
+            for k in range(self.K):
+                _ak_times(cb, wl, self.a_re[k], self.a_im[k], self.inv_dw, n, ca)
+                _bk_acc_re(pl[0].execute(ca), self.bj, self.bt, self.b_re[b][k], self.b_im[b][k], acc)
         return acc.T[::-1, :]
 
     def degrid(self, s: "Samples", model_ws: cp.ndarray) -> cp.ndarray:
         """Unfolded visibilities of a model image [Jy/pixel, WSClean order] (adjoint of ``grid``)."""
-        self._setpts(2, s)
         m = cp.ascontiguousarray(model_ws[::-1, :].T, dtype=cp.float32)
         q = cp.zeros(s.npts, cp.complex64)
         n = np.int32(self.a_re[0].size)
-        for k in range(self.K):
-            r = self.plans[1].execute(_bk_conj_times(m, self.bj, self.bt, self.b_re[k], self.b_im[k]))
-            _ak_conj_acc(r, s.wf, self.a_re[k], self.a_im[k], self.inv_dw, n, q)
+        if self.wbins is None:
+            pl = self._setpts(2, s)
+            for k in range(self.K):
+                r = pl[1].execute(_bk_conj_times(m, self.bj, self.bt, self.b_re[0][k], self.b_im[0][k]))
+                _ak_conj_acc(r, s.wf, self.a_re[k], self.a_im[k], self.inv_dw, n, q)
+        else:
+            for b, lo, hi in self._ranges(s):
+                pl = self._setpts(2, s, b, lo, hi)
+                qb, wl = q[lo:hi], s.wl[lo:hi]
+                for k in range(self.K):
+                    r = pl[1].execute(_bk_conj_times(m, self.bj, self.bt, self.b_re[b][k], self.b_im[b][k]))
+                    _ak_conj_acc(r, wl, self.a_re[k], self.a_im[k], self.inv_dw, n, qb)
         q *= cp.conj(_phase_c(-2 * np.pi * self.c0, s.wf, s.y, self.sc / s.sc))
         return cp.where(s.flip, cp.conj(q), q)
 
@@ -417,10 +492,12 @@ class Samples:
     """The unflagged Stokes-I samples of one subband (all or one integration) on the GPU, in the target frame."""
 
     def __init__(self, sb: Subband, rows, rot: np.ndarray, scale_rad: float, with_vis: bool = True,
-                 chan_avg: int = 1, host: Optional[HostRows] = None):
+                 chan_avg: int = 1, host: Optional[HostRows] = None, wbins: Optional[WBins] = None):
         """chan_avg > 1: groups of that many channels averaged after the phase rotation (unflagged samples, weights
         summed) and placed at the group's mean frequency (small fields only: bandwidth smearing).  host: the
-        rows' host inputs if already read (HostPrefetch), else they are read here."""
+        rows' host inputs if already read (HostPrefetch), else they are read here.  wbins: samples with
+        visibilities are ordered by these |w| bins (a deterministic order: the same for a rebuild), for a
+        ``WGridder`` with the same bins."""
         if host is None:
             host = HostRows.read(sb, rows, rot, with_vis)
         uvw_new = host.uvw
@@ -458,6 +535,18 @@ class Samples:
         del flat, r, lf, uvw, dw, natw
         cp.cuda.get_current_stream().synchronize()      # the uploads from the host buffers are complete
         del host
+        self.wbins: Optional[WBins] = None
+        self.bin_starts: List[int] = []
+        self.wl: Optional[cp.ndarray] = None
+        if wbins is not None and with_vis:
+            order, self.bin_starts, self.wl = wbins.order(cp.abs(w))
+            self.u = self.u[order]                  # one array at a time (GPU memory)
+            self.v = self.v[order]
+            w = w[order]
+            self.nw = self.nw[order]
+            self.vis = self.vis[order]
+            self.wbins = wbins
+            del order
         self.npts = int(w.size)
         self.uvmax = float(cp.sqrt(self.u ** 2 + self.v ** 2 + w ** 2).max()) if self.npts else 0.0
         self.flip = w < 0
@@ -468,6 +557,7 @@ class Samples:
         self.wf = w * sg
         del sg
         self.sc = scale_rad
+        self._scaled: Optional[Tuple[float, cp.ndarray, cp.ndarray]] = None
         self.wt: Optional[cp.ndarray] = None
         self.sumw = 0.0
         self.token = object()
@@ -477,11 +567,18 @@ class Samples:
         self.sumw = float(self.wt.sum())
 
     def coords(self, scale_rad: float) -> Tuple[cp.ndarray, cp.ndarray]:
-        """NUFFT coordinates (2 pi u scale, 2 pi v scale) for a pixel scale (new arrays for another scale)."""
+        """NUFFT coordinates (2 pi u scale, 2 pi v scale) for a pixel scale (for another scale, new arrays; with w
+        bins kept for the next call with the same scale, so that the type-1 and type-2 plans of all bins share
+        one copy)."""
         if scale_rad == self.sc:
             return self.x, self.y
-        f = np.float32(scale_rad / self.sc)
-        return self.x * f, self.y * f
+        if self.wbins is None:
+            f = np.float32(scale_rad / self.sc)
+            return self.x * f, self.y * f
+        if self._scaled is None or self._scaled[0] != scale_rad:
+            f = np.float32(scale_rad / self.sc)
+            self._scaled = (scale_rad, self.x * f, self.y * f)
+        return self._scaled[1], self._scaled[2]
 
     def drop_density_inputs(self) -> None:
         """u, v and the natural weights are only needed for the weights."""
@@ -794,7 +891,8 @@ class ProductImager:
 
     def __init__(self, spec: CleanSpec, rot: np.ndarray, wmax: float, uvwmax: float, cache_bytes: float,
                  stages: Optional[Stages] = None, pruned: bool = True, chan_avg: int = 1,
-                 accuracy: float = NUFFT_EPS):
+                 accuracy: float = NUFFT_EPS, w_bins: int = 1):
+        """w_bins > 1: w-term factorisation in that many |w| bins (``WGridder``)."""
         self.stages = stages or Stages()
         self.accuracy = accuracy
         self.uvwmax = uvwmax
@@ -804,6 +902,8 @@ class ProductImager:
         self.sc = math.radians(spec.scale_deg)
         self.cache_bytes = cache_bytes
         self.wmax = wmax * 1.0001 + 1e-6
+        self.w_bins = max(int(w_bins), 1)
+        self.wbins = WBins(self.w_bins, self.wmax) if self.w_bins > 1 else None
         self.pruned = pruned
         self._coarse: Dict[Tuple[int, float], WGridder] = {}
         self._full: Optional[WGridder] = None
@@ -824,7 +924,7 @@ class ProductImager:
         if self._full is None:
             with self.stages("w-term tables"):
                 self._full = WGridder(self.spec.size, self.sc, self.wmax, self.accuracy, self.accuracy,
-                                      self.pruned)
+                                      self.pruned, self.w_bins)
         return self._full
 
     def _layout(self, uvmax: float) -> Optional[Tuple[int, int, int, float]]:
@@ -840,7 +940,8 @@ class ProductImager:
 
     def _make_tables(self, fut: Future, lay: Tuple[int, int, int, float]) -> None:
         try:
-            fut.set_result(WGridder(lay[2], lay[3], self.wmax, self.accuracy, self.accuracy, self.pruned))
+            fut.set_result(WGridder(lay[2], lay[3], self.wmax, self.accuracy, self.accuracy, self.pruned,
+                                    self.w_bins))
         except Exception as e:                  # raised in the imaging thread if it needs this gridder
             fut.set_exception(e)
 
@@ -872,7 +973,8 @@ class ProductImager:
             with self.stages("w-term tables"):
                 ahead = self._ahead.pop(key, None)
                 self._coarse[key] = (ahead.result() if ahead is not None else
-                                     WGridder(T, sc_c, self.wmax, self.accuracy, self.accuracy, self.pruned))
+                                     WGridder(T, sc_c, self.wmax, self.accuracy, self.accuracy, self.pruned,
+                                              self.w_bins))
         return Np, Nc, T, self._coarse[key]
 
     def grid(self, s: Samples, vis: cp.ndarray) -> cp.ndarray:
@@ -943,7 +1045,7 @@ class ProductImager:
                 cp.get_default_memory_pool().free_all_blocks()
             with st("rotate + upload samples"):
                 return Samples(ch.subband, ch.rows, self.rot, self.sc, with_vis=vis, chan_avg=self.chan_avg,
-                               host=self._prefetch.get(ch, vis))
+                               host=self._prefetch.get(ch, vis), wbins=self.wbins)
 
         shared = None
         if len(channels) > 1:              # -join-channels: MF weighting over all output channels
@@ -1007,7 +1109,9 @@ class ProductImager:
         M = [cp.zeros((N, N), cp.float32) for _ in channels]
         live = [i for i, w in enumerate(sumw) if w > 0]
         info = dict(samples=npts, wmax=self.wmax, seconds_dirty=t_dirty,
-                    inversions=sorted([k[0] for k in self._coarse]) or [self.spec.size])
+                    inversions=sorted([k[0] for k in self._coarse]) or [self.spec.size],
+                    w_terms=sorted({g.K for g in list(self._coarse.values()) + [self._full] if g is not None}),
+                    w_bins=self.w_bins)
         if live and sp.niter > 0:
             wts = np.asarray([sumw[i] for i in live])
             theo_mfs = min(theo[i] for i in live)
@@ -1273,7 +1377,7 @@ def run(req: ImagingRequest) -> Dict:
             os.makedirs(os.path.dirname(prod.prefix), exist_ok=True)
             pst = Stages()
             imager = ProductImager(spec, rot, *max_uvw(chans, rot), req.gpu_cache_gb * 1e9, pst,
-                                   req.nufft_pruned, prod.chan_avg, prod.accuracy)
+                                   req.nufft_pruned, prod.chan_avg, prod.accuracy, prod.w_bins)
             futures = [writer.submit(write_horizon_mask, prod.prefix, spec)]
             pinfo: Dict = {}
             # small images: each interval's restoration (CPU beam fits) runs in a thread while the GPU

@@ -76,6 +76,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--imager-cpus", default=None,
                     help="imager's share of --cpus during imaging (e.g. 0-15); the delay step, QA and plots "
                          "then use the remaining cores")
+    ap.add_argument("--fullsky-w-bins", type=int, default=None,
+                    help="w bins of the full-sky images' w-term factorisation (default 6; 1: one factorisation "
+                         "over the whole w range, the imager before release 2026-12)")
     ap.add_argument("--gpu-cache-dir", default=None,
                     help="persistent directory for the imager's request files and CuPy kernel cache")
     ap.add_argument("--casarc", default=None,
@@ -175,6 +178,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     imaging_overrides["extra_env"] = {"CASARCFILES": a.casarc or write_casarc(a.scratch_dir)}
     if a.gpu_python:
         imaging_overrides["gpu_python"] = a.gpu_python
+    if a.fullsky_w_bins is not None:
+        if a.fullsky_w_bins < 1:
+            raise SystemExit("--fullsky-w-bins must be at least 1")
+        imaging_overrides["fullsky_w_bins"] = a.fullsky_w_bins
     run_opts = {"solver": a.solver, "gpu_device": a.gpu_device, "gpu_workers": a.gpu_workers}
     if a.replay_production_badants and (a.badants_python or bad is not None):
         raise SystemExit("--replay-production-badants cannot be combined with --badants-python or --bad-antennas")

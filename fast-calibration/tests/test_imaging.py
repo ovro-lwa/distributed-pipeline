@@ -75,6 +75,10 @@ def test_plan_names_and_bands(tmp_path):
     assert [os.path.basename(p.prefix) for p in sky] == [
         f"FullSky_zenith_{b}_2026-12-02_22h" for b in ("18-41MHz", "41-64MHz", "64-82MHz")]
     assert [(p.min_mhz, p.max_mhz) for p in sky] == [(18, 40), (41, 63), (64, 82)]
+    # w bins only for the full-sky images
+    assert [p.w_bins for p in sky] == [6] * 3 and [p.w_bins for p in cyg] == [1, 1]
+    one = imaging.plan_targets(dirs, "2026-12-02_22h", [], config(fullsky_w_bins=1), ZEN)
+    assert [p.w_bins for p in one[0].products] == [1] * 3
 
 
 def test_split_targets_balances_products():
@@ -196,13 +200,24 @@ def test_spectral_projection():
 
 
 class _Pts:
-    def __init__(self, u, v, w, sc, rng):
+    """Samples-like points; with wbins ordered by |w| bin as ``Samples`` orders them (``order``: the
+    permutation applied to the inputs)."""
+
+    def __init__(self, u, v, w, sc, rng, wbins=None):
+        wt = rng.uniform(0.5, 1.5, u.size)
+        self.order = np.arange(u.size)
+        self.wbins, self.wl, self.bin_starts = None, None, []
+        if wbins is not None:
+            order, self.bin_starts, self.wl = wbins.order(cp.asarray(np.abs(w), cp.float32))
+            self.order = order.get()
+            u, v, w, wt = (a[self.order] for a in (u, v, w, wt))
+            self.wbins = wbins
         sg = np.where(w < 0, -1.0, 1.0)
         self.flip = cp.asarray(w < 0)
         self.x = cp.asarray(2 * np.pi * sc * u * sg, cp.float32)
         self.y = cp.asarray(2 * np.pi * sc * v * sg, cp.float32)
         self.wf = cp.asarray(w * sg, cp.float32)
-        self.wt = cp.asarray(rng.uniform(0.5, 1.5, u.size), cp.float32)
+        self.wt = cp.asarray(wt, cp.float32)
         self.npts = u.size
         self.sc = sc
         self.token = object()
@@ -224,17 +239,20 @@ def _direct_image(u, v, w, c, N, sc, pixels):
 
 
 @gpu
-@pytest.mark.parametrize("N,scale_deg,wmax", [(256, 0.01, 400.0), (512, 0.25, 5.0)])
-def test_wgridder_matches_direct_sum(N, scale_deg, wmax):
+@pytest.mark.parametrize("N,scale_deg,wmax,wbins", [(256, 0.01, 400.0, 1), (512, 0.25, 5.0, 1),
+                                                     (256, 0.01, 400.0, 3), (512, 0.25, 5.0, 4)])
+def test_wgridder_matches_direct_sum(N, scale_deg, wmax, wbins):
     rng = np.random.default_rng(3)
     sc = math.radians(scale_deg)
     umax = 0.4 / sc
     u, v, w = (rng.uniform(-a, a, 5000) for a in (umax, umax, wmax))
-    s = _Pts(u, v, w, sc, rng)
-    vis = (rng.normal(size=u.size) + 1j * rng.normal(size=u.size)).astype(np.complex64)
-    G = gi.WGridder(N, sc, wmax)
+    bins = gi.WBins(wbins, wmax) if wbins > 1 else None
+    s = _Pts(u, v, w, sc, rng, bins)
+    vis = (rng.normal(size=u.size) + 1j * rng.normal(size=u.size)).astype(np.complex64)[s.order]
+    G = gi.WGridder(N, sc, wmax, wbins=wbins)
     img = G.grid(s, cp.asarray(vis)).get()
     pixels = [(N // 2, N // 2), (N // 2 + 17, N // 2 - 40), (N // 5, 3 * N // 5), (0, N // 2), (N - 1, 3)]
+    u, v, w = (a[s.order] for a in (u, v, w))
     ref = _direct_image(u, v, w, s.wt.get() * vis, N, sc, pixels)
     got = np.asarray([img[p] for p in pixels])
     assert np.abs(got - ref).max() < 1e-3 * np.abs(img).max()
@@ -246,6 +264,38 @@ def test_wgridder_matches_direct_sum(N, scale_deg, wmax):
     lhs = float((G.grid(s, cp.asarray(vis)) * model).sum())
     rhs = float(cp.real(cp.sum(cp.asarray(vis) * s.wt * cp.conj(pred))))
     assert abs(lhs - rhs) < 1e-3 * abs(lhs)
+
+
+@gpu
+def test_w_bins_fewer_terms_same_image():
+    """Binned and single factorisations of the same samples agree to the factorisation accuracy; the bins need
+    fewer terms."""
+    rng = np.random.default_rng(5)
+    N, sc, wmax = 512, math.radians(0.25), 5.0
+    u, v = (rng.uniform(-0.4 / sc, 0.4 / sc, 20000) for _ in range(2))
+    w = rng.uniform(-wmax, wmax, 20000)
+    vis = (rng.normal(size=u.size) + 1j * rng.normal(size=u.size)).astype(np.complex64)
+    one = _Pts(u, v, w, sc, np.random.default_rng(6))
+    four = _Pts(u, v, w, sc, np.random.default_rng(6), gi.WBins(4, wmax))
+    G1, G4 = gi.WGridder(N, sc, wmax), gi.WGridder(N, sc, wmax, wbins=4)
+    assert G4.K < G1.K
+    a = G1.grid(one, cp.asarray(vis)).get()
+    b = G4.grid(four, cp.asarray(vis[four.order])).get()
+    assert np.abs(a - b).max() < 1e-3 * np.abs(a).max()
+    model = cp.zeros((N, N), cp.float32)
+    model[N // 2 + 9, N // 2 - 30] = 2.0
+    p1, p4 = G1.degrid(one, model).get(), G4.degrid(four, model).get()
+    assert np.abs(p1[four.order] - p4).max() < 1e-3 * np.abs(p1).max()
+    with pytest.raises(ValueError):
+        G4.grid(one, cp.asarray(vis))
+    # the order is deterministic and keeps the original order within a bin
+    order, starts, wl = gi.WBins(4, wmax).order(cp.asarray(np.abs(w), cp.float32))
+    order = order.get()
+    assert starts[0] == 0 and starts[-1] == w.size and np.all(np.diff(starts) >= 0)
+    for b in range(4):
+        seg = order[starts[b]:starts[b + 1]]
+        assert np.all(np.diff(seg) > 0)
+    assert float(wl.min()) >= 0 and float(wl.max()) <= wmax / 4 * (1 + 1e-6)
 
 
 @gpu
