@@ -34,10 +34,10 @@ SCINTILLATION_DIR = "scintillation_images"
 ALLSKY_DIR = "all_sky_images"
 # production _determine_channel_ranges: nominal subband MHz 18 <= f < 41, 41 <= f < 64, 64 <= f <= 82
 FULLSKY_BANDS: Tuple[Tuple[str, int, int], ...] = (("18-41MHz", 18, 40), ("41-64MHz", 41, 63), ("64-82MHz", 64, 82))
-# GPU seconds of one product (15 subbands, 6 integrations, RTX A4000, lwacalim01 2026-12-02), to share the
-# products between GPUs
-PRODUCT_COST = {"spectrum": 26.0, "scintillation": 33.0, "fullsky": 35.0}
-FULLSKY_COST = {"18-41MHz": 37.0, "41-64MHz": 53.0, "64-82MHz": 35.0}
+# GPU seconds of one product (15 subbands, 6 integrations, RTX A4000, two imager processes on lwacalim01,
+# 2026-12-02 input; full-sky with 6 w bins), to share the products between GPUs
+PRODUCT_COST = {"spectrum": 25.0, "scintillation": 19.0, "fullsky": 30.0}
+FULLSKY_COST = {"18-41MHz": 30.0, "41-64MHz": 41.0, "64-82MHz": 26.0}
 EXACT_SPLIT_MAX = 100000      # assignments tried by split_targets before it falls back to largest-first
 
 # WSClean options set per run by the pipeline or without effect on the images
