@@ -16,13 +16,13 @@ observation metadata and output tree, bad-antenna lookup, source selection and f
 
 | production step | production implementation | here |
 |---|---|---|
-| 1 concat + FIELD_ID + chgcentre | CASA `concat` of 90 files, chgcentre | `prepare`: one MS per subband (TaQL), same `set_phase_center` |
-| 1 antenna flags | MNC + config lists, `flagdata` | `flagging`: same list rule, numpy flags |
-| 1 AOFlagger | full-band MS | `flagging`: same strategy per subband MS, 15 in parallel |
+| 1 concat + FIELD_ID + chgcentre | CASA `concat` of 90 files, chgcentre | `prepare`: one MS per subband (TaQL), same `set_phase_center`, read once into a `data.SubbandData` directory |
+| 1 antenna flags | MNC + config lists, `flagdata` | `flagging`: same list rule (MNC helper with several interpreters), numpy flags |
+| 1 AOFlagger | executable on the full-band MS | `aoflag_worker`: same strategy through AOFlagger's Python bindings on each subband's data, 15 in parallel (bitwise the same flags) |
 | 2 sky model | `add_sky_model.main` + `ft` | production `add_sky_model.main(apply_model=False)` + `model.predict` |
 | 3 bandpass | CASA `bandpass` (98 min) | `solvedata` + `gpu_bandpass` (CASA iteration scheme, all SPWs batched per channel on the GPU, `gpu_worker`); `bandpass` + `cpu_kernels` CPU fallback; `caltable` |
 | 3 `.B.flagged` | `run_bandpass_flagging` | unchanged production function; its plots drawn in parallel in the background |
-| 3 applycal | CASA `applycal` | `applycal` (numpy) into in-memory `data.SubbandData` (optionally calibrated MSs) |
+| 3 applycal | CASA `applycal` | `applycal`: the `data.SubbandData` directories calibrated in place (numba), optionally calibrated MSs |
 | 4 delay K | CASA `gaincal` | `delay` (replica of gaincal K), concurrent with imaging |
 | 5 imaging | 7 serial WSClean runs | `imaging` (GPU imager, one process per GPU) |
 | 6 QA | `qa.run_qa` | `qa` (production QA, per-image work in parallel) |
@@ -39,10 +39,27 @@ In the `py38_orca_nkosogor` environment (CASA 6.5, python-casacore, AOFlagger, c
 ```
 PYTHONPATH=fast-calibration/src taskset -c 0-23 nice -n 10 python -m ovro_fastcal <input_dir> \
     --output-dir <parent_output_dir> --scratch-dir /dev/shm/fastcal \
-    --gpu-python /opt/devel/pipeline/gsi-v5/venv/bin/python --gpu-device 0 --gpus 0,1 --cpus 0-23 \
+    --gpu-python /opt/devel/pipeline/gsi-v5/venv/bin/python --gpu-device 0,1 --gpus 0,1 --cpus 0-23 \
     --gpu-cache-dir <persistent dir> --casarc /opt/devel/pipeline/gsi-v2/casarc \
-    [--bad-antennas 29,37,41,42,56,92] [--no_move_results] [--keep-scratch] [--write-calibrated-ms]
+    [--badants-python <py>[,<py>...] | --bad-antennas 29,37,41,42,56,92] \
+    [--no_move_results] [--keep-scratch] [--write-calibrated-ms]
 ```
+
+Start on arrival (instead of waiting for the scheduler to stage the files): `<input_dir>` is then
+the staging directory, and each subband is staged and prepared as soon as its 6 files are complete
+in the archive (same file choice as `run_daily_cal_lst.select_files`):
+
+```
+... python -m ovro_fastcal <staging_dir> --watch --date 2026-12-02 --t0 02:09:00 \
+    [--slow-dir /lustre/pipeline/slow] [--poll-seconds 2] [--stable-polls 2] [--arrival-timeout 3600] ...
+```
+
+AOFlagger runs through its Python bindings in `--aoflagger-python` (default: the `development`
+env, AOFlagger 3.2.1); `--aoflagger-python ''` runs the `aoflagger` executable on each subband MS
+instead (same flags, ~40 s slower).  `--aoflagger-threads` (default 2) is the number of processes
+(executable: threads) per subband.  `--imager-cpus 0-15` gives the imager a fixed share of
+`--cpus` and moves the delay step, QA and plot workers to the rest (measured: no gain on
+lwacalim01, so off by default).
 
 `--solver cpu` runs the CASA-replica solver with numba on the CPU (about 10 min); `--gpu-mode
 converged` minimises chi2 to convergence instead of following CASA's iteration scheme (differs from
@@ -50,8 +67,17 @@ CASA by up to a few sigma on some solutions; not the default).
 
 `<input_dir>` holds the 90 calibration MSs as staged by `run_daily_cal_lst.py`.  Results go to
 `<parent_output_dir>/<date>/<LST>h/successful/<stamp>/{tables,QA,ms}` as in production.  The
-scratch directory needs ~2.5 GB per subband (RAM disk recommended).  `--bad-antennas` replaces the
-live MNC lookup with a fixed list for reproducible reruns.
+scratch directory needs ~6 GB per subband (subband MS, its data directory and the solve inputs; RAM
+disk recommended).
+
+Bad antennas: production combines the live MNC `anthealth` answer with `ADDITIONAL_BAD_ANTENNAS`
+(MNC failure: ADDITIONAL only).  Production's helper runs in the `development` env, whose
+etcd configuration names the old etcd host, so since 2026-11-28 production has flagged only
+ADDITIONAL [29, 37, 41, 42, 56, 92].  `--badants-python` (default: `deployment` env, then
+`development`) uses the first interpreter that answers; the `deployment` env answers (57 antennas
+for 2026-12-02 02:09).  HOME of the helper points to the scratch directory (astropy cache).
+`--badants-python /opt/devel/pipeline/envs/development/bin/python` replays production's current
+behaviour; `--bad-antennas` replaces the lookup with a fixed list for reproducible reruns.
 
 ## Tests
 

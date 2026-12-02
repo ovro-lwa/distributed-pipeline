@@ -5,9 +5,10 @@ first of a list of interpreters whose MNC/etcd configuration answers) combined w
 pipeline_config.ADDITIONAL_BAD_ANTENNAS, FALLBACK_BAD_ANTENNAS when MNC returns nothing, and
 ADDITIONAL_BAD_ANTENNAS alone when the lookup fails.  `flagdata(mode='manual', antenna=ids)`
 flags the cross-correlations that involve one of the antennas (ids are antenna indices; CASA's
-antenna selection does not include their autocorrelations).  AOFlagger runs the
-production strategy on each subband MS; it flags each baseline and band independently, so the
-result equals a run on the concatenated MS.
+antenna selection does not include their autocorrelations).  AOFlagger runs the production
+strategy per subband; it flags each baseline and band independently, so the result equals a run on
+the concatenated MS.  By default it runs through AOFlagger's Python bindings on the subband data
+(aoflag_worker, same flags as the executable); run_aoflagger runs the executable on an MS.
 """
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ import logging
 import os
 import subprocess
 import time
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -32,16 +33,22 @@ def combine_bad_antennas(mnc: Optional[Sequence[int]], additional: Sequence[int]
     return sorted(set(mnc) | set(additional))
 
 
+def antenna_flag_rows(a1: np.ndarray, a2: np.ndarray, ants: Sequence[int]) -> np.ndarray:
+    """Rows that flagdata(mode='manual', antenna=ants) flags: cross-correlations with a listed antenna."""
+    if not len(ants):
+        return np.zeros(a1.size, bool)
+    bad = np.zeros(max(int(a1.max()), int(a2.max()), max(ants)) + 1, bool)
+    bad[list(ants)] = True
+    return (bad[a1] | bad[a2]) & (a1 != a2)
+
+
 def flag_antennas(ms: str, ants: Sequence[int]) -> int:
     """Flag cross-correlation rows with ANTENNA1 or ANTENNA2 in `ants`. Returns the number of rows."""
     from casacore.tables import table
     if not len(ants):
         return 0
     t = table(ms, readonly=False, ack=False)
-    a1, a2 = t.getcol("ANTENNA1"), t.getcol("ANTENNA2")
-    bad = np.zeros(max(int(a1.max()), int(a2.max()), max(ants)) + 1, bool)
-    bad[list(ants)] = True
-    rows = np.where((bad[a1] | bad[a2]) & (a1 != a2))[0]
+    rows = np.flatnonzero(antenna_flag_rows(t.getcol("ANTENNA1"), t.getcol("ANTENNA2"), ants))
     if rows.size:
         fl = t.getcol("FLAG")
         fl[rows] = True
@@ -61,6 +68,23 @@ def run_aoflagger(ms: str, executable: str, strategy: str, threads: int = 2) -> 
     if p.returncode != 0:
         raise RuntimeError(f"AOFlagger failed on {ms} (rc={p.returncode}):\n{p.stdout[-2000:]}")
     return time.time() - t0
+
+
+def run_aoflagger_python(data_dir: str, python: str, strategy: str, procs: int = 2) -> Dict:
+    """AOFlagger strategy on a SubbandData directory through AOFlagger's Python bindings (aoflag_worker).
+
+    Gives the flags of run_aoflagger on the equivalent MS (bitwise; see aoflag_worker) without the
+    MS read/write and the strategy's statistics collection, and skips fully flagged baselines.
+    `python` must have the aoflagger module (>= 3.2.1).  Updates flag.npy in place; returns the stats."""
+    import json
+    env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+               OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
+    p = subprocess.run([python, "-m", "ovro_fastcal.aoflag_worker", data_dir, strategy, str(procs)],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+    stats = [line for line in p.stdout.splitlines() if line.startswith("AOFLAG ")]
+    if p.returncode != 0 or not stats:
+        raise RuntimeError(f"AOFlagger (Python bindings) failed on {data_dir} (rc={p.returncode}):\n{p.stdout[-2000:]}")
+    return json.loads(stats[-1][len("AOFLAG "):])
 
 
 def mnc_bad_antennas(helper: str, mjd: float, pythons: Sequence[str], home: str,

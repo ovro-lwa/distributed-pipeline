@@ -46,9 +46,13 @@ def solve_rows(data: np.ndarray, model: np.ndarray, flag: np.ndarray, weight: np
 
 def solution_time(w: np.ndarray, time: np.ndarray, time_centroid: np.ndarray) -> float:
     """SDBList::aggregateTimeCentroid for channel-major weights w (nchan, nrow, 2) (see solve_rows)."""
-    nchan = w.shape[0]
-    wh = w.sum(axis=(0, 2), dtype=np.float64)
-    n_ok = (w > 0).any(axis=2).sum(axis=0)
+    return solution_time_from_rows(w.sum(axis=(0, 2), dtype=np.float64), (w > 0).any(axis=2).sum(axis=0),
+                                   w.shape[0], time, time_centroid)
+
+
+def solution_time_from_rows(wrow: np.ndarray, n_ok: np.ndarray, nchan: int, time: np.ndarray,
+                            time_centroid: np.ndarray) -> float:
+    """solution_time from per-row summed weights `wrow` and unflagged channel counts `n_ok`."""
     keep_tc = 2 * n_ok >= nchan if nchan % 2 == 0 else 2 * n_ok > nchan
     tc = np.where(keep_tc, time_centroid, time)
-    return float(np.sum(wh * tc) / wh.sum()) if wh.sum() > 0 else float(np.mean(time))
+    return float(np.sum(wrow * tc) / wrow.sum()) if wrow.sum() > 0 else float(np.mean(time))

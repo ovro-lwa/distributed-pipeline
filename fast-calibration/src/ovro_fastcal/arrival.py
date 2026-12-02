@@ -147,6 +147,12 @@ class ArrivalWatcher:
             time.sleep(self.poll_seconds)
 
 
+def staged_name(path) -> str:
+    """Name of the staged MS for an archive file (<name>.ms.tar extracts to <name>.ms)."""
+    name = Path(str(path).rstrip("/")).name
+    return name[:-4] if name.endswith(".ms.tar") else name
+
+
 def stage_files(files: Sequence[Path], dest: Path) -> int:
     """Extract/copy one band's files into dest (run_daily_cal_lst.stage for one band)."""
     dest.mkdir(parents=True, exist_ok=True)

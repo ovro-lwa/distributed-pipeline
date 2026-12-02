@@ -25,14 +25,34 @@ integration (J2000), TIME = integration start.  Antenna names (LWA266, ...) are 
 * Bad antennas: MNC `anthealth` lookup (live DB, not reproducible) combined with
   `ADDITIONAL_BAD_ANTENNAS` (MNC failure -> ADDITIONAL only; MNC empty -> FALLBACK list).
   2026-11-28..12-02 production logs: MNC fails (etcd), so the list is [29, 37, 41, 42, 56, 92].
+  The failure is in production's `development` env (its dsautils/etcd configuration names the old
+  etcd host); the `deployment` env answers (2026-12-02 02:09: 57 antennas, data timestamp MJD
+  61375.33, all six ADDITIONAL among them).  The fast pipeline runs production's helper with a list
+  of interpreters (`--badants-python`, default deployment then development) and applies the same
+  combination rule to the first answer; replaying production's failure uses development alone.
   `flagdata(mode='manual', antenna=ids)` flags the cross-correlations of those antennas (CASA's
   antenna selection does not include their autocorrelations).
 * AOFlagger 3.2 with `/lustre/ghellbourg/AOFlagger_strat_opt/LWA_opt_GH1.lua` on the concatenated MS
   (amplitude SumThreshold per polarisation, original flags kept).  AOFlagger processes each baseline
   and band (SPW) as an independent time-frequency image, so per-subband MSs give the same flags.
 
+* AOFlagger writes one mask to all four correlations, never flags autocorrelations and leaves
+  FLAG_ROW alone (production's post-AOFlagger flag version, 2026-12-02: flags identical across
+  correlations, no autocorrelation flagged, FLAG_ROW set only on the antenna-flagged rows).
+
 Fast pipeline: one MS per subband (TaQL concatenation of its 6 files, FIELD_ID = 0), production's
-`set_phase_center` on each, the same antenna flags, AOFlagger per subband; 15 subbands in parallel.
+`set_phase_center` on each, then the MS is read once.  The antenna flags are set on the arrays
+(FLAG and FLAG_ROW of the cross-correlation rows), the arrays are kept as a SubbandData directory
+on the RAM disk, and the AOFlagger strategy runs on it through AOFlagger's Python bindings
+(`aoflag_worker`, `development` env, AOFlagger 3.2.1): per cross baseline the 4 correlations as 8
+real/imaginary time x frequency images with the existing flags as the initial mask, the result
+OR-ed into all correlations; fully flagged baselines are skipped (AOFlagger only adds flags).
+The strategy's `collect_statistics` (QUALITY tables of the MS, not a product) needs MS metadata and
+is not run.  The flags go back to the MS once.  15 subbands in parallel, 2 processes each.
+Verified: production's post-AOFlagger flag version (flags.applycal_1, 5 591 520 rows x 192 x 4) and
+the fast one are bitwise identical (2026-12-02 main input; production ran the executable on the
+concatenated MS); executable vs bindings on the same subband MS also bitwise identical (18, 55,
+82 MHz).  `--aoflagger-python ''` runs the executable on each subband MS instead.
 
 ## Step 2: sky model (`add_sky_model.main`)
 
@@ -115,7 +135,8 @@ per channel in lockstep and evaluates the pending requests of all SPWs with fuse
 `gpu_bandpass.solve_spw_converged` (StefCal to convergence) is an option: it reaches the chi2
 minimum, which differs from CASA's unconverged solution by up to a few sigma on some solutions
 (validate.py FAIL), so it is not the default.  The table is written with casacore, `.B.flagged` by
-the production function, applycal in numpy into in-memory SubbandData.
+the production function; applycal calibrates the SubbandData directories in place (numba, one pass)
+and adds its flags to FLAG of the subband MSs.
 
 ## Step 4: delay diagnostic
 

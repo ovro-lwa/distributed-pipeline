@@ -18,14 +18,20 @@ import numpy as np
 TILE_ROWS = 10922
 
 
+def save_flags(flag: np.ndarray, flag_row: np.ndarray, prefix: str) -> str:
+    """Save FLAG and FLAG_ROW arrays as <prefix>.flag.npy and <prefix>.flag_row.npy."""
+    np.save(f"{prefix}.flag.npy", flag)
+    np.save(f"{prefix}.flag_row.npy", flag_row)
+    return prefix
+
+
 def save_subband_flags(ms: str, prefix: str) -> str:
-    """Save FLAG and FLAG_ROW of a subband MS as <prefix>.flag.npy and <prefix>.flag_row.npy."""
+    """save_flags with FLAG and FLAG_ROW of a subband MS."""
     from casacore.tables import table
     t = table(ms, ack=False)
-    np.save(f"{prefix}.flag.npy", t.getcol("FLAG"))
-    np.save(f"{prefix}.flag_row.npy", t.getcol("FLAG_ROW"))
+    flag, flag_row = t.getcol("FLAG"), t.getcol("FLAG_ROW")
     t.close()
-    return prefix
+    return save_flags(flag, flag_row, prefix)
 
 
 def _create(path: str, nrow: int, ncorr: int, nchan: int):

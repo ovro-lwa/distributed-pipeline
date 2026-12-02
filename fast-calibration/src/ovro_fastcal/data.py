@@ -63,6 +63,15 @@ class SubbandData:
                    extra=meta.get("extra", {}), **arrays)
 
     @classmethod
+    def from_columns(cls, cols: Dict[str, np.ndarray], spw_id: int, name: str) -> "SubbandData":
+        """From prepare.read_subband output (keys data, flag, weight, uvw, antenna1, antenna2, time,
+        freqs, phase_dir); arrays are referenced, not copied."""
+        return cls(vis=cols["data"], flag=cols["flag"], weight=cols["weight"], uvw=cols["uvw"],
+                   antenna1=cols["antenna1"], antenna2=cols["antenna2"], time=cols["time"],
+                   freqs=np.asarray(cols["freqs"]), phase_centre=tuple(float(x) for x in cols["phase_dir"]),
+                   spw_id=spw_id, name=name)
+
+    @classmethod
     def from_ms(cls, ms: str, spw_id: int, data_column: str = "DATA") -> "SubbandData":
         """Read a single-SPW measurement set."""
         from casacore.tables import table

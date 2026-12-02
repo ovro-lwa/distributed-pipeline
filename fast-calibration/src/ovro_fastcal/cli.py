@@ -5,6 +5,7 @@ import argparse
 import logging
 import os
 import sys
+from datetime import datetime
 from typing import List, Optional
 
 from . import pipeline
@@ -12,7 +13,8 @@ from . import pipeline
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="OVRO-LWA fast calibration pipeline (CASA-equivalent bandpass)")
-    ap.add_argument("data_folder", help="directory with the 10-s calibration MSs")
+    ap.add_argument("data_folder", help="directory with the 10-s calibration MSs (with --watch: the staging "
+                                        "directory the archive files are extracted into)")
     ap.add_argument("--output-dir", required=True, help="parent output directory (production: PARENT_OUTPUT_DIR)")
     ap.add_argument("--scratch-dir", default="/dev/shm/fastcal", help="RAM-disk directory for subband MSs")
     ap.add_argument("--nproc", type=int, default=15, help="parallel subband workers")
@@ -22,7 +24,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--badants-python", default=None,
                     help="comma-separated interpreters for the MNC bad-antenna helper, tried in order")
     ap.add_argument("--single_source", default=None, help="restrict the sky model to one source")
-    ap.add_argument("--aoflagger-threads", type=int, default=2)
+    ap.add_argument("--aoflagger-threads", type=int, default=2,
+                    help="AOFlagger threads (executable -j) or processes (Python bindings) per subband")
+    ap.add_argument("--aoflagger-python", default="/opt/devel/pipeline/envs/development/bin/python",
+                    help="Python with AOFlagger's bindings (>= 3.2.1) for the strategy run; '' runs the "
+                         "aoflagger executable on each subband MS instead (same flags, slower)")
     ap.add_argument("--keep-scratch", action="store_true", help="keep subband MSs and arrays")
     ap.add_argument("--write-calibrated-ms", action="store_true",
                     help="also write per-subband calibrated MSs (<subband>_cal.ms, DATA calibrated)")
@@ -33,7 +39,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                     help="keep intermediate images (production --skip_cleanup)")
     ap.add_argument("--no_move_results", action="store_true")
     ap.add_argument("--gpus", default="0", help="comma-separated GPU ids for the imager")
-    ap.add_argument("--cpus", default=None, help="taskset CPU list for the imager processes (e.g. 0-23)")
+    ap.add_argument("--cpus", default="0-23", help="cores of the run (pools and imager), e.g. 0-23")
+    ap.add_argument("--imager-cpus", default=None,
+                    help="imager's share of --cpus during imaging (e.g. 0-15); the delay step, QA and plots "
+                         "then use the remaining cores")
     ap.add_argument("--gpu-cache-dir", default=None,
                     help="persistent directory for the imager's request files and CuPy kernel cache")
     ap.add_argument("--casarc", default=None, help="CASARCFILES for the imager environment")
@@ -45,18 +54,56 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--gpu-workers", type=int, default=1, help="concurrent GPU solver processes")
     ap.add_argument("--gpu-mode", default="casa", choices=["casa", "converged"],
                     help="casa: CASA's iteration scheme (matches production); converged: chi2 minimum (StefCal)")
+    ap.add_argument("--watch", action="store_true",
+                    help="start on arrival: poll the archive for the scheduler's file choice (--date, --t0) and "
+                         "stage and prepare each subband as soon as its files are complete")
+    ap.add_argument("--slow-dir", default="/lustre/pipeline/slow", help="archive root polled with --watch")
+    ap.add_argument("--date", default=None, help="archive date directory (YYYY-MM-DD) for --watch")
+    ap.add_argument("--t0", default=None,
+                    help="scheduler target time for --watch, UTC (HH:MM:SS on --date, or YYYY-MM-DDTHH:MM:SS)")
+    ap.add_argument("--poll-seconds", type=float, default=2.0, help="archive poll interval with --watch")
+    ap.add_argument("--stable-polls", type=int, default=2,
+                    help="polls without a size change before a file counts as complete (--watch)")
+    ap.add_argument("--arrival-timeout", type=float, default=3600.0,
+                    help="seconds to wait for missing subbands before continuing without them (--watch)")
     ap.add_argument("-v", "--verbose", action="store_true")
     return ap.parse_args(argv)
+
+
+def parse_cpus(spec: str) -> List[int]:
+    """taskset-style CPU list ('0-15,20,22-23') as a list of core ids."""
+    out: List[int] = []
+    for part in spec.split(","):
+        part = part.strip()
+        if "-" in part:
+            lo, hi = part.split("-")
+            out.extend(range(int(lo), int(hi) + 1))
+        elif part:
+            out.append(int(part))
+    return out
+
+
+def arrival_options(a: argparse.Namespace) -> pipeline.ArrivalOptions:
+    """ArrivalOptions from --watch arguments (--date and --t0 required)."""
+    if not a.date or not a.t0:
+        raise SystemExit("--watch needs --date and --t0")
+    t0 = datetime.fromisoformat(a.t0 if "T" in a.t0 else f"{a.date}T{a.t0}")
+    return pipeline.ArrivalOptions(slow_dir=a.slow_dir, date=a.date, t0=t0, poll_seconds=a.poll_seconds,
+                                   stable_polls=a.stable_polls, timeout_seconds=a.arrival_timeout)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     a = parse_args(argv)
     logging.getLogger("ovro_fastcal").setLevel(logging.DEBUG if a.verbose else logging.INFO)
+    if a.watch and not logging.getLogger().handlers:
+        # the production log file is set up once all files are staged; log the arrival phase to the console
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
     bad = None if a.bad_antennas is None else [int(x) for x in a.bad_antennas.split(",") if x.strip()]
     imaging_overrides = {"gpus": tuple(int(g) for g in a.gpus.split(",") if g.strip()),
                          "scratch_dir": a.gpu_cache_dir or os.path.join(a.scratch_dir, "imaging"), "nice": 10}
-    if a.cpus:
-        imaging_overrides["cpu_affinity"] = a.cpus
+    cpus = parse_cpus(a.cpus)
+    imager_cpus = parse_cpus(a.imager_cpus) if a.imager_cpus else None
+    imaging_overrides["cpu_affinity"] = a.imager_cpus or a.cpus
     if a.casarc:
         imaging_overrides["extra_env"] = {"CASARCFILES": a.casarc}
     if a.gpu_python:
@@ -69,10 +116,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     opts = pipeline.Options(input_dir=os.path.abspath(a.data_folder), output_base=os.path.abspath(a.output_dir),
                             scratch_dir=a.scratch_dir, nproc=a.nproc, bad_antennas=bad,
                             skip_mnc_flagging=a.skip_mnc_flagging, single_source=a.single_source,
-                            aoflagger_threads=a.aoflagger_threads, keep_scratch=a.keep_scratch,
+                            aoflagger_threads=a.aoflagger_threads,
+                            aoflagger_python=a.aoflagger_python or None, keep_scratch=a.keep_scratch,
                             skip_delay=a.skip_delay_calibration, skip_imaging=a.skip_imaging, skip_qa=a.skip_qa,
                             no_move_results=a.no_move_results, skip_cleanup=a.skip_cleanup,
-                            qa_workers=a.qa_workers, write_calibrated_ms=a.write_calibrated_ms, imaging_overrides=imaging_overrides, **run_opts)
+                            qa_workers=a.qa_workers, write_calibrated_ms=a.write_calibrated_ms, cpus=cpus, imager_cpus=imager_cpus,
+                            imaging_overrides=imaging_overrides, **run_opts)
+    if a.watch:
+        opts.arrival = arrival_options(a)
     ctx = pipeline.run(opts)
     return 0 if ctx.get("success") else 1
 

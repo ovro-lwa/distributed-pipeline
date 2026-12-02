@@ -27,12 +27,13 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from . import applycal, bandpass, caltable, flagging, flagversions, model, plots, prepare, production, qa, selection, solvedata
+from . import applycal, bandpass, caltable, data, flagging, flagversions, model, plots, prepare, production, qa, selection, solvedata
 
 log = logging.getLogger(__name__)
 
@@ -48,7 +49,8 @@ class Options:
                                       "/opt/devel/pipeline/envs/development/bin/python")
     skip_mnc_flagging: bool = False
     single_source: Optional[str] = None
-    aoflagger_threads: int = 2
+    aoflagger_threads: int = 2                    # executable: -j; Python bindings: processes per subband
+    aoflagger_python: Optional[str] = "/opt/devel/pipeline/envs/development/bin/python"   # None: executable
     keep_scratch: bool = False
     skip_cleanup: bool = False
     qa_workers: int = 12
@@ -64,10 +66,37 @@ class Options:
     skip_imaging: bool = False
     skip_qa: bool = False
     no_move_results: bool = False
+    cpus: Sequence[int] = tuple(range(24))        # cores of the run (calim: 24-47 belong to the data recorders)
+    imager_cpus: Optional[Sequence[int]] = None   # imager's share during imaging; delay, QA, plots get the rest
+    arrival: Optional["ArrivalOptions"] = None    # start on file arrival (cli --watch) instead of a staged input_dir
     timings: Dict[str, float] = field(default_factory=dict)
 
 
-CPUS = list(range(24))      # calim nodes: cores 24-47 belong to the data recorders
+@dataclass
+class ArrivalOptions:
+    """Start-on-arrival mode: poll the archive for the scheduler's file choice (arrival.select_files) and
+    stage and prepare every subband as soon as its own files are complete; Options.input_dir is the
+    staging directory."""
+    slow_dir: str                                 # archive root, <slow_dir>/<band>MHz/<date>/<HH>/
+    date: str                                     # archive date directory, YYYY-MM-DD
+    t0: datetime                                  # scheduler target time (UTC): first files at or after it
+    poll_seconds: float = 2.0
+    stable_polls: int = 2
+    timeout_seconds: float = 3600.0               # give up waiting for missing subbands after this
+
+
+
+
+def side_cpus(opts: Options) -> List[int]:
+    """Cores for the work that overlaps imaging (delay, QA, bandpass plots): opts.cpus minus the imager's share."""
+    rest = [c for c in opts.cpus if not opts.imager_cpus or c not in set(opts.imager_cpus)]
+    return rest or list(opts.cpus)
+
+
+def _pin_thread(cpus: Optional[Sequence[int]]) -> None:
+    """Restrict the calling thread (and the threads it starts) to `cpus` (Linux: per-thread affinity)."""
+    if cpus and hasattr(os, "sched_setaffinity"):
+        os.sched_setaffinity(0, set(cpus))
 WORKER_ENV = {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "KMP_BLOCKTIME": "0",
               "NUMPY_MADVISE_HUGEPAGE": "0"}
 
@@ -81,27 +110,77 @@ def _pool(n: int):
 # ---------------------------------------------------------------- step 1: per-subband preparation
 
 def prepare_subband(args) -> Dict:
-    """Build, rotate and flag one subband MS (worker)."""
-    files, out_ms, ctx_obs, bad_ants, aoflagger, strategy, threads = args
+    """Build, rotate and flag one subband MS; leave its solve inputs and subband data on the RAM disk (worker).
+
+    The MS is read once after chgcentre.  With the Python AOFlagger (flagger["python"]) the antenna
+    flags are applied to the arrays, the strategy runs on the uncalibrated SubbandData directory and
+    the final flags are written back to the MS once; with the executable, flagdata and AOFlagger act
+    on the MS and the read follows them.  The bandpass solve inputs (prepare.write_solve_inputs), the
+    flag backups that flagdata and applycal save, and the SubbandData directory that applycal
+    calibrates in place all come from that read."""
+    files, out_ms, spw_id, ctx_obs, bad_ants, flagger = args
     utils = production.module("pipeline_utils")
-    t0 = time.time()
+    tim: Dict[str, float] = {}
+    t = time.time()
+
+    def lap(name: str) -> None:
+        nonlocal t
+        now = time.time()
+        tim[name] = now - t
+        t = now
+
     prepare.build_subband_ms(files, out_ms)
-    t1 = time.time()
+    lap("build")
     if not utils.set_phase_center(out_ms, {"obs_info": ctx_obs}):
         raise RuntimeError(f"chgcentre failed for {out_ms}")
-    t2 = time.time()
-    flagversions.save_subband_flags(out_ms, out_ms.replace(".ms", "_flags_raw"))
-    nflag = flagging.flag_antennas(out_ms, bad_ants)
-    t3 = time.time()
-    flagging.run_aoflagger(out_ms, aoflagger, strategy, threads)
-    t4 = time.time()
-    solve_dir = prepare.export_solve_inputs(out_ms, out_ms.replace(".ms", "_solve"))
-    t5 = time.time()
-    meta = prepare.subband_metadata(out_ms)
-    return {"ms": out_ms, "solve_dir": solve_dir, "freqs": meta["freqs"], "times": meta["times"],
-            "n_rows_antflag": nflag,
-            "timings": {"build": t1 - t0, "chgcentre": t2 - t1, "flag_ants": t3 - t2, "aoflagger": t4 - t3,
-                        "export": t5 - t4}}
+    lap("chgcentre")
+    data_dir = out_ms.replace(".ms", "_data")
+    if flagger.get("python"):
+        cols = prepare.read_subband(out_ms)
+        lap("read")
+        flagversions.save_flags(cols["flag"], cols["flag_row"], out_ms.replace(".ms", "_flags_raw"))
+        rows = flagging.antenna_flag_rows(cols["antenna1"], cols["antenna2"], bad_ants)
+        cols["flag"][rows] = True
+        cols["flag_row"][rows] = True
+        nflag = int(rows.sum())
+        data.SubbandData.from_columns(cols, spw_id, os.path.basename(out_ms)).save(data_dir)
+        lap("flag_ants")
+        stats = flagging.run_aoflagger_python(data_dir, flagger["python"], flagger["strategy"], flagger["threads"])
+        cols["flag"] = np.load(os.path.join(data_dir, "flag.npy"))
+        lap("aoflagger")
+        from casacore.tables import table
+        tb = table(out_ms, readonly=False, ack=False)
+        tb.putcol("FLAG", cols["flag"])
+        tb.putcol("FLAG_ROW", cols["flag_row"])
+        tb.close()
+    else:
+        flagversions.save_subband_flags(out_ms, out_ms.replace(".ms", "_flags_raw"))
+        nflag = flagging.flag_antennas(out_ms, bad_ants)
+        lap("flag_ants")
+        flagging.run_aoflagger(out_ms, flagger["executable"], flagger["strategy"], flagger["threads"])
+        lap("aoflagger")
+        cols = prepare.read_subband(out_ms)
+        data.SubbandData.from_columns(cols, spw_id, os.path.basename(out_ms)).save(data_dir)
+        stats = {}
+    flagversions.save_flags(cols["flag"], cols["flag_row"], out_ms.replace(".ms", "_flags_preapply"))
+    solve_dir = prepare.write_solve_inputs(cols, out_ms.replace(".ms", "_solve"))
+    lap("export")
+    return {"ms": out_ms, "files": sorted(os.path.basename(f.rstrip("/")) for f in files),
+            "solve_dir": solve_dir, "data_dir": data_dir, "freqs": cols["freqs"],
+            "times": np.unique(cols["time"]), "n_rows_antflag": nflag, "aoflagger": stats, "timings": tim}
+
+
+def stage_and_prepare_subband(args) -> Dict:
+    """Stage one band's archive files into the input directory, then prepare_subband (worker, arrival mode)."""
+    from . import arrival
+    archive_files, input_dir, rest = args[0], args[1], args[2:]
+    t0 = time.time()
+    arrival.stage_files([Path(f) for f in archive_files], Path(input_dir))
+    staged = [os.path.join(input_dir, arrival.staged_name(f)) for f in archive_files]
+    out = prepare_subband((staged,) + tuple(rest))
+    out["timings"] = {"stage": time.time() - t0 - sum(out["timings"].values()), **out["timings"]}
+    out["prepared_at"] = time.time()
+    return out
 
 
 def resolve_bad_antennas(ctx: Dict, opts: Options) -> List[int]:
@@ -280,8 +359,10 @@ def write_bandpass(ctx: Dict, results: Sequence[Dict], subband_ms: Sequence[str]
 
 
 def apply_subband(args) -> Dict:
-    ms, out_dir, table_path, spw, calibrated_ms = args
+    """applycal of the .B(.flagged) table to one subband's data directory, in place (worker)."""
+    ms, data_dir, table_path, spw, calibrated_ms = args
     from casacore.tables import table
+    t0 = time.time()
     t = table(table_path, ack=False)
     q = t.query(f"SPECTRAL_WINDOW_ID=={spw}", sortlist="ANTENNA1")
     cp, fl = q.getcol("CPARAM"), q.getcol("FLAG")
@@ -289,12 +370,11 @@ def apply_subband(args) -> Dict:
     s = table(os.path.join(table_path, "SPECTRAL_WINDOW"), ack=False)
     sol_freq = s.getcell("CHAN_FREQ", spw)
     s.close()
-    freqs = prepare.subband_metadata(ms)["freqs"]
+    with open(os.path.join(data_dir, "meta.json")) as f:
+        freqs = np.asarray(json.load(f)["freqs"])
     J, bad = applycal.jones_at(cp, fl, sol_freq, freqs)
-    t0 = time.time()
-    flagversions.save_subband_flags(ms, ms.replace(".ms", "_flags_preapply"))
-    n = applycal.apply_to_subband(ms, spw, J, bad, out_dir, calibrated_ms)
-    return {"data": out_dir, "new_flags": n, "seconds": time.time() - t0}
+    n = applycal.apply_to_subband_data(data_dir, ms, J, bad, calibrated_ms)
+    return {"data": data_dir, "new_flags": n, "seconds": time.time() - t0}
 
 
 # ---------------------------------------------------------------- driver
@@ -321,8 +401,10 @@ def write_flag_versions(ctx: Dict, groups: Dict[str, List[str]], ms_list: Sequen
     flagversions.write_version_list(fv_dir, [("flagdata_1", t_flagdata), ("applycal_1", t_applycal)])
 
 
-def delay_step(ctx: Dict, sources: Sequence[model.PointSource], ms_list: Sequence[str], nant: int) -> None:
-    """Step 4: K diagnostic on the first integration of DATA (with the applycal flags)."""
+def delay_step(ctx: Dict, sources: Sequence[model.PointSource], ms_list: Sequence[str], nant: int,
+               cpus: Optional[Sequence[int]] = None) -> None:
+    """Step 4: K diagnostic on the first integration of DATA (with the applycal flags), on `cpus`."""
+    _pin_thread(cpus)
     from . import delay
     settings = delay.production_settings(ctx)
 
@@ -338,8 +420,12 @@ def delay_step(ctx: Dict, sources: Sequence[model.PointSource], ms_list: Sequenc
 
 
 def imaging_step(ctx: Dict, cal_data: Sequence[str], metadata_ms: str, opts: Options) -> bool:
-    """Step 5: production's QA images from the calibrated subband data (data.SubbandData directories)."""
+    """Step 5: production's QA images from the calibrated subband data (data.SubbandData directories).
+
+    With opts.imager_cpus the imager processes and the Stokes-I conversion (this thread) run on that
+    share, so the CPU parts of imaging are not slowed by the delay step, QA and plots."""
     from . import imaging
+    _pin_thread(opts.imager_cpus)
     config = imaging.ImagingConfig.from_production(**opts.imaging_overrides)
     obs = ctx["obs_info"]
     res = imaging.run_imaging(cal_data, Path(ctx["website_dir"]), date_str=obs["obs_date"], lst_str=obs["lst_hour"],
@@ -347,31 +433,125 @@ def imaging_step(ctx: Dict, cal_data: Sequence[str], metadata_ms: str, opts: Opt
     return bool(res.get("success"))
 
 
+def _prepare_jobs(groups: Dict[str, List[str]], scratch: str, obs: Dict, bad: Sequence[int], opts: Options,
+                  cfg) -> List[tuple]:
+    """prepare_subband arguments per subband (SPW id = position in frequency order)."""
+    return [(files, os.path.join(scratch, f"{sb}.ms"), i, obs, list(bad), _flagger(opts, cfg))
+            for i, (sb, files) in enumerate(groups.items())]
+
+
+def _flagger(opts: Options, cfg) -> Dict:
+    """AOFlagger settings for prepare_subband (production executable and strategy from pipeline_config)."""
+    return {"executable": cfg.AOFLAGGER_EXECUTABLE, "strategy": cfg.AOFLAGGER_STRATEGY_PATH,
+            "threads": opts.aoflagger_threads, "python": opts.aoflagger_python}
+
+
+def prepare_on_arrival(opts: Options, scratch: str, pool) -> Dict:
+    """Arrival mode: stage and prepare every subband as soon as its files are complete in the archive.
+
+    The phase centre (zenith at the observation midpoint) and the bad-antenna lookup need the
+    midpoint, which production derives from the names of all input files; here it is taken from the
+    first complete subband (all subbands share the integration timestamps) and checked against the
+    full input in adopt_arrival.  Returns the subband results and the arrival timeline."""
+    from . import arrival
+    utils = production.module("pipeline_utils")
+    cfg = production.module("pipeline_config")
+    a = opts.arrival
+    os.makedirs(opts.input_dir, exist_ok=True)
+    os.makedirs(scratch, exist_ok=True)
+    state: Dict = {"obs": None, "bad": None, "ctx": {}, "t_flagdata": None}
+    pending: Dict[int, object] = {}
+    t_start = time.time()
+
+    def on_ready(band: int, files: List[Path]) -> None:
+        if state["obs"] is None:
+            staged = [os.path.join(opts.input_dir, arrival.staged_name(f)) for f in files]
+            state["obs"] = utils.analyze_observation_metadata(staged)
+            state["ctx"] = {"obs_info": state["obs"]}
+            state["bad"] = resolve_bad_antennas(state["ctx"], opts)
+            state["t_flagdata"] = time.time()
+            log.info("Arrival: provisional midpoint %s from %d MHz; bad antennas (%d): %s",
+                     state["obs"]["obs_mid_time"].isot, band, len(state["bad"]), state["bad"])
+        expected = watcher.expected_bands()
+        spw = sorted(expected).index(band) if band in expected else len(expected)
+        job = ([str(f) for f in files], opts.input_dir, os.path.join(scratch, f"{band}MHz.ms"), spw, state["obs"],
+               state["bad"], _flagger(opts, cfg))
+        pending[band] = pool.apply_async(stage_and_prepare_subband, (job,))
+
+    watcher = arrival.ArrivalWatcher(a.slow_dir, a.date, a.t0, on_ready, poll_seconds=a.poll_seconds,
+                                     stable_polls=a.stable_polls)
+    ready = watcher.run(deadline=t_start + a.timeout_seconds)
+    t_all_ready = time.time()
+    results = {band: pending[band].get() for band in sorted(pending)}
+    if not results:
+        raise RuntimeError("Arrival mode: no subband became ready")
+    return {"subbands": results, "obs": state["obs"], "bad": state["bad"], "t_flagdata": state["t_flagdata"],
+            "bad_source": state["ctx"].get("bad_antennas_source"),
+            "timeline": {"start": t_start, "ready": {b: watcher.ready_at[b] for b in ready},
+                         "all_ready": t_all_ready, "prepared": {b: r["prepared_at"] for b, r in results.items()},
+                         "all_prepared": time.time()}}
+
+
+def adopt_arrival(ctx: Dict, pre: Dict, groups: Dict[str, List[str]], scratch: str, opts: Options,
+                  pool) -> List[Dict]:
+    """Check the arrival-mode preparation against the full context; redo the preparation if they differ."""
+    cfg = production.module("pipeline_config")
+    subbands = [pre["subbands"][b] for b in sorted(pre["subbands"])]
+    same_files = [s["files"] for s in subbands] == [sorted(os.path.basename(f) for f in files)
+                                                     for files in groups.values()]
+    same_mid = pre["obs"]["obs_mid_time"].isot == ctx["obs_info"]["obs_mid_time"].isot
+    if same_files and same_mid:
+        return subbands
+    log.warning("Arrival-mode preparation does not match the full input (midpoint %s vs %s, files %s); "
+                "preparing all subbands again.", pre["obs"]["obs_mid_time"].isot,
+                ctx["obs_info"]["obs_mid_time"].isot, "same" if same_files else "differ")
+    return pool.map(prepare_subband, _prepare_jobs(groups, scratch, ctx["obs_info"], ctx["bad_antennas"], opts, cfg))
+
+
 def run(opts: Options) -> Dict:
     """Run the pipeline on opts.input_dir; returns the production-style context (plus 'success')."""
     utils = production.module("pipeline_utils")
     cfg = production.module("pipeline_config")
     tim = opts.timings
+    scratch = os.path.join(opts.scratch_dir, time.strftime("%Y%m%d_%H%M%S"))
+    pre = None
+    workers = _pool(opts.nproc)          # preparation, (CPU solve) and applycal workers, spawned once
+    if opts.arrival is not None:
+        try:
+            pre = prepare_on_arrival(opts, scratch, workers)
+        except BaseException:
+            workers.terminate()
+            raise
+        tl = pre["timeline"]
+        tim["0_arrival_to_all_ready"] = tl["all_ready"] - tl["start"]
+        tim["1_data_preparation_after_all_ready"] = tl["all_prepared"] - tl["all_ready"]
     ctx = utils.initialize_context(opts.input_dir, opts.output_base, str(production.VENDOR_DIR))
     _share_production_log_handlers()
     ok = True
     plotter = None
     fv_future = None
-    scratch = os.path.join(opts.scratch_dir, os.path.basename(ctx["working_dir"]))
     try:
         ctx["antenna_mapping"] = utils.load_antenna_mapping()
         groups = prepare.group_by_subband(ctx["obs_info"]["ms_files"])
         os.makedirs(scratch, exist_ok=True)
-        bad = resolve_bad_antennas(ctx, opts)
-        t_flagdata = time.time()
+        if pre is not None:
+            bad, t_flagdata = pre["bad"], pre["t_flagdata"]
+            ctx["bad_antennas_source"] = pre["bad_source"]
+        else:
+            bad = resolve_bad_antennas(ctx, opts)
+            t_flagdata = time.time()
         log.info("Bad antennas (%d): %s", len(bad), bad)
         ctx["bad_antennas"] = bad
 
         t0 = time.time()
-        jobs = [(files, os.path.join(scratch, f"{sb}.ms"), ctx["obs_info"], bad, cfg.AOFLAGGER_EXECUTABLE,
-                 cfg.AOFLAGGER_STRATEGY_PATH, opts.aoflagger_threads) for sb, files in groups.items()]
-        with _pool(min(opts.nproc, len(jobs))) as p:
-            subbands = p.map(prepare_subband, jobs)
+        if pre is not None:
+            subbands = adopt_arrival(ctx, pre, groups, scratch, opts, workers)
+            tl = pre["timeline"]
+            log.info("Arrival mode: subbands ready at +%s s, all ready +%.1f s, all prepared +%.1f s after start",
+                     ", ".join(f"{b}:{t - tl['start']:.0f}" for b, t in sorted(tl["ready"].items())),
+                     tl["all_ready"] - tl["start"], tl["all_prepared"] - tl["start"])
+        else:
+            subbands = workers.map(prepare_subband, _prepare_jobs(groups, scratch, ctx["obs_info"], bad, opts, cfg))
         ms_list = [s["ms"] for s in subbands]
         tim["1_data_preparation"] = time.time() - t0
 
@@ -390,8 +570,7 @@ def run(opts: Options) -> Dict:
         else:
             jobs = [(m, sources, uvrange, nant, refant, cfg.BANDPASS_MIN_SNR,
                      m.replace(".ms", "_model_flags.npz") if opts.keep_scratch else None) for m in ms_list]
-            with _pool(min(opts.nproc, len(jobs))) as p:
-                results = p.map(solve_subband, jobs)
+            results = workers.map(solve_subband, jobs)
         tim["3a_bandpass_solve"] = time.time() - t0
         t0 = time.time()
         bp_path = write_bandpass(ctx, results, ms_list, refant)
@@ -402,16 +581,19 @@ def run(opts: Options) -> Dict:
         table_to_apply = flagged if flagged and os.path.exists(flagged) else bp_path
         if flagged:
             ctx["calibration_tables"]["bandpass_flagged"] = flagged
-            plotter = plots.BandpassPlots(bp_path, flagged, ctx, n_workers=opts.plot_workers, cpus=CPUS).start()
+            plotter = plots.BandpassPlots(bp_path, flagged, ctx, n_workers=opts.plot_workers,
+                                           cpus=side_cpus(opts)).start()
         ctx["calibration_tables"]["bandpass"] = table_to_apply
         tim["3b_bandpass_flagging"] = time.time() - t0
 
         t0 = time.time()
-        cal_data = [m.replace(".ms", "_calibrated") for m in ms_list]
+        cal_data = [s["data_dir"] for s in subbands]
         cal_ms = [m.replace(".ms", "_cal.ms") if opts.write_calibrated_ms else None for m in ms_list]
         jobs = [(m, d, table_to_apply, i, c) for i, (m, d, c) in enumerate(zip(ms_list, cal_data, cal_ms))]
-        with _pool(min(opts.nproc, len(jobs))) as p:
-            p.map(apply_subband, jobs)
+        applied = workers.map(apply_subband, jobs)
+        workers.close()
+        log.info("applycal: %d visibilities newly flagged (antenna-polarisations without solutions)",
+                 sum(a["new_flags"] for a in applied))
         ctx["calibrated_data"] = cal_data
         tim["3c_applycal"] = time.time() - t0
         fv_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="flagversions")
@@ -419,7 +601,7 @@ def run(opts: Options) -> Dict:
 
         # delay (CPU, MS reads) and imaging (GPU subprocesses) are independent: run them concurrently;
         # QA of each image starts as soon as the imager has written it
-        qa_pool = None if opts.skip_qa else qa.QAWorkerPool(ctx, n_workers=opts.qa_workers, cpus=CPUS)
+        qa_pool = None if opts.skip_qa else qa.QAWorkerPool(ctx, n_workers=opts.qa_workers, cpus=side_cpus(opts))
         watcher = None
         if qa_pool is not None and not opts.skip_imaging:
             watcher = FitsWatcher([ctx["web_spec_dir"], ctx["web_scint_dir"], ctx["web_allsky_dir"]], qa_pool.submit)
@@ -432,7 +614,8 @@ def run(opts: Options) -> Dict:
             return r
 
         with ThreadPoolExecutor(max_workers=2) as ex:
-            fut_delay = None if opts.skip_delay else ex.submit(timed, "4_delay", delay_step, ctx, sources, ms_list, nant)
+            fut_delay = None if opts.skip_delay else ex.submit(timed, "4_delay", delay_step, ctx, sources, ms_list, nant,
+                                                                 side_cpus(opts))
             fut_img = None if opts.skip_imaging else ex.submit(timed, "5_imaging", imaging_step, ctx, cal_data,
                                                                 ms_list[0], opts)
             if fut_delay is not None:
@@ -464,6 +647,7 @@ def run(opts: Options) -> Dict:
         log.exception("Fast calibration failed")
         ok = False
     finally:
+        workers.terminate()                  # no-op after a normal close; stops workers after a failure
         production.finalize(ctx, ok, skip_cleanup=opts.skip_cleanup, no_move_results=opts.no_move_results)
         if ok and not opts.keep_scratch:
             shutil.rmtree(scratch, ignore_errors=True)
