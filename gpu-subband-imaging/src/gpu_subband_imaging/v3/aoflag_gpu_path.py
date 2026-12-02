@@ -309,6 +309,31 @@ def load_flagger(module_file: str = "", strategy: Optional[str] = None, pin: str
     return ag
 
 
+def use_kernel_cache() -> str:
+    """Where the GPU flagger keeps its compiled kernels: AOFLAG_GPU_CACHE_DIR when set, else <CUPY_CACHE_DIR>/aoflag_gpu
+    (the deploy's persistent CuPy cache, e.g. on /fast, warmed by deploy/warm_cupy_cache.py) -- not TTCalX's default in
+    /dev/shm, which a reboot empties (a cold cache costs one ~30 s compile in the first band-hour).  Sets the variable
+    for this process and returns it ("" = TTCalX's default)."""
+    d = os.environ.get("AOFLAG_GPU_CACHE_DIR") or (
+        os.path.join(os.environ["CUPY_CACHE_DIR"], "aoflag_gpu") if os.environ.get("CUPY_CACHE_DIR") else "")
+    if d:
+        os.environ["AOFLAG_GPU_CACHE_DIR"] = d
+    return d
+
+
+def warm_kernels(ag) -> Dict:
+    """Compile (or load from the cache) the flagger's kernels with a tiny call; returns its COMPILE_INFO."""
+    import cupy as cp
+    amp = cp.zeros((2, 1, 8, 4), cp.float32)
+    ag.flag_hour_amp(amp, cp.zeros((2, 1, 8), cp.uint8))
+    return compile_info(ag)
+
+
+def compile_info(ag) -> Dict:
+    """The flagger's COMPILE_INFO (seconds, cache hit, key per device and defines) with JSON-safe keys."""
+    return {str(k): v for k, v in dict(getattr(ag, "COMPILE_INFO", {}) or {}).items()}
+
+
 def kernel_provenance(ag) -> Dict:
     """The flagger's own provenance (TTCalX aoflag_gpu.provenance()), or at least its file."""
     if hasattr(ag, "provenance"):

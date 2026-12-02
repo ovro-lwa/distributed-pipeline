@@ -653,6 +653,7 @@ class Engine:
         t0 = time.perf_counter()
         if q.get("mem_gb"):
             os.environ["AOFLAG_GPU_MEM_GB"] = str(q["mem_gb"])
+        agp.use_kernel_cache()
         ag = None
         try:
             import cupy as cp
@@ -660,6 +661,7 @@ class Engine:
             ag = agp.load_flagger(q.get("module") or "", q.get("strategy"), q.get("pin") or "")
             stats = agp.flag_buffer(ag, q["buffer"], block=int(q.get("block", 2048)))
             stats["kernels"] = agp.kernel_provenance(ag)
+            stats["compile"] = agp.compile_info(ag)
         finally:
             agp.free(ag)
         stats["engine_s"] = round(time.perf_counter() - t0, 2)

@@ -23,6 +23,10 @@ Run it with the imager venv's python on the node, with the CUPY_CACHE_DIR of the
 
 (setup_node.sh does this with GSI_WARM_CUPY=1).  It prints the number of kernel files added to the cache; a
 second run should add none.
+
+It also compiles the GPU AOFlagger's kernels (v3.aoflag_engine gpu: TTCalX ttcalx_imager.aoflag_gpu, the module of
+--aoflag-module when given) into <CUPY_CACHE_DIR>/aoflag_gpu, where the engine looks for them (skipped, with a
+message, when the imager's TTCalX has no GPU AOFlagger; --no-aoflag skips it).
 """
 import argparse
 import math
@@ -158,12 +162,29 @@ def warm_hour(band, rng, log, nsnap=6):
     log(f"  {band} MHz hour stage: {time.perf_counter() - t0:.1f} s")
 
 
+def warm_aoflag(module: str, log) -> None:
+    """The GPU AOFlagger's kernels into <CUPY_CACHE_DIR>/aoflag_gpu (v3/aoflag_gpu_path.use_kernel_cache)."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+    from gpu_subband_imaging.v3 import aoflag_gpu_path as agp
+    d = agp.use_kernel_cache()
+    try:
+        ag = agp.load_flagger(module)
+    except agp.FlaggerUnavailable as e:
+        log(f"warm_cupy_cache: GPU AOFlagger skipped ({e})")
+        return
+    info = agp.warm_kernels(ag)
+    prov = agp.kernel_provenance(ag)
+    log(f"warm_cupy_cache: GPU AOFlagger kernels {str(prov.get('source_sha256'))[:12]} in {d}: {info}")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--bands", default=None,
                    help="comma-separated bands (default: one per geometry tier of bands.PIXEL_TIERS)")
     p.add_argument("--no-hour", action="store_true", help="snapshot kernels only")
     p.add_argument("--no-v5", action="store_true", help="without TTCALX_V5=1 (the v4 imager settings)")
+    p.add_argument("--no-aoflag", action="store_true", help="do not compile the GPU AOFlagger kernels")
+    p.add_argument("--aoflag-module", default="", help="the GPU AOFlagger module file (v3.aoflag_gpu_module)")
     a = p.parse_args(argv)
     cache = os.environ.get("CUPY_CACHE_DIR")
     if not cache:
@@ -193,6 +214,8 @@ def main(argv=None):
             cp.get_default_memory_pool().set_limit(size=0)     # the engine's before_hour
             warm_hour(band, rng, log)
             cp.get_default_memory_pool().set_limit(size=int(float(os.environ.get("GSI_GPU_IMAGER_MEM_GB", "10")) * 1e9))
+    if not a.no_aoflag:
+        warm_aoflag(a.aoflag_module, log)
     n1 = _count(cache)
     log(f"warm_cupy_cache: {n1 - n0} kernel file(s) added to {cache} ({n1} now) in {time.perf_counter() - t0:.0f} s")
     return 0

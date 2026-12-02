@@ -294,3 +294,21 @@ def test_flag_buffer_equals_flag_hour_per_correlation(tmp_path):
     assert np.array_equal(got, ref)
     assert stats["n_cross"] == buf.cross.size and stats["skipped_fully_flagged"] >= 1
     buf.close()
+
+
+def test_kernel_cache_follows_the_cupy_cache(monkeypatch, tmp_path):
+    monkeypatch.delenv("AOFLAG_GPU_CACHE_DIR", raising=False)
+    monkeypatch.setenv("CUPY_CACHE_DIR", str(tmp_path / "cupy"))
+    assert agp.use_kernel_cache() == str(tmp_path / "cupy" / "aoflag_gpu")
+    assert os.environ["AOFLAG_GPU_CACHE_DIR"] == str(tmp_path / "cupy" / "aoflag_gpu")
+    monkeypatch.setenv("AOFLAG_GPU_CACHE_DIR", str(tmp_path / "own"))         # an explicit setting wins
+    assert agp.use_kernel_cache() == str(tmp_path / "own")
+    monkeypatch.delenv("AOFLAG_GPU_CACHE_DIR")
+    monkeypatch.delenv("CUPY_CACHE_DIR")
+    assert agp.use_kernel_cache() == "" and "AOFLAG_GPU_CACHE_DIR" not in os.environ
+
+
+def test_compile_info_is_json_safe():
+    ag = SimpleNamespace(COMPILE_INFO={(0, ""): dict(seconds=1.5, cache_hit=False, key="k")})
+    assert json.loads(json.dumps(agp.compile_info(ag))) == {"(0, '')": dict(seconds=1.5, cache_hit=False, key="k")}
+    assert agp.compile_info(SimpleNamespace()) == {}
