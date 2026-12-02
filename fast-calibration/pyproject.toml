@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ovro-fastcal"
+version = "0.1.0"
+description = "Fast OVRO-LWA daily bandpass calibration, equivalent to the CASA production pipeline"
+requires-python = ">=3.8"
+dependencies = [
+    "numpy>=1.20",
+    "python-casacore>=3.4",
+    "astropy>=5.0",
+    "scipy>=1.6",
+    "h5py",
+    "matplotlib",
+    "tqdm",
+    "numba>=0.55",
+    # CASA 6.5 modular (casatools, casatasks) is required by the production modules reused here
+    # (component lists, imstat/imfit in QA); it is provided by the py38_orca_nkosogor environment.
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+ovro-fastcal = "ovro_fastcal.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
