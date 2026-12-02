@@ -8,8 +8,8 @@ casatools/src/code/synthesis/MeasurementComponents and msvis/MSVis):
     (SolvableVisCal::reParseSolintForVI2: DBL_MAX), so each SPW is one chunk holding all integrations
     (one solution interval per SPW).
   * Calibrating layer (CalibratingVi2.cc, CalSolvingVi2): WEIGHT_SPECTRUM from SIGMA
-    (resetWeightsUsingSigma; SIGMA is the same for every row and correlation of these data, so the
-    weights are the WEIGHT column up to one constant factor), then VisEquation::collapse2, which for a
+    (resetWeightsUsingSigma: 1/SIGMA^2, not the WEIGHT column; weights_from_sigma), then
+    VisEquation::collapse2, which for a
     normalizable term (B) calls divideCorrByModel per integration: for every unflagged sample with
     |M| > 0, V := V/M (double-precision division, rounded to single), W := W |M|^2 (single precision),
     M := 1; flagged samples get W := 0.  The row WEIGHT becomes the channel median of W per
@@ -63,6 +63,13 @@ def baseline_slots(a1: np.ndarray, a2: np.ndarray, time: np.ndarray, nant: int,
     slot[tint[rows], rank[pair]] = rows
     ordered = pairs[np.argsort(first, kind="stable")]
     return ordered // nant, ordered % nant, slot
+
+
+def weights_from_sigma(sigma: np.ndarray) -> np.ndarray:
+    """VisBufferImpl2::resetWeightsUsingSigma: 1.0f / square(SIGMA) in single precision, 0 for SIGMA <= 0."""
+    s = np.asarray(sigma, np.float32)
+    with np.errstate(divide="ignore"):
+        return np.where(s > 0, np.float32(1.0) / (s * s), np.float32(0.0)).astype(np.float32)
 
 
 def divide_by_model(xp, V, M, W):
@@ -199,7 +206,8 @@ def average_spw(data: np.ndarray, model: np.ndarray, flag: np.ndarray, weight: n
     """CASA's solve data of one SPW from MS columns (host, numpy; the CPU solver path).
 
     data (nrow, nchan, 4); model (nrow, nchan) Stokes-I model; flag (nrow, nchan, 4) (rows outside the
-    uvrange selection flagged); weight (nrow, 4).  Autocorrelations are excluded.  Returns vis, model
+    uvrange selection flagged); weight (nrow, 4): the solve weights, weights_from_sigma(SIGMA) as CASA.
+    Autocorrelations are excluded.  Returns vis, model
     (npair, nchan, 2) complex64, w (npair, nchan, 2) float32, a1, a2 (npair,) and the solution time."""
     rows = np.nonzero(np.asarray(a1) != np.asarray(a2))[0]
     pa1, pa2, slot = baseline_slots(a1[rows], a2[rows], time[rows], nant)

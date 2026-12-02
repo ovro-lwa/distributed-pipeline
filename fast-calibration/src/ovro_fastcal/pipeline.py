@@ -279,7 +279,7 @@ def solve_subband(args) -> Dict:
     t2 = time.time()
     sel = selection.select_rows(v["uvw"], v["ref_freq"], uvrange)
     keep = sel | (v["antenna1"] == v["antenna2"])
-    sd = solvedata.average_spw(v["data"][keep], mdl[keep], v["flag"][keep], v["weight"][keep],
+    sd = solvedata.average_spw(v["data"][keep], mdl[keep], v["flag"][keep], solvedata.weights_from_sigma(v["sigma"][keep]),
                                v["antenna1"][keep], v["antenna2"][keep], v["time"][keep],
                                v["time_centroid"][keep], nant)
     t3 = time.time()

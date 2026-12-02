@@ -30,7 +30,7 @@ def _fast(x, flag):
     nant = x["ant_xyz"].shape[0]
     sel = selection.select_rows(x["uvw"], float(x["ref_freq"]), UVRANGE)
     keep = sel | (x["antenna1"] == x["antenna2"])
-    sd = solvedata.average_spw(x["data"][keep], x["model"][keep], flag[keep], x["weight"][keep],
+    sd = solvedata.average_spw(x["data"][keep], x["model"][keep], flag[keep], solvedata.weights_from_sigma(x["sigma"][keep]),
                                x["antenna1"][keep], x["antenna2"][keep], x["time"][keep],
                                x["time_centroid"][keep], nant)
     sol = bandpass.solve_spw(sd["vis"], sd["model"], sd["w"], sd["a1"], sd["a2"], nant, int(x["refant"]))

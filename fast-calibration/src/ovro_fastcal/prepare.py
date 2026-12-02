@@ -95,7 +95,7 @@ def read_visibilities(ms: str) -> Dict[str, np.ndarray]:
     from casacore.tables import table
     t = table(ms, ack=False)
     out = {c.lower(): t.getcol(c) for c in ("ANTENNA1", "ANTENNA2", "TIME", "TIME_CENTROID", "UVW", "FLAG",
-                                         "WEIGHT", "DATA")}
+                                         "WEIGHT", "SIGMA", "DATA")}
     t.close()
     out.update(subband_metadata(ms))
     f = table(os.path.join(ms, "FIELD"), ack=False)
@@ -127,7 +127,8 @@ def read_antenna_positions(ms: str) -> np.ndarray:
 
 SOLVE_INPUT_ARRAYS = ("vis", "w", "uvw", "antenna1", "antenna2", "time", "time_centroid", "wmed_cross",
                       "row_flagged")
-SUBBAND_COLUMNS = ("DATA", "FLAG", "FLAG_ROW", "WEIGHT", "UVW", "ANTENNA1", "ANTENNA2", "TIME", "TIME_CENTROID")
+SUBBAND_COLUMNS = ("DATA", "FLAG", "FLAG_ROW", "WEIGHT", "SIGMA", "UVW", "ANTENNA1", "ANTENNA2", "TIME",
+                   "TIME_CENTROID")
 
 
 def read_subband(ms: str) -> Dict[str, np.ndarray]:
@@ -147,8 +148,8 @@ def read_subband(ms: str) -> Dict[str, np.ndarray]:
 def write_solve_inputs(cols: Dict[str, np.ndarray], out_dir: str) -> str:
     """Write the bandpass solve inputs of one subband (columns from read_subband) as .npy files.
 
-    Cross-correlations, XX/YY only.  vis (complex64) and the solve weights w (float32: WEIGHT, 0 where
-    flagged) are stored channel-major, (nchan, nrow, 2), the layout the GPU solver uses; flagged
+    Cross-correlations, XX/YY only.  vis (complex64) and the solve weights w (float32: 1/SIGMA^2 as CASA's
+    calibrating layer sets them (solvedata.weights_from_sigma), 0 where flagged) are stored channel-major, (nchan, nrow, 2), the layout the GPU solver uses; flagged
     visibilities are zeroed.  For the solution time (solvedata.averaged_time_centroid) also the
     channel-median weights of XY and YX (wmed_cross, (nrow, 2)) and whether a row is completely flagged
     (row_flagged).  The solver (another process, possibly on the GPU) memory-maps them instead of
@@ -159,7 +160,7 @@ def write_solve_inputs(cols: Dict[str, np.ndarray], out_dir: str) -> str:
     a1, a2 = cols["antenna1"], cols["antenna2"]
     rows = np.nonzero(a1 != a2)[0]
     nchan = cols["data"].shape[1]
-    weight = cols["weight"].astype(np.float32, copy=False)
+    weight = solvedata.weights_from_sigma(cols["sigma"])
     vis = np.empty((nchan, rows.size, 2), np.complex64)
     w = np.empty((nchan, rows.size, 2), np.float32)
     nok_cross = np.empty((rows.size, 2), np.int64)

@@ -96,8 +96,9 @@ defaults: solnorm=False, minblperant=4, refantmode='flex', fillgaps=0, parang=Fa
   model 1.  The solver therefore sees one SolveDataBuffer per SPW with one row per baseline.
   Its chi2 differs from the per-integration chi2 sum_t W |V - g M g*|^2 only by a constant (same
   gradient and Hessian), but CASA's convergence test, the initial guess and PARAMERR follow the
-  averaged data.  The weights come from SIGMA (resetWeightsUsingSigma); SIGMA is the same for every
-  row here, so the fast pipeline uses WEIGHT (a constant factor; rounding-level difference only).
+  averaged data.  The weights are 1/SIGMA^2 (resetWeightsUsingSigma, single precision), not the WEIGHT
+  column; with SIGMA = 9999 everywhere this is a constant factor, but it sets the rounding of the
+  sums behind the solution TIME (products ~5e9 s x weight summed over 61776 baselines).
 * One solution per SPW (15 intervals), solved channel by channel (B: freqDepPar), parallel hands only
   (SolveDataBuffer::enforceSolveWeights phandonly=true: cross-hand weights 0).
 * Initial guess (GJones::guessPar, once per SPW): the averaged V/M of the last channel; baselines to
