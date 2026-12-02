@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -66,11 +66,13 @@ def calibrate(data: np.ndarray, flag: np.ndarray, a1: np.ndarray, a2: np.ndarray
 
 
 def apply_to_subband_data(data_dir: str, ms: str, J: np.ndarray, bad: np.ndarray,
-                          calibrated_ms: Optional[str] = None) -> int:
+                          calibrated_ms: Optional[str] = None, ms_files: Sequence[str] = ()) -> int:
     """Calibrate the SubbandData directory `data_dir` (uncalibrated, written by the preparation step) in place.
 
     Also adds the new flags to FLAG of the subband MS `ms` (only if there are any) and with
-    `calibrated_ms` writes a copy of `ms` whose DATA holds the calibrated visibilities.
+    `calibrated_ms` writes a copy of `ms` whose DATA holds the calibrated visibilities.  A subband MS of the
+    direct preparation holds only the first integration (prepare.write_first_integration_ms): its rows get
+    their flags, and the calibrated MS is built from the input files `ms_files` instead.
     Returns the number of newly flagged visibilities."""
     import json
     from casacore.tables import table
@@ -86,10 +88,9 @@ def apply_to_subband_data(data_dir: str, ms: str, J: np.ndarray, bad: np.ndarray
     new = apply_bandpass(np.asarray(vis), np.asarray(flag), a1, a2, J.astype(np.complex64), bad)
     vis.flush()
     flag.flush()
+    from . import prepare
     if new:
-        t = table(ms, readonly=False, ack=False)
-        t.putcol("FLAG", np.asarray(flag))
-        t.close()
+        prepare.write_ms_flags(ms, np.asarray(flag))
     meta["calibrated"] = True
     meta.setdefault("extra", {})["ms"] = ms
     with open(os.path.join(data_dir, "meta.json"), "w") as f:
@@ -97,8 +98,19 @@ def apply_to_subband_data(data_dir: str, ms: str, J: np.ndarray, bad: np.ndarray
     if calibrated_ms:
         if os.path.exists(calibrated_ms):
             shutil.rmtree(calibrated_ms)
-        shutil.copytree(ms, calibrated_ms)
-        o = table(calibrated_ms, readonly=False, ack=False)
-        o.putcol("DATA", np.asarray(vis))
-        o.close()
+        with table(ms, ack=False) as t:
+            complete = t.nrows() == vis.shape[0]
+        if complete:
+            shutil.copytree(ms, calibrated_ms)
+            o = table(calibrated_ms, readonly=False, ack=False)
+            o.putcol("DATA", np.asarray(vis))
+            o.close()
+        else:
+            if not ms_files:
+                raise ValueError(f"{ms} holds {vis.shape[0]} rows only in part: the input files are needed "
+                                 "to write the calibrated MS")
+            cols = {"data": vis, "flag": flag, "uvw": np.load(os.path.join(data_dir, "uvw.npy")),
+                    "flag_row": np.load(os.path.join(data_dir, "flag_row.npy")),
+                    "phase_dir": prepare.read_phase_centre(ms)}
+            prepare.write_full_ms(ms_files, calibrated_ms, cols)
     return new

@@ -15,7 +15,7 @@ import importlib
 import os
 import sys
 from pathlib import Path
-from typing import Dict, Iterator, Sequence
+from typing import Dict, Iterator, List, Optional, Sequence
 
 import numpy as np
 
@@ -106,3 +106,26 @@ def finalize(ctx: Dict, success: bool, skip_cleanup: bool, no_move_results: bool
 def config_dict() -> Dict:
     cfg = module("pipeline_config")
     return {k: getattr(cfg, k) for k in dir(cfg) if k.isupper()}
+
+
+def chgcentre_command(obs_info: Dict, ms_path: str = "<subband>") -> Optional[List[str]]:
+    """The chgcentre command production's set_phase_center would run for `ms_path`: [binary, ms, RA, Dec]
+    (RA/Dec strings of the zenith at the observation midpoint or of the configured source), or None when
+    no phase centre is configured.  Computed by production's own function with its command runner
+    replaced by a recorder, so the strings are production's to the last digit."""
+    utils = module("pipeline_utils")
+    recorded: List[List[str]] = []
+    original = utils.run_command
+
+    def record(cmd, *_args, **_kw):
+        recorded.append([str(c) for c in cmd])
+        return True
+
+    utils.run_command = record
+    try:
+        ok = utils.set_phase_center(ms_path, {"obs_info": obs_info})
+    finally:
+        utils.run_command = original
+    if not ok:
+        raise RuntimeError("production set_phase_center failed to determine the phase centre")
+    return recorded[0] if recorded else None

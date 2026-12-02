@@ -16,6 +16,17 @@ import numpy as np
 ARRAYS = ("vis", "flag", "weight", "uvw", "antenna1", "antenna2", "time")
 
 
+def _maps_file(arr: np.ndarray, path: str) -> bool:
+    """True if `arr` is the whole writable memory map of the .npy file `path` (not a part or a copy of it)."""
+    if not isinstance(arr, np.memmap) or getattr(arr, "filename", None) is None or arr.mode not in ("r+", "w+"):
+        return False
+    if not os.path.exists(path) or not os.path.samefile(arr.filename, path):
+        return False
+    on_disk = np.load(path, mmap_mode="r")
+    return (on_disk.shape == arr.shape and on_disk.dtype == arr.dtype and arr.flags.c_contiguous
+            and arr.offset == on_disk.offset)
+
+
 @dataclass
 class SubbandData:
     """Visibilities of one subband (one SPW) for all integrations.
@@ -41,10 +52,16 @@ class SubbandData:
     extra: Dict = field(default_factory=dict)
 
     def save(self, path: str) -> str:
-        """Write to directory `path` (created); returns path."""
+        """Write to directory `path` (created); returns path.  Arrays that are already memory maps of their
+        file in `path` are flushed instead of written again."""
         os.makedirs(path, exist_ok=True)
         for k in ARRAYS:
-            np.save(os.path.join(path, f"{k}.npy"), np.ascontiguousarray(getattr(self, k)))
+            target = os.path.join(path, f"{k}.npy")
+            arr = getattr(self, k)
+            if _maps_file(arr, target):        # already that file (prepare.read_raw_subband): flush, don't rewrite
+                arr.flush()
+                continue
+            np.save(target, np.ascontiguousarray(arr))
         meta = {"freqs": np.asarray(self.freqs).tolist(), "phase_centre": [float(x) for x in self.phase_centre],
                 "spw_id": int(self.spw_id), "name": self.name, "calibrated": bool(self.calibrated),
                 "extra": self.extra}

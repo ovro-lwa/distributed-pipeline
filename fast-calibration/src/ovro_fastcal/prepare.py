@@ -15,7 +15,7 @@ import os
 import re
 import shutil
 from collections import defaultdict
-from typing import Dict, List, Sequence
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 
@@ -90,9 +90,28 @@ def subband_metadata(ms: str) -> Dict[str, np.ndarray]:
     return {"freqs": freqs, "ref_freq": ref_freq, "times": times}
 
 
-def read_visibilities(ms: str) -> Dict[str, np.ndarray]:
-    """Columns needed by the solve, plus the phase centre (after chgcentre)."""
+DIRECT_EXTRA_ARRAYS = ("flag_row", "sigma", "time_centroid")   # saved next to a SubbandData by the direct preparation
+
+
+def read_visibilities(ms: str, data_dir: Optional[str] = None) -> Dict[str, np.ndarray]:
+    """Columns needed by the solve, plus the phase centre (after chgcentre).
+
+    With `data_dir` and a subband MS that holds only part of the rows (direct preparation), the rows come
+    from the uncalibrated SubbandData directory and its extra arrays instead."""
     from casacore.tables import table
+    if data_dir and os.path.exists(os.path.join(data_dir, "sigma.npy")):
+        with table(ms, ack=False) as t:
+            partial = t.nrows() < np.load(os.path.join(data_dir, "time.npy"), mmap_mode="r").shape[0]
+        if partial:
+            d = {k: np.load(os.path.join(data_dir, f"{k}.npy")) for k in
+                 ("vis", "flag", "weight", "uvw", "antenna1", "antenna2", "time") + DIRECT_EXTRA_ARRAYS}
+            d["data"] = d.pop("vis")
+            del d["flag_row"]
+            d.update(subband_metadata(ms))
+            d["times"] = np.unique(d["time"])
+            d["phase_dir"] = read_phase_centre(ms)
+            d["ant_xyz"] = read_antenna_positions(ms)
+            return d
     t = table(ms, ack=False)
     out = {c.lower(): t.getcol(c) for c in ("ANTENNA1", "ANTENNA2", "TIME", "TIME_CENTROID", "UVW", "FLAG",
                                          "WEIGHT", "SIGMA", "DATA")}
@@ -123,6 +142,14 @@ def read_antenna_positions(ms: str) -> np.ndarray:
     out = a.getcol("POSITION")
     a.close()
     return out
+
+
+def read_telescope_name(ms: str) -> str:
+    """OBSERVATION TELESCOPE_NAME of the first row ('' if none)."""
+    from casacore.tables import table
+    with table(os.path.join(ms, "OBSERVATION"), ack=False) as o:
+        names = o.getcol("TELESCOPE_NAME")
+    return str(names[0]) if len(names) else ""
 
 
 SOLVE_INPUT_ARRAYS = ("vis", "w", "uvw", "antenna1", "antenna2", "time", "time_centroid", "wmed_cross",
@@ -202,6 +229,143 @@ def load_solve_inputs(in_dir: str) -> Dict[str, np.ndarray]:
     out["ref_freq"] = float(meta["ref_freq"])
     out["phase_dir"] = np.asarray(meta["phase_dir"])
     return out
+
+
+# ---------------------------------------------------------------- direct preparation (no subband MS build)
+
+RAW_SMALL_COLUMNS = ("FLAG_ROW", "WEIGHT", "SIGMA", "UVW", "ANTENNA1", "ANTENNA2", "TIME", "TIME_CENTROID")
+
+
+def _read_raw_file(path: str, vis: np.ndarray, flag: np.ndarray) -> Dict[str, np.ndarray]:
+    """DATA and FLAG of one input MS into the given (rows, nchan, ncorr) views; returns its small columns."""
+    from casacore.tables import table
+    t = table(path, ack=False)
+    try:
+        if t.nrows() != vis.shape[0]:
+            raise ValueError(f"{path}: {t.nrows()} rows, expected {vis.shape[0]}")
+        t.getcolnp("DATA", vis)
+        t.getcolnp("FLAG", flag)
+        return {c.lower(): t.getcol(c) for c in RAW_SMALL_COLUMNS}
+    finally:
+        t.close()
+
+
+def read_raw_subband(files: Sequence[str], out_dir: Optional[str] = None, threads: int = 1) -> Dict[str, np.ndarray]:
+    """The columns read_subband returns, read directly from a subband's input MSs (no concatenated MS).
+
+    Rows are the files' rows in file order (= build_subband_ms), FIELD_ID 0 implied; DATA and FLAG go
+    straight into vis.npy / flag.npy of `out_dir` (the SubbandData directory, created; memory-mapped, so
+    nothing is copied again when it is saved) or into memory without `out_dir`.  The phase centre is the
+    input's (FIELD PHASE_DIR of files[0]): rephase.rephase_columns does chgcentre's rotation.  Every
+    file must have the subband's SPECTRAL_WINDOW and the same number of rows.  `threads` > 1 reads
+    files concurrently."""
+    from casacore.tables import table
+    if not files:
+        raise ValueError("no input files")
+    with table(files[0], ack=False) as t:
+        n1 = t.nrows()
+        ncorr = t.getcell("DATA", 0).shape[1] if n1 else 4
+    meta = subband_metadata_from_file(files[0])
+    nchan = meta["freqs"].size
+    nrow = n1 * len(files)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+        vis = np.lib.format.open_memmap(os.path.join(out_dir, "vis.npy"), "w+", np.complex64, (nrow, nchan, ncorr))
+        flag = np.lib.format.open_memmap(os.path.join(out_dir, "flag.npy"), "w+", bool, (nrow, nchan, ncorr))
+    else:
+        vis = np.empty((nrow, nchan, ncorr), np.complex64)
+        flag = np.empty((nrow, nchan, ncorr), bool)
+    sl = [slice(k * n1, (k + 1) * n1) for k in range(len(files))]
+    if threads > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(min(threads, len(files))) as pool:
+            parts = list(pool.map(lambda k: _read_raw_file(files[k], vis[sl[k]], flag[sl[k]]), range(len(files))))
+    else:
+        parts = [_read_raw_file(f, vis[s], flag[s]) for f, s in zip(files, sl)]
+    out = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
+    for f in files[1:]:
+        if not np.array_equal(subband_metadata_from_file(f)["freqs"], meta["freqs"]):
+            raise ValueError(f"{f}: channel frequencies differ from {files[0]}")
+    out.update(data=vis, flag=flag, freqs=meta["freqs"], ref_freq=meta["ref_freq"], times=np.unique(out["time"]),
+               phase_dir=read_phase_centre(files[0]))
+    return out
+
+
+def subband_metadata_from_file(ms: str) -> Dict[str, np.ndarray]:
+    """Channel frequencies and REF_FREQUENCY of a single-SPW MS (no main-table read)."""
+    from casacore.tables import table
+    with table(os.path.join(ms, "SPECTRAL_WINDOW"), ack=False) as s:
+        return {"freqs": s.getcol("CHAN_FREQ")[0], "ref_freq": float(s.getcol("REF_FREQUENCY")[0])}
+
+
+def write_first_integration_ms(first_file: str, out_ms: str, cols: Dict[str, np.ndarray]) -> int:
+    """The subband MS of the direct preparation: the first input file with its rows as chgcentre leaves them.
+
+    Copies `first_file` and writes DATA and UVW of its rows (the first rows of `cols`, already rotated),
+    FIELD_ID 0 and the new FIELD PHASE_DIR, so that it equals the first integration of the subband MS that
+    build_subband_ms + chgcentre produce.  Later steps read only that integration from the MS (the delay
+    step) or its subtables (tables, imaging metadata); the visibilities of all integrations live in the
+    SubbandData directory.  Returns the number of rows."""
+    from casacore.tables import table
+    if os.path.exists(out_ms):
+        shutil.rmtree(out_ms)
+    shutil.copytree(first_file, out_ms)
+    t = table(out_ms, readonly=False, ack=False)
+    try:
+        n = t.nrows()
+        t.putcol("DATA", np.ascontiguousarray(cols["data"][:n]))
+        t.putcol("UVW", np.ascontiguousarray(cols["uvw"][:n]))
+        t.putcol("FIELD_ID", np.zeros(n, np.int32))
+    finally:
+        t.close()
+    write_phase_dir(out_ms, cols["phase_dir"])
+    return n
+
+
+def write_full_ms(files: Sequence[str], out_ms: str, cols: Dict[str, np.ndarray]) -> int:
+    """A complete subband MS (build_subband_ms of `files`) holding the rows of `cols`: DATA (or the given
+    visibilities), UVW, FLAG, FLAG_ROW and PHASE_DIR.  For --write-calibrated-ms with the direct
+    preparation and for comparisons with the MS path; returns the number of rows."""
+    from casacore.tables import table
+    n = build_subband_ms(files, out_ms)
+    t = table(out_ms, readonly=False, ack=False)
+    try:
+        if n != cols["uvw"].shape[0]:
+            raise ValueError(f"{out_ms}: {n} rows, the arrays have {cols['uvw'].shape[0]}")
+        for col, key in (("DATA", "data"), ("UVW", "uvw"), ("FLAG", "flag"), ("FLAG_ROW", "flag_row")):
+            if key in cols:
+                t.putcol(col, np.asarray(cols[key]))
+    finally:
+        t.close()
+    write_phase_dir(out_ms, cols["phase_dir"])
+    return n
+
+
+def write_phase_dir(ms: str, phase_dir: Sequence[float]) -> None:
+    """FIELD PHASE_DIR of every field row := phase_dir (what chgcentre writes; DELAY_DIR and REFERENCE_DIR
+    are left as they are)."""
+    from casacore.tables import table
+    with table(os.path.join(ms, "FIELD"), readonly=False, ack=False) as f:
+        pd = f.getcol("PHASE_DIR")
+        pd[:, 0, 0], pd[:, 0, 1] = phase_dir[0], phase_dir[1]
+        f.putcol("PHASE_DIR", pd)
+
+
+def write_ms_flags(ms: str, flag: np.ndarray, flag_row: Optional[np.ndarray] = None) -> int:
+    """FLAG (and FLAG_ROW) of a subband MS from the subband arrays.  The MS may hold only the first rows of
+    the arrays (write_first_integration_ms); those rows are written.  Returns the number of rows."""
+    from casacore.tables import table
+    t = table(ms, readonly=False, ack=False)
+    try:
+        n = t.nrows()
+        if n > flag.shape[0]:
+            raise ValueError(f"{ms} has {n} rows, the flags {flag.shape[0]}")
+        t.putcol("FLAG", np.ascontiguousarray(flag[:n]))
+        if flag_row is not None:
+            t.putcol("FLAG_ROW", np.ascontiguousarray(flag_row[:n]))
+        return n
+    finally:
+        t.close()
 
 
 def rows_per_file(ms: str) -> int:
