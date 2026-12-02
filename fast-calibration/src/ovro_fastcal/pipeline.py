@@ -61,6 +61,10 @@ class Options:
     aoflag_gpu_path: str = site_config.AOFLAG_GPU_PATH   # sys.path entry with ttcalx_imager.aoflag_gpu
     aoflag_gpu_pin: str = site_config.AOFLAG_GPU_PIN     # source-hash / commit prefix of the accepted kernels
     aoflag_gpu_timeout: float = 600.0             # a subband waits this long for a GPU server, then runs on the CPU
+    prepare_mode: str = "direct"                  # "direct": arrays from the input MSs; "ms": build + chgcentre + read
+    uvw_engine: str = "chgcentre"                 # direct: new UVW by "chgcentre" -only-uvw (bitwise) or "measures"
+    read_threads: int = 1                         # direct: input files read concurrently per subband
+    rotate_threads: int = 1                       # direct: numba threads of the phase rotation per subband
     keep_scratch: bool = False
     skip_cleanup: bool = False
     qa_workers: int = 16
@@ -118,13 +122,32 @@ WORKER_ENV = {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THRE
               "NUMPY_MADVISE_HUGEPAGE": "0"}
 
 
-def _pool(n: int):
-    """Spawned worker pool with single-threaded numeric libraries (no oversubscription across workers)."""
+def _pool(n: int, extra_env: Optional[Dict[str, str]] = None):
+    """Spawned worker pool with single-threaded numeric libraries (no oversubscription across workers);
+    `extra_env` is set for the workers only."""
     os.environ.update(WORKER_ENV)
-    return mp.get_context("spawn").Pool(processes=n)
+    saved = {k: os.environ.get(k) for k in (extra_env or {})}
+    os.environ.update(extra_env or {})
+    try:
+        return mp.get_context("spawn").Pool(processes=n)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 # ---------------------------------------------------------------- step 1: per-subband preparation
+
+def _write_casarc(directory: str) -> str:
+    """A casarc pointing casacore at site_config.MEASURES_DIRECTORY (chgcentre's measures data)."""
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, "casarc")
+    with open(path, "w") as f:
+        f.write(f"measures.directory: {site_config.MEASURES_DIRECTORY}\n")
+    return path
+
 
 BAD_ANTENNAS_FILE = "bad_antennas.json"
 
@@ -151,15 +174,21 @@ def wait_bad_antennas(path: str, timeout: float = 900.0, poll: float = 0.05) -> 
 
 
 def prepare_subband(args) -> Dict:
-    """Build, rotate and flag one subband MS; leave its solve inputs and subband data on the RAM disk (worker).
+    """Prepare one subband (worker): phase rotation, antenna flags and AOFlagger; leaves its solve inputs
+    and SubbandData directory on the RAM disk.
 
-    The MS is read once after chgcentre.  With the Python AOFlagger (flagger["python"]) the antenna
-    flags are applied to the arrays, the strategy runs on the uncalibrated SubbandData directory and
-    the final flags are written back to the MS once; with the executable, flagdata and AOFlagger act
-    on the MS and the read follows them.  The bandpass solve inputs (prepare.write_solve_inputs), the
-    flag backups that flagdata and applycal save, and the SubbandData directory that applycal
-    calibrates in place all come from that read."""
+    flagger["direct"] (``--prepare direct``, prepare_subband_direct): the input MSs are read straight into
+    the arrays and rotated there with chgcentre's arithmetic; no concatenated subband MS is built.
+    Otherwise (``--prepare ms``) the subband MS is built, rotated with the chgcentre binary (production's
+    set_phase_center) and read once.  With the Python AOFlagger (flagger["python"], or the GPU servers) the
+    antenna flags are applied to the arrays, the strategy runs on the uncalibrated SubbandData directory and
+    the final flags are written back to the MS once; with the executable, flagdata and AOFlagger act on the
+    MS and the read follows them.  The bandpass solve inputs (prepare.write_solve_inputs), the flag backups
+    that flagdata and applycal save, and the SubbandData directory that applycal calibrates in place all
+    come from the same arrays."""
     files, out_ms, spw_id, ctx_obs, bad_ants, flagger = args     # bad_ants: list, or wait_bad_antennas path
+    if flagger.get("direct"):
+        return prepare_subband_direct(args)
     utils = production.module("pipeline_utils")
     tim: Dict[str, float] = {}
     t = time.time()
@@ -179,40 +208,8 @@ def prepare_subband(args) -> Dict:
     if flagger.get("python"):
         cols = prepare.read_subband(out_ms)
         lap("read")
-        flagversions.save_flags(cols["flag"], cols["flag_row"], out_ms.replace(".ms", "_flags_raw"))
-        if isinstance(bad_ants, str):
-            bad_ants = wait_bad_antennas(bad_ants)
-        rows = flagging.antenna_flag_rows(cols["antenna1"], cols["antenna2"], bad_ants)
-        cols["flag"][rows] = True
-        cols["flag_row"][rows] = True
-        nflag = int(rows.sum())
-        data.SubbandData.from_columns(cols, spw_id, os.path.basename(out_ms)).save(data_dir)
-        lap("flag_ants")
-        stats = None
-        if flagger.get("gpu_queue"):
-            from . import gpu_aoflag
-            try:
-                stats = gpu_aoflag.flag_on_gpu(flagger["gpu_queue"], os.path.basename(out_ms)[:-3], data_dir,
-                                               flagger["strategy"], timeout=flagger.get("gpu_timeout", 600.0))
-            except gpu_aoflag.GpuFlagUnavailable as e:
-                gpu_error = str(e)
-                log.warning("%s: GPU AOFlagger unavailable (%s); the CPU AOFlagger runs (same flags)",
-                            os.path.basename(out_ms), gpu_error)
-                # the CPU run starts from the antenna-flagged state; a new file, never a write into the one a
-                # withdrawn GPU request may still have mapped
-                gpu_aoflag.restore_flags(data_dir, cols["flag"])
-        if stats is None:
-            stats = flagging.run_aoflagger_python(data_dir, flagger["python"], flagger["strategy"], flagger["threads"])
-            stats["engine"] = "cpu"
-            if flagger.get("gpu_queue"):
-                stats["gpu_fallback"] = gpu_error
-        cols["flag"] = np.load(os.path.join(data_dir, "flag.npy"))
-        lap("aoflagger")
-        from casacore.tables import table
-        tb = table(out_ms, readonly=False, ack=False)
-        tb.putcol("FLAG", cols["flag"])
-        tb.putcol("FLAG_ROW", cols["flag_row"])
-        tb.close()
+        nflag, stats = _flag_arrays(cols, out_ms, data_dir, spw_id, bad_ants, flagger, lap)
+        prepare.write_ms_flags(out_ms, cols["flag"], cols["flag_row"])
     else:
         flagversions.save_subband_flags(out_ms, out_ms.replace(".ms", "_flags_raw"))
         if isinstance(bad_ants, str):
@@ -224,6 +221,111 @@ def prepare_subband(args) -> Dict:
         cols = prepare.read_subband(out_ms)
         data.SubbandData.from_columns(cols, spw_id, os.path.basename(out_ms)).save(data_dir)
         stats = {}
+    return _export_subband(files, out_ms, data_dir, cols, nflag, stats, tim, lap)
+
+
+def prepare_subband_direct(args) -> Dict:
+    """prepare_subband without a concatenated subband MS (``--prepare direct``, worker).
+
+    The subband's input MSs are read straight into the SubbandData arrays (prepare.read_raw_subband),
+    rotated to production's phase centre with chgcentre's arithmetic (rephase.rephase_columns; the UVW
+    by the chgcentre binary on a metadata-only MS, or by casacore measures), then flagged exactly as in
+    prepare_subband.  The subband MS that later steps open for its subtables and the delay step's first
+    integration is the first input file with its rows rotated (prepare.write_first_integration_ms),
+    written in a thread while the flags are computed."""
+    from concurrent.futures import ThreadPoolExecutor
+    files, out_ms, spw_id, ctx_obs, bad_ants, flagger = args
+    opts = flagger["direct"]
+    tim: Dict[str, float] = {}
+    t = time.time()
+
+    def lap(name: str) -> None:
+        nonlocal t
+        now = time.time()
+        tim[name] = now - t
+        t = now
+
+    data_dir = out_ms.replace(".ms", "_data")
+    cols = read_and_rephase(files, out_ms, data_dir, ctx_obs, opts, tim, lap)
+    with ThreadPoolExecutor(max_workers=1) as ms_writer:
+        ms_done = ms_writer.submit(prepare.write_first_integration_ms, files[0], out_ms, cols)
+        nflag, stats = _flag_arrays(cols, out_ms, data_dir, spw_id, bad_ants, flagger, lap)
+        ms_done.result()
+    prepare.write_ms_flags(out_ms, cols["flag"], cols["flag_row"])
+    return _export_subband(files, out_ms, data_dir, cols, nflag, stats, tim, lap)
+
+
+def read_and_rephase(files: Sequence[str], out_ms: str, data_dir: str, ctx_obs: Dict, opts: Dict,
+                     tim: Optional[Dict[str, float]] = None, lap=None) -> Dict:
+    """The direct preparation's input: the subband's input MSs read into `data_dir` (prepare.read_raw_subband)
+    and rotated to the phase centre production's set_phase_center would give chgcentre (rephase).
+    opts: read_threads, uvw_engine ("chgcentre" or "measures"), rotate_threads."""
+    from . import rephase
+    lap = lap or (lambda _name: None)
+    cols = prepare.read_raw_subband(files, data_dir, threads=opts.get("read_threads", 1))
+    lap("read")
+    cmd = production.chgcentre_command(ctx_obs, out_ms)
+    if cmd is not None:
+        _, _, ra_str, dec_str = cmd
+        extra = {}
+        if opts.get("uvw_engine") == "measures":
+            extra = dict(telescope=prepare.read_telescope_name(files[0]),
+                         antenna_xyz=prepare.read_antenna_positions(files[0]))
+        sub = rephase.rephase_columns(cols, ra_str, dec_str, files[0], engine=opts.get("uvw_engine", "chgcentre"),
+                                      chgcentre=cmd[0], work_ms=out_ms.replace(".ms", "_uvw.ms"),
+                                      threads=opts.get("rotate_threads", 1), **extra)
+        if tim is not None:
+            tim.update({f"rephase_{k}": round(v, 3) for k, v in sub.items()})
+    lap("rephase")
+    return cols
+
+
+def _flag_arrays(cols: Dict, out_ms: str, data_dir: str, spw_id: int, bad_ants, flagger: Dict, lap) -> Tuple[int, Dict]:
+    """Antenna flags and AOFlagger (Python bindings or GPU servers) on the arrays of one subband, saved as its
+    SubbandData directory; cols["flag"] holds the final flags afterwards.  Returns (antenna-flagged rows,
+    AOFlagger statistics)."""
+    raw_prefix = flagversions.save_flags(cols["flag"], cols["flag_row"], out_ms.replace(".ms", "_flags_raw"))
+    if isinstance(bad_ants, str):
+        bad_ants = wait_bad_antennas(bad_ants)
+    rows = flagging.antenna_flag_rows(cols["antenna1"], cols["antenna2"], bad_ants)
+    cols["flag"][rows] = True
+    cols["flag_row"][rows] = True
+    nflag = int(rows.sum())
+    data.SubbandData.from_columns(cols, spw_id, os.path.basename(out_ms)).save(data_dir)
+    if flagger.get("direct"):                 # what the subband MS would hold (CPU solve, calibrated MS)
+        for k in prepare.DIRECT_EXTRA_ARRAYS:
+            np.save(os.path.join(data_dir, f"{k}.npy"), cols[k])
+    lap("flag_ants")
+    stats = None
+    gpu_error = None
+    if flagger.get("gpu_queue"):
+        from . import gpu_aoflag
+        try:
+            stats = gpu_aoflag.flag_on_gpu(flagger["gpu_queue"], os.path.basename(out_ms)[:-3], data_dir,
+                                           flagger["strategy"], timeout=flagger.get("gpu_timeout", 600.0))
+        except gpu_aoflag.GpuFlagUnavailable as e:
+            gpu_error = str(e)
+            log.warning("%s: GPU AOFlagger unavailable (%s); the CPU AOFlagger runs (same flags)",
+                        os.path.basename(out_ms), gpu_error)
+            # the CPU run starts from the antenna-flagged state, rebuilt from the raw backup (a failed server
+            # may have written part of flag.npy, and cols["flag"] may map it); a new file, never a write into
+            # the one a withdrawn GPU request may still have mapped
+            start = np.load(f"{raw_prefix}.flag.npy")
+            start[rows] = True
+            gpu_aoflag.restore_flags(data_dir, start)
+    if stats is None:
+        stats = flagging.run_aoflagger_python(data_dir, flagger["python"], flagger["strategy"], flagger["threads"])
+        stats["engine"] = "cpu"
+        if flagger.get("gpu_queue"):
+            stats["gpu_fallback"] = gpu_error
+    cols["flag"] = np.load(os.path.join(data_dir, "flag.npy"))
+    lap("aoflagger")
+    return nflag, stats
+
+
+def _export_subband(files: Sequence[str], out_ms: str, data_dir: str, cols: Dict, nflag: int, stats: Dict,
+                    tim: Dict[str, float], lap) -> Dict:
+    """Flag backup before applycal and bandpass solve inputs of one prepared subband; its result record."""
     flagversions.save_flags(cols["flag"], cols["flag_row"], out_ms.replace(".ms", "_flags_preapply"))
     solve_dir = prepare.write_solve_inputs(cols, out_ms.replace(".ms", "_solve"))
     lap("export")
@@ -299,9 +401,9 @@ def sky_model(ctx: Dict, subbands: Sequence[Dict], single_source: Optional[str])
 def solve_subband(args) -> Dict:
     """Model prediction, CASA's model division and time averaging, and the CASA-replica solve for one
     subband (worker, --solver cpu)."""
-    ms, sources, uvrange, nant, refant, minsnr = args
+    ms, data_dir, sources, uvrange, nant, refant, minsnr = args
     t0 = time.time()
-    v = prepare.read_visibilities(ms)
+    v = prepare.read_visibilities(ms, data_dir)
     t1 = time.time()
     ra0, dec0 = v["phase_dir"]
     mdl = model.predict(sources, v["uvw"], v["freqs"], ra0, dec0)
@@ -459,7 +561,7 @@ def write_bandpass(ctx: Dict, results: Sequence[Dict], subband_ms: Sequence[str]
 def apply_subband(args) -> Dict:
     """applycal of the .B(.flagged) table to one subband's data directory, in place, and its entry of the
     imager's Stokes-I set (`stokes_i`, None: none) while the data are in memory (worker)."""
-    ms, data_dir, table_path, spw, calibrated_ms, stokes_i = args
+    ms, data_dir, table_path, spw, calibrated_ms, stokes_i, ms_files = args
     from casacore.tables import table
     t0 = time.time()
     t = table(table_path, ack=False)
@@ -472,7 +574,7 @@ def apply_subband(args) -> Dict:
     with open(os.path.join(data_dir, "meta.json")) as f:
         freqs = np.asarray(json.load(f)["freqs"])
     J, bad = applycal.jones_at(cp, fl, sol_freq, freqs)
-    n = applycal.apply_to_subband_data(data_dir, ms, J, bad, calibrated_ms)
+    n = applycal.apply_to_subband_data(data_dir, ms, J, bad, calibrated_ms, ms_files)
     if stokes_i:
         from . import _msread
         _msread.convert_subband_data(data.SubbandData.load(data_dir), stokes_i)
@@ -584,22 +686,32 @@ def restore_uncalibrated(args) -> str:
     """Rebuild one subband's data directory as the preparation left it (worker, --from-stage solve).
 
     applycal calibrates the directory in place and adds its flags to the MS; DATA of the MS is
-    unchanged and the flags before applycal are kept as the flag backup, so both are restored."""
-    ms, data_dir, spw_id = args
+    unchanged and the flags before applycal are kept as the flag backup, so both are restored.  A direct
+    preparation's MS holds only the first integration: the data are read and rotated again from `files`."""
+    ms, data_dir, spw_id, files, ctx_obs, direct = args
     from casacore.tables import table
-    cols = prepare.read_subband(ms)
     prefix = ms.replace(".ms", "_flags_preapply")
-    cols["flag"], cols["flag_row"] = np.load(f"{prefix}.flag.npy"), np.load(f"{prefix}.flag_row.npy")
-    tb = table(ms, readonly=False, ack=False)
-    tb.putcol("FLAG", cols["flag"])
-    tb.putcol("FLAG_ROW", cols["flag_row"])
-    tb.close()
-    shutil.rmtree(data_dir, ignore_errors=True)
+    with table(ms, ack=False) as t:
+        partial = t.nrows() < np.load(os.path.join(data_dir, "time.npy"), mmap_mode="r").shape[0]
+    if partial:      # direct preparation: the visibilities are read and rotated again from the input files
+        shutil.rmtree(data_dir, ignore_errors=True)
+        cols = read_and_rephase(files, ms, data_dir, ctx_obs, direct or {})
+        cols["flag"][:] = np.load(f"{prefix}.flag.npy")
+        cols["flag_row"] = np.load(f"{prefix}.flag_row.npy")
+        for k in prepare.DIRECT_EXTRA_ARRAYS:
+            np.save(os.path.join(data_dir, f"{k}.npy"), cols[k])
+    else:
+        cols = prepare.read_subband(ms)
+        cols["flag"], cols["flag_row"] = np.load(f"{prefix}.flag.npy"), np.load(f"{prefix}.flag_row.npy")
+        shutil.rmtree(data_dir, ignore_errors=True)
+    prepare.write_ms_flags(ms, cols["flag"], cols["flag_row"])
     return data.SubbandData.from_columns(cols, spw_id, os.path.basename(ms)).save(data_dir)
 
 
-def load_prepared(scratch: str, pool) -> Dict:
-    """Preparation results of a kept scratch directory, with the data directories made uncalibrated again."""
+def load_prepared(scratch: str, pool, groups: Optional[Dict[str, List[str]]] = None, obs_info: Optional[Dict] = None,
+                  opts: Optional["Options"] = None) -> Dict:
+    """Preparation results of a kept scratch directory, with the data directories made uncalibrated again
+    (`groups`, `obs_info`: the input files per subband and the observation, for a direct preparation)."""
     with open(os.path.join(scratch, PREPARED_FILE)) as f:
         rec = json.load(f)
     subbands = rec["subbands"]
@@ -609,7 +721,8 @@ def load_prepared(scratch: str, pool) -> Dict:
     for i, s in enumerate(subbands):
         with open(os.path.join(s["data_dir"], "meta.json")) as f:
             if json.load(f).get("calibrated"):
-                calibrated.append((s["ms"], s["data_dir"], i))
+                calibrated.append((s["ms"], s["data_dir"], i, list(groups.values())[i] if groups else [], obs_info,
+                                   _direct_options(opts) if opts else None))
     if calibrated:
         log.info("Restoring %d calibrated data directories to their state before applycal", len(calibrated))
         pool.map(restore_uncalibrated, calibrated)
@@ -630,7 +743,17 @@ def _flagger(opts: Options, cfg) -> Dict:
     """AOFlagger settings for prepare_subband (production executable and strategy from pipeline_config)."""
     return {"executable": cfg.AOFLAGGER_EXECUTABLE, "strategy": cfg.AOFLAGGER_STRATEGY_PATH,
             "threads": opts.aoflagger_threads, "python": opts.aoflagger_python,
-            "gpu_queue": getattr(opts, "_aoflag_queue", None), "gpu_timeout": opts.aoflag_gpu_timeout}
+            "gpu_queue": getattr(opts, "_aoflag_queue", None), "gpu_timeout": opts.aoflag_gpu_timeout,
+            "direct": _direct_options(opts)}
+
+
+def _direct_options(opts: Options) -> Optional[Dict]:
+    """Settings of the direct preparation (prepare_subband_direct), or None for the MS path.  The direct path
+    needs the array-based AOFlagger (Python bindings or GPU servers); with the aoflagger executable, which
+    works on an MS, the MS path is used."""
+    if opts.prepare_mode != "direct" or not opts.aoflagger_python:
+        return None
+    return {"uvw_engine": opts.uvw_engine, "read_threads": opts.read_threads, "rotate_threads": opts.rotate_threads}
 
 
 class GpuFlaggers:
@@ -810,7 +933,12 @@ def run(opts: Options) -> Dict:
     if opts.aoflagger_engine == "gpu" and not resume and opts.aoflagger_python:
         flaggers = GpuFlaggers(opts, scratch, production.module("pipeline_config").AOFLAGGER_STRATEGY_PATH)
         opts._aoflag_queue = flaggers.queue
-    workers = _pool(opts.nproc)          # preparation, (CPU solve) and applycal workers, spawned once
+    worker_env = None
+    if _direct_options(opts) and opts.uvw_engine == "measures":
+        # casacore's measures data of chgcentre for the workers' UVW (the CASA environment's own are stale)
+        worker_env = {"CASARCFILES": opts.imaging_overrides.get("extra_env", {}).get("CASARCFILES")
+                      or _write_casarc(scratch)}
+    workers = _pool(opts.nproc, worker_env)   # preparation, (CPU solve) and applycal workers, spawned once
     if opts.arrival is not None:
         try:
             pre = prepare_on_arrival(opts, scratch, workers)
@@ -836,7 +964,7 @@ def run(opts: Options) -> Dict:
         ctx["antenna_mapping"] = utils.load_antenna_mapping()
         groups = prepare.group_by_subband(ctx["obs_info"]["ms_files"])
         os.makedirs(scratch, exist_ok=True)
-        prepared = load_prepared(scratch, workers) if resume else None
+        prepared = load_prepared(scratch, workers, groups, ctx["obs_info"], opts) if resume else None
         t0 = time.time()
         if prepared is not None:
             bad, t_flagdata = prepared["bad_antennas"], prepared["t_flagdata"]
@@ -898,7 +1026,8 @@ def run(opts: Options) -> Dict:
             results = solve_on_gpu(ms_list, [s["solve_dir"] for s in subbands], sources, uvrange, nant, refant,
                                    cfg.BANDPASS_MIN_SNR, scratch, opts)
         else:
-            jobs = [(m, sources, uvrange, nant, refant, cfg.BANDPASS_MIN_SNR) for m in ms_list]
+            jobs = [(m, s["data_dir"], sources, uvrange, nant, refant, cfg.BANDPASS_MIN_SNR)
+                    for m, s in zip(ms_list, subbands)]
             results = workers.map(solve_subband, jobs)
         tim["3a_bandpass_solve"] = time.time() - t0
         cleaner.remove([s["solve_dir"] for s in subbands])
@@ -924,8 +1053,8 @@ def run(opts: Options) -> Dict:
         cal_data = [s["data_dir"] for s in subbands]
         cal_ms = [m.replace(".ms", "_cal.ms") if opts.write_calibrated_ms else None for m in ms_list]
         stokes_dir = None if opts.skip_imaging else os.path.join(scratch, "stokes_i")
-        jobs = [(m, d, table_to_apply, i, c, stokes_dir and _stokes_entry(stokes_dir, i))
-                for i, (m, d, c) in enumerate(zip(ms_list, cal_data, cal_ms))]
+        jobs = [(m, d, table_to_apply, i, c, stokes_dir and _stokes_entry(stokes_dir, i), files)
+                for i, (m, d, c, files) in enumerate(zip(ms_list, cal_data, cal_ms, groups.values()))]
         applied = workers.map(apply_subband, jobs)
         workers.close()
         log.info("applycal: %d visibilities newly flagged (antenna-polarisations without solutions)",

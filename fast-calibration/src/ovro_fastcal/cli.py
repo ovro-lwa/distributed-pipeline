@@ -48,6 +48,17 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--aoflag-gpu-timeout", type=float, default=600.0,
                     help="seconds a subband waits for a GPU flagging server (starting servers included) before "
                          "it runs on the CPU")
+    ap.add_argument("--prepare", dest="prepare_mode", default="direct", choices=["direct", "ms"],
+                    help="preparation: 'direct' reads the input MSs straight into the subband arrays and applies "
+                         "chgcentre's rotation there (no concatenated subband MS; default); 'ms' builds each subband "
+                         "MS, runs chgcentre on it and reads it (the earlier path, same products)")
+    ap.add_argument("--uvw-engine", default="chgcentre", choices=["chgcentre", "measures"],
+                    help="--prepare direct: new UVW from the chgcentre binary (-only-uvw on a metadata-only MS: "
+                         "bit-identical) or from python-casacore measures (agrees to ~1e-12 m)")
+    ap.add_argument("--read-threads", type=int, default=1,
+                    help="--prepare direct: input MSs of a subband read concurrently")
+    ap.add_argument("--rotate-threads", type=int, default=1,
+                    help="--prepare direct: numba threads of the phase rotation of a subband")
     ap.add_argument("--keep-scratch", action="store_true", help="keep subband MSs and arrays")
     ap.add_argument("--write-calibrated-ms", action="store_true",
                     help="also write per-subband calibrated MSs (<subband>_cal.ms, DATA calibrated)")
@@ -182,6 +193,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                             aoflagger_engine=a.aoflagger_engine, aoflag_gpus=a.aoflag_gpus,
                             aoflag_gpu_path=a.aoflag_gpu_path, aoflag_gpu_pin=a.aoflag_gpu_pin,
                             aoflag_gpu_timeout=a.aoflag_gpu_timeout,
+                            prepare_mode=a.prepare_mode,
+                            uvw_engine=a.uvw_engine, read_threads=a.read_threads, rotate_threads=a.rotate_threads,
                             skip_delay=a.skip_delay_calibration, skip_imaging=a.skip_imaging, skip_qa=a.skip_qa,
                             no_move_results=a.no_move_results, skip_cleanup=a.skip_cleanup,
                             qa_workers=a.qa_workers, side_nice=a.side_nice,
