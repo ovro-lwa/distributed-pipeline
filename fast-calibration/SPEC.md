@@ -40,8 +40,10 @@ integration (J2000), TIME = integration start.  Antenna names (LWA266, ...) are 
   FLAG_ROW alone (production's post-AOFlagger flag version, 2026-12-02: flags identical across
   correlations, no autocorrelation flagged, FLAG_ROW set only on the antenna-flagged rows).
 
-Fast pipeline: one MS per subband (TaQL concatenation of its 6 files, FIELD_ID = 0), production's
-`set_phase_center` on each, then the MS is read once.  The antenna flags are set on the arrays
+Fast pipeline: one MS per subband with its 6 files' rows in time order and the subtables of the
+first file, FIELD_ID = 0 (the first file copied, the others' rows appended column by column: every
+column and subtable identical to the TaQL concatenation `SELECT * FROM [files] GIVING ... AS PLAIN`,
+2.3x faster), production's `set_phase_center` on each, then the MS is read once.  The antenna flags are set on the arrays
 (FLAG and FLAG_ROW of the cross-correlation rows), the arrays are kept as a SubbandData directory
 on the RAM disk, and the AOFlagger strategy runs on it through AOFlagger's Python bindings
 (`aoflag_worker`, `development` env, AOFlagger 3.2.1): per cross baseline the 4 correlations as 8

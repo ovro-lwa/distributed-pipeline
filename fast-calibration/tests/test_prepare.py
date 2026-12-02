@@ -32,3 +32,35 @@ def test_write_solve_inputs_matches_numpy_definition(tmp_path):
     assert x["vis"].shape == (7, rows.size, 2)
     from ovro_fastcal import solvedata
     assert x["solution_time"] == solvedata.solution_time(w, cols["time"][rows], cols["time_centroid"][rows])
+
+
+def _small_ms(path, t0, rng):
+    from casacore.tables import default_ms, table
+    default_ms(str(path)).close()
+    t = table(str(path), readonly=False, ack=False)
+    t.addrows(6)
+    t.putcol("TIME", np.full(6, t0))
+    t.putcol("ANTENNA1", np.array([0, 0, 0, 1, 1, 2], np.int32))
+    t.putcol("ANTENNA2", np.array([0, 1, 2, 1, 2, 2], np.int32))
+    t.putcol("FIELD_ID", np.full(6, 3, np.int32))
+    t.putcol("UVW", rng.normal(size=(6, 3)))
+    t.close()
+
+
+def test_build_subband_ms_matches_taql_concatenation(tmp_path):
+    pytest.importorskip("casacore")
+    from casacore.tables import table
+    rng = np.random.default_rng(5)
+    files = []
+    for k in range(3):
+        files.append(str(tmp_path / f"f{k}.ms"))
+        _small_ms(files[-1], 5e9 + 10 * k, rng)
+    n = prepare.build_subband_ms(files, str(tmp_path / "new.ms"))
+    prepare.build_subband_ms_taql(files, str(tmp_path / "taql.ms"))
+    a, b = table(str(tmp_path / "new.ms"), ack=False), table(str(tmp_path / "taql.ms"), ack=False)
+    assert n == a.nrows() == b.nrows() == 18
+    for col in ("TIME", "ANTENNA1", "ANTENNA2", "UVW", "FIELD_ID", "FLAG_ROW"):
+        np.testing.assert_array_equal(a.getcol(col), b.getcol(col))
+    assert (a.getcol("FIELD_ID") == 0).all()
+    a.close()
+    b.close()

@@ -20,6 +20,7 @@ import json
 import logging
 import multiprocessing as mp
 import os
+import queue
 import shutil
 import subprocess
 import sys
@@ -117,6 +118,30 @@ def _pool(n: int):
 
 # ---------------------------------------------------------------- step 1: per-subband preparation
 
+BAD_ANTENNAS_FILE = "bad_antennas.json"
+
+
+def _write_json_atomic(path: str, obj: Dict) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f)
+    os.replace(tmp, path)
+
+
+def wait_bad_antennas(path: str, timeout: float = 900.0, poll: float = 0.05) -> List[int]:
+    """The bad-antenna list the main process writes to `path` (after its lookup), waiting for it."""
+    deadline = time.time() + timeout
+    while not os.path.exists(path):
+        if time.time() > deadline:
+            raise TimeoutError(f"no bad-antenna list in {path} after {timeout:.0f} s")
+        time.sleep(poll)
+    with open(path) as f:
+        rec = json.load(f)
+    if "error" in rec:
+        raise RuntimeError(f"bad-antenna lookup failed in the main process: {rec['error']}")
+    return [int(a) for a in rec["bad_antennas"]]
+
+
 def prepare_subband(args) -> Dict:
     """Build, rotate and flag one subband MS; leave its solve inputs and subband data on the RAM disk (worker).
 
@@ -126,7 +151,7 @@ def prepare_subband(args) -> Dict:
     on the MS and the read follows them.  The bandpass solve inputs (prepare.write_solve_inputs), the
     flag backups that flagdata and applycal save, and the SubbandData directory that applycal
     calibrates in place all come from that read."""
-    files, out_ms, spw_id, ctx_obs, bad_ants, flagger = args
+    files, out_ms, spw_id, ctx_obs, bad_ants, flagger = args     # bad_ants: list, or wait_bad_antennas path
     utils = production.module("pipeline_utils")
     tim: Dict[str, float] = {}
     t = time.time()
@@ -147,6 +172,8 @@ def prepare_subband(args) -> Dict:
         cols = prepare.read_subband(out_ms)
         lap("read")
         flagversions.save_flags(cols["flag"], cols["flag_row"], out_ms.replace(".ms", "_flags_raw"))
+        if isinstance(bad_ants, str):
+            bad_ants = wait_bad_antennas(bad_ants)
         rows = flagging.antenna_flag_rows(cols["antenna1"], cols["antenna2"], bad_ants)
         cols["flag"][rows] = True
         cols["flag_row"][rows] = True
@@ -163,6 +190,8 @@ def prepare_subband(args) -> Dict:
         tb.close()
     else:
         flagversions.save_subband_flags(out_ms, out_ms.replace(".ms", "_flags_raw"))
+        if isinstance(bad_ants, str):
+            bad_ants = wait_bad_antennas(bad_ants)
         nflag = flagging.flag_antennas(out_ms, bad_ants)
         lap("flag_ants")
         flagging.run_aoflagger(out_ms, flagger["executable"], flagger["strategy"], flagger["threads"])
@@ -270,6 +299,38 @@ def bandpass_flagging(ctx: Dict, bp_path: str) -> Optional[str]:
         return bpc.run_bandpass_flagging(bp_path, ctx["tables_dir"], ctx)
     finally:
         bpc.PLOTTING_AVAILABLE = saved
+
+
+class ScratchCleaner(threading.Thread):
+    """Removes scratch directories in the background at the lowest priority, as soon as the pipeline no
+    longer needs them, so that freeing tens of GB of RAM-disk pages overlaps the remaining steps
+    instead of following them.  Disabled (remove() ignored) when the scratch directory is kept."""
+
+    def __init__(self, enabled: bool):
+        super().__init__(name="scratch-cleaner", daemon=True)
+        self.enabled = enabled
+        self._queue: "queue.Queue[Optional[str]]" = queue.Queue()
+        if enabled:
+            self.start()
+
+    def remove(self, paths: Sequence[Optional[str]]) -> None:
+        if self.enabled:
+            for p in paths:
+                if p:
+                    self._queue.put(p)
+
+    def run(self) -> None:
+        _pin_thread(None, 19)
+        while True:
+            path = self._queue.get()
+            if path is None:
+                return
+            shutil.rmtree(path, ignore_errors=True)
+
+    def close(self) -> None:
+        if self.enabled and self.is_alive():
+            self._queue.put(None)
+            self.join()
 
 
 class FitsWatcher(threading.Thread):
@@ -495,10 +556,12 @@ def load_prepared(scratch: str, pool) -> Dict:
     return rec
 
 
-def _prepare_jobs(groups: Dict[str, List[str]], scratch: str, obs: Dict, bad: Sequence[int], opts: Options,
+def _prepare_jobs(groups: Dict[str, List[str]], scratch: str, obs: Dict, bad, opts: Options,
                   cfg) -> List[tuple]:
-    """prepare_subband arguments per subband (SPW id = position in frequency order)."""
-    return [(files, os.path.join(scratch, f"{sb}.ms"), i, obs, list(bad), _flagger(opts, cfg))
+    """prepare_subband arguments per subband (SPW id = position in frequency order); `bad` is the
+    bad-antenna list or the file the main process will write it to."""
+    bad = bad if isinstance(bad, str) else list(bad)
+    return [(files, os.path.join(scratch, f"{sb}.ms"), i, obs, bad, _flagger(opts, cfg))
             for i, (sb, files) in enumerate(groups.items())]
 
 
@@ -595,41 +658,53 @@ def run(opts: Options) -> Dict:
     ok = True
     plotter = None
     fv_future = None
+    cleaner = ScratchCleaner(enabled=not opts.keep_scratch and not resume)
     try:
         ctx["antenna_mapping"] = utils.load_antenna_mapping()
         groups = prepare.group_by_subband(ctx["obs_info"]["ms_files"])
         os.makedirs(scratch, exist_ok=True)
         prepared = load_prepared(scratch, workers) if resume else None
+        t0 = time.time()
         if prepared is not None:
             bad, t_flagdata = prepared["bad_antennas"], prepared["t_flagdata"]
             ctx["bad_antennas_source"] = prepared["bad_antennas_source"]
-        elif pre is not None:
-            bad, t_flagdata = pre["bad"], pre["t_flagdata"]
-            ctx["bad_antennas_source"] = pre["bad_source"]
-        else:
-            bad = resolve_bad_antennas(ctx, opts)
-            t_flagdata = time.time()
-        log.info("Bad antennas (%d): %s", len(bad), bad)
-        ctx["bad_antennas"] = bad
-
-        t0 = time.time()
-        if prepared is not None:
             subbands = prepared["subbands"]
             if [s["files"] for s in subbands] != [sorted(os.path.basename(f) for f in fl) for fl in groups.values()]:
                 raise RuntimeError(f"{scratch} was prepared from other input files than {opts.input_dir}")
             log.info("Preparation reused from %s", scratch)
         elif pre is not None:
+            bad, t_flagdata = pre["bad"], pre["t_flagdata"]
+            ctx["bad_antennas_source"] = pre["bad_source"]
+            ctx["bad_antennas"] = bad
             subbands = adopt_arrival(ctx, pre, groups, scratch, opts, workers)
             tl = pre["timeline"]
             log.info("Arrival mode: subbands ready at +%s s, all ready +%.1f s, all prepared +%.1f s after start",
                      ", ".join(f"{b}:{t - tl['start']:.0f}" for b, t in sorted(tl["ready"].items())),
                      tl["all_ready"] - tl["start"], tl["all_prepared"] - tl["start"])
         else:
-            subbands = workers.map(prepare_subband, _prepare_jobs(groups, scratch, ctx["obs_info"], bad, opts, cfg))
+            # the bad-antenna lookup (seconds) overlaps the build and chgcentre of the subband MSs; the
+            # workers wait for its answer in bad_file before flagging
+            bad_file = os.path.join(scratch, BAD_ANTENNAS_FILE)
+            pending = workers.map_async(prepare_subband,
+                                        _prepare_jobs(groups, scratch, ctx["obs_info"], bad_file, opts, cfg))
+            try:
+                bad = resolve_bad_antennas(ctx, opts)
+            except BaseException as exc:
+                _write_json_atomic(bad_file, {"error": f"{type(exc).__name__}: {exc}"})
+                raise
+            t_flagdata = time.time()
+            _write_json_atomic(bad_file, {"bad_antennas": list(bad)})
+            subbands = pending.get()
+        log.info("Bad antennas (%d): %s", len(bad), bad)
+        ctx["bad_antennas"] = bad
         ms_list = [s["ms"] for s in subbands]
         tim["1_data_preparation"] = time.time() - t0
         if opts.keep_scratch and not resume:
             save_prepared(scratch, subbands, bad, ctx.get("bad_antennas_source"), t_flagdata)
+        steps = list(subbands[0].get("timings", {}))
+        log.info("Preparation per subband [s], median / max: %s", ", ".join(
+            f"{k} {np.median([s['timings'][k] for s in subbands]):.1f} / "
+            f"{max(s['timings'][k] for s in subbands):.1f}" for k in steps))
 
         t0 = time.time()
         sources = sky_model(ctx, subbands, opts.single_source)
@@ -648,6 +723,7 @@ def run(opts: Options) -> Dict:
                      m.replace(".ms", "_model_flags.npz") if opts.keep_scratch else None) for m in ms_list]
             results = workers.map(solve_subband, jobs)
         tim["3a_bandpass_solve"] = time.time() - t0
+        cleaner.remove([s["solve_dir"] for s in subbands])
         t0 = time.time()
         bp_path = write_bandpass(ctx, results, ms_list, refant)
         tim["3a_bandpass_table_write"] = time.time() - t0
@@ -701,6 +777,7 @@ def run(opts: Options) -> Dict:
                 log.warning("Imaging step failed, but calibration tables may still be valid.")
         if watcher is not None:
             watcher.stop()
+        cleaner.remove(list(cal_data) + list(ms_list) + list(cal_ms))
         if qa_pool is not None:
             t0 = time.time()
             with qa_pool:
@@ -725,6 +802,7 @@ def run(opts: Options) -> Dict:
         ok = False
     finally:
         workers.terminate()                  # no-op after a normal close; stops workers after a failure
+        cleaner.close()
         production.finalize(ctx, ok, skip_cleanup=opts.skip_cleanup, no_move_results=opts.no_move_results)
         if ok and not opts.keep_scratch and not resume:
             shutil.rmtree(scratch, ignore_errors=True)

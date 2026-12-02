@@ -35,3 +35,34 @@ def test_prepared_state_round_trip(tmp_path):
     assert rec["bad_antennas"] == [29, 37] and rec["t_flagdata"] == 12.5
     got = rec["subbands"][0]
     assert got["files"] == ["a.ms", "b.ms"] and np.array_equal(got["freqs"], [1.0, 2.0])
+
+
+def test_wait_bad_antennas(tmp_path):
+    import threading
+
+    import pytest
+
+    from ovro_fastcal import pipeline
+    path = str(tmp_path / "bad.json")
+    threading.Timer(0.2, pipeline._write_json_atomic, (path, {"bad_antennas": [29, 37]})).start()
+    assert pipeline.wait_bad_antennas(path, timeout=5, poll=0.01) == [29, 37]
+    pipeline._write_json_atomic(path, {"error": "RuntimeError: etcd"})
+    with pytest.raises(RuntimeError):
+        pipeline.wait_bad_antennas(path, timeout=1)
+    with pytest.raises(TimeoutError):
+        pipeline.wait_bad_antennas(str(tmp_path / "never.json"), timeout=0.1)
+
+
+def test_scratch_cleaner(tmp_path):
+    from ovro_fastcal import pipeline
+    dirs = [tmp_path / n for n in ("a", "b")]
+    for d in dirs:
+        (d / "x").mkdir(parents=True)
+    off = pipeline.ScratchCleaner(enabled=False)
+    off.remove([str(dirs[0])])
+    off.close()
+    assert dirs[0].exists()
+    on = pipeline.ScratchCleaner(enabled=True)
+    on.remove([str(d) for d in dirs] + [None])
+    on.close()
+    assert not any(d.exists() for d in dirs)
