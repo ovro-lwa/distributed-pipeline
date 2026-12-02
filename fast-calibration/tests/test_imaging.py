@@ -299,6 +299,19 @@ def test_w_bins_fewer_terms_same_image():
 
 
 @gpu
+def test_w_factors_made_once():
+    """A second gridder with the same w range and field reuses the SVD tables (the same numbers)."""
+    sc = math.radians(0.01)
+    gi.w_factors.cache_clear()
+    a = gi.WGridder(96, sc, 203.0, tol=1e-5, eps=1e-5)
+    b = gi.WGridder(96, sc, 203.0, tol=1e-5, eps=1e-5)
+    info = gi.w_factors.cache_info()
+    assert info.misses == 1 and info.hits == 1 and a.K == b.K
+    for k in range(a.K):
+        assert cp.array_equal(a.a_re[k], b.a_re[k]) and cp.array_equal(a.b_im[0][k], b.b_im[0][k])
+
+
+@gpu
 def test_inversion_layout():
     sc = math.radians(0.03125)
     Np, Nc, T, coarse = gi.inversion_layout(512, sc, 1 / 300.0)

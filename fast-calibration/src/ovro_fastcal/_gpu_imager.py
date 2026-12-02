@@ -31,6 +31,7 @@ Not WSClean: the 512 x 512 source images may average channels before gridding (`
 """
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import math
@@ -155,6 +156,27 @@ def release_plans(large: bool) -> None:
         pruned.clear()
 
 
+@functools.lru_cache(maxsize=64)
+def w_factors(width: float, half: float, n: int, tol: float, centred: bool
+              ) -> Tuple[int, np.ndarray, np.ndarray]:
+    """SVD factorisation exp(-2 pi i w t) = sum_k A[:, k](w) Vh[k](t) on n x n grids, w in [0, width] (centred:
+    w - width / 2) and t in [-half, half], with the fewest terms K whose largest error is below tol; (K, A, Vh).
+    Cached: the source products of a target (spectrum, scintillation intervals) need the same tables (an
+    SVD of up to ~1000 x 1000 on the CPU, 0.2-0.5 s each)."""
+    wg = np.linspace(0.0, width, n)
+    tg = np.linspace(-half, half, n)
+    M = np.exp(-2j * np.pi * np.outer(wg - (0.5 * width if centred else 0.0), tg))
+    U, S, Vh = np.linalg.svd(M, full_matrices=False)
+    K = 1
+    while K < len(S) and np.abs(M - (U[:, :K] * S[:K]) @ Vh[:K]).max() >= tol:
+        K += 1
+    A = U[:, :K] * S[:K]
+    Vk = Vh[:K].copy()
+    A.flags.writeable = False
+    Vk.flags.writeable = False
+    return K, A, Vk
+
+
 @dataclass(frozen=True)
 class WBins:
     """n equal bins of the folded |w| range [0, wmax] [lambda] (``WGridder`` with w bins)."""
@@ -219,15 +241,10 @@ class WGridder:
         width = self.wbins.width if self.wbins else max(wmax, 1e-6)
         wg = np.linspace(0.0, width, n)                  # w, or w - (lower edge of its bin)
         tg = np.linspace(-half, half, n)
-        M = np.exp(-2j * np.pi * np.outer(wg - (0.5 * width if self.wbins else 0.0), tg))
-        U, S, Vh = np.linalg.svd(M, full_matrices=False)
-        K = 1
-        while K < len(S) and np.abs(M - (U[:, :K] * S[:K]) @ Vh[:K]).max() >= tol:
-            K += 1
+        K, A, Vh = w_factors(width, half, n, tol, self.wbins is not None)
         self.K = K
         self.wmax = float(wg[-1]) if not self.wbins else self.wbins.wmax
         self.inv_dw = np.float32((n - 1) / wg[-1])
-        A = U[:, :K] * S[:K]
         self.a_re = [cp.asarray(A[:, k].real, cp.float32) for k in range(K)]
         self.a_im = [cp.asarray(A[:, k].imag, cp.float32) for k in range(K)]
         x = (nm1 - self.c0 + half) * ((n - 1) / (2 * half))      # position on the t grid
