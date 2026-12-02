@@ -77,11 +77,11 @@ def test_uvw_with_measures_is_a_rotation_of_the_baselines():
     ants = centre + rng.normal(scale=500.0, size=(5, 3))
     a1, a2 = np.triu_indices(5)
     t = np.full(a1.size, 5.3e9)
-    uvw = rephase.uvw_with_measures(ants, "OVRO-LWA", a1, a2, t, 6.0, 0.65)
+    uvw = rephase.uvw_with_measures(ants, "OVRO-LWA", a1, a2, t, 6.0, 0.65, check_data=False)
     bl = ants[a1] - ants[a2]
     np.testing.assert_allclose(np.linalg.norm(uvw, axis=1), np.linalg.norm(bl, axis=1), rtol=1e-9, atol=1e-9)
     assert np.all(uvw[a1 == a2] == 0)
-    rev = rephase.uvw_with_measures(ants, "OVRO-LWA", a2, a1, t, 6.0, 0.65)
+    rev = rephase.uvw_with_measures(ants, "OVRO-LWA", a2, a1, t, 6.0, 0.65, check_data=False)
     np.testing.assert_allclose(rev, -uvw, atol=1e-9)
 
 
@@ -245,3 +245,25 @@ def test_read_raw_subband_with_small_columns_given(tmp_path, three_files):
         np.testing.assert_array_equal(np.asarray(a[k]), np.asarray(b[k]))
     with pytest.raises(ValueError):
         prepare.read_raw_subband(three_files, small={k: v[:5] for k, v in small.items()})
+
+
+def test_measures_engine_refuses_other_measures_data(tmp_path, monkeypatch):
+    from ovro_fastcal import site_config
+    monkeypatch.setenv("HOME", str(tmp_path))                # no ~/.casarc
+    monkeypatch.delenv("CASARCFILES", raising=False)
+    assert rephase.configured_measures_directory() is None
+    with pytest.raises(RuntimeError, match="measures data"):
+        rephase.check_measures_directory()
+    with pytest.raises(RuntimeError):
+        rephase.uvw_with_measures(np.zeros((2, 3)), "OVRO-LWA", np.array([0]), np.array([1]), np.array([5e9]), 0.0, 0.5)
+    other = tmp_path / "other.casarc"
+    other.write_text("measures.directory: /somewhere/else\n")
+    monkeypatch.setenv("CASARCFILES", str(other))
+    with pytest.raises(RuntimeError, match="/somewhere/else"):
+        rephase.check_measures_directory()
+    good = tmp_path / "casarc"
+    good.write_text(f"# chgcentre's data\nmeasures.directory: {site_config.MEASURES_DIRECTORY}\n")
+    monkeypatch.setenv("CASARCFILES", str(good))
+    assert rephase.configured_measures_directory() == site_config.MEASURES_DIRECTORY
+    rephase.check_measures_directory()
+

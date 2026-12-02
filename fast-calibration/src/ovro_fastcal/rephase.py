@@ -16,8 +16,10 @@ This module does the same on arrays read from the raw subband MSs (prepare.read_
 * UVW: ``uvw_engine="chgcentre"`` (default) runs the chgcentre binary itself with ``-only-uvw`` on a
   small metadata-only MS (ANTENNA1/2, TIME, UVW and the subtables, no visibilities), so the new UVW are
   chgcentre's own, bit for bit.  ``uvw_engine="measures"`` computes them with python-casacore's measures
-  (same conversion chain, the measures data of chgcentre through CASARCFILES); it agrees to ~2e-12 m
-  but not bitwise, which changes ~2e-5 of the rotated visibilities in the last bit.
+  (same conversion chain); it agrees to ~2e-12 m but not bitwise, which changes ~2e-5 of the rotated
+  visibilities in the last bit.  It needs chgcentre's measures data (site_config.MEASURES_DIRECTORY,
+  through CASARCFILES; the pipeline sets it for its workers) and refuses to run with other data, which
+  would put the UVW off by up to centimetres.
 * The rotation (cpu_kernels.rotate_visibilities) repeats chgcentre's arithmetic operation by operation:
   given chgcentre's UVW its output is bit-identical (2026-12-02 data, verified on whole subbands).
 * PHASE_DIR is written as casacore stores an MDirection made from (ra, dec): (atan2(y, x), asin(z)) of
@@ -188,12 +190,47 @@ def array_position_itrf(telescope: str, antenna_xyz: np.ndarray, dm=None) -> np.
     return np.array([rad * np.cos(lat) * np.cos(lon), rad * np.cos(lat) * np.sin(lon), rad * np.sin(lat)])
 
 
+def configured_measures_directory() -> Optional[str]:
+    """measures.directory of the casarc files casacore reads (CASARCFILES, else ~/.casarc), last one wins;
+    None if none sets it (python-casacore then uses its own, possibly stale, data)."""
+    files = [f for f in os.environ.get("CASARCFILES", "").replace(":", " ").split() if f]
+    if not files:
+        files = [os.path.expanduser("~/.casarc")]
+    found = None
+    for path in files:
+        try:
+            with open(path) as f:
+                for line in f:
+                    key, _, value = line.partition(":")
+                    if key.strip() == "measures.directory" and value.strip():
+                        found = value.strip()
+        except OSError:
+            continue
+    return found
+
+
+def check_measures_directory(expected: Optional[str] = None) -> None:
+    """Raise unless casacore in this process reads the measures data chgcentre uses (site_config.MEASURES_DIRECTORY):
+    with other data (e.g. the CASA environment's casadata, IERS ending 2023-11) the measures UVW are off by up
+    to centimetres.  CASARCFILES must be set before casacore is first used in the process."""
+    from . import site_config
+    expected = expected or site_config.MEASURES_DIRECTORY
+    found = configured_measures_directory()
+    if found is None or os.path.realpath(found) != os.path.realpath(expected):
+        raise RuntimeError(f"the measures UVW engine needs casacore's measures data {expected} (that of chgcentre); "
+                           f"this process reads {found or 'the python-casacore default'}: start it with CASARCFILES "
+                           f"naming a casarc with 'measures.directory: {expected}', or use the chgcentre engine")
+
+
 def uvw_with_measures(antenna_xyz: np.ndarray, telescope: str, antenna1: np.ndarray, antenna2: np.ndarray,
-                      time: np.ndarray, ra: float, dec: float) -> np.ndarray:
+                      time: np.ndarray, ra: float, dec: float, check_data: bool = True) -> np.ndarray:
     """New UVW of the given rows with python-casacore's measures (chgcentre's calculateUVW per antenna and
-    distinct TIME).  Agrees with chgcentre to ~1e-12 m when both use the same measures data (CASARCFILES)."""
+    distinct TIME).  Agrees with chgcentre to ~1e-12 m when both use the same measures data; check_data
+    (default) raises unless they do (check_measures_directory)."""
     from casacore.measures import measures
     from casacore.quanta import quantity
+    if check_data:
+        check_measures_directory()
     dm = measures()
     ref = array_position_itrf(telescope, antenna_xyz, dm)
     rel = np.asarray(antenna_xyz, np.float64) - ref
@@ -213,7 +250,7 @@ def uvw_with_measures(antenna_xyz: np.ndarray, telescope: str, antenna1: np.ndar
 
 def new_uvw(cols: Dict[str, np.ndarray], ra_str: str, dec_str: str, template_ms: str, *, engine: str = "chgcentre",
             chgcentre: Optional[str] = None, work_ms: Optional[str] = None, telescope: str = "",
-            antenna_xyz: Optional[np.ndarray] = None) -> np.ndarray:
+            antenna_xyz: Optional[np.ndarray] = None, check_data: bool = True) -> np.ndarray:
     """chgcentre's new UVW of the rows of `cols` (antenna1, antenna2, time, uvw) for the phase centre
     (ra_str, dec_str): by the chgcentre binary on a metadata-only MS (engine "chgcentre") or by
     python-casacore measures (engine "measures", needs telescope and antenna_xyz)."""
@@ -225,7 +262,7 @@ def new_uvw(cols: Dict[str, np.ndarray], ra_str: str, dec_str: str, template_ms:
         return uvw_with_chgcentre(chgcentre, template_ms, cols["antenna1"], cols["antenna2"], cols["time"],
                                   cols["uvw"], ra_str, dec_str, work_ms)
     return uvw_with_measures(antenna_xyz, telescope, cols["antenna1"], cols["antenna2"], cols["time"],
-                             parse_ra(ra_str), parse_dec(dec_str))
+                             parse_ra(ra_str), parse_dec(dec_str), check_data=check_data)
 
 
 def apply_rephase(cols: Dict[str, np.ndarray], uvw: np.ndarray, ra_str: str, dec_str: str, threads: int = 1) -> None:
@@ -237,13 +274,14 @@ def apply_rephase(cols: Dict[str, np.ndarray], uvw: np.ndarray, ra_str: str, dec
 
 def rephase_columns(cols: Dict[str, np.ndarray], ra_str: str, dec_str: str, template_ms: str, *,
                     engine: str = "chgcentre", chgcentre: Optional[str] = None, work_ms: Optional[str] = None,
-                    telescope: str = "", antenna_xyz: Optional[np.ndarray] = None, threads: int = 1) -> Dict[str, float]:
+                    telescope: str = "", antenna_xyz: Optional[np.ndarray] = None, threads: int = 1,
+                    check_data: bool = True) -> Dict[str, float]:
     """chgcentre on the columns of one subband, in place: new UVW (new_uvw), rotated DATA and new phase_dir
     (apply_rephase).  cols: prepare.read_raw_subband output.  Returns the seconds of the two parts."""
     import time as _time
     t0 = _time.time()
     uvw = new_uvw(cols, ra_str, dec_str, template_ms, engine=engine, chgcentre=chgcentre, work_ms=work_ms,
-                  telescope=telescope, antenna_xyz=antenna_xyz)
+                  telescope=telescope, antenna_xyz=antenna_xyz, check_data=check_data)
     t1 = _time.time()
     apply_rephase(cols, uvw, ra_str, dec_str, threads=threads)
     return {"uvw": t1 - t0, "rotate": _time.time() - t1}

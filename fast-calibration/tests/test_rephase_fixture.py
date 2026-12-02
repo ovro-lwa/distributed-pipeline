@@ -52,15 +52,20 @@ def test_direct_rotation_bit_identical_to_chgcentre(tmp_path):
 
 
 def test_direct_rotation_with_measures_engine(tmp_path):
-    """python-casacore measures: same UVW to ~1e-12 m (with chgcentre's measures data, CASARCFILES), else
-    to the accuracy of the measures data in use; the rotated data accordingly."""
+    """python-casacore measures: same UVW to ~1e-12 m with chgcentre's measures data (CASARCFILES naming
+    /opt/measures), else to the accuracy of the measures data in use (the pipeline refuses those)."""
     files, ra, dec, ref = _inputs(tmp_path)
     cols = prepare.read_raw_subband(files)
-    rephase.rephase_columns(cols, ra, dec, files[0], engine="measures",
+    try:
+        rephase.check_measures_directory()
+        chgcentre_data = True
+    except RuntimeError:
+        chgcentre_data = False
+    rephase.rephase_columns(cols, ra, dec, files[0], engine="measures", check_data=False,
                             telescope=prepare.read_telescope_name(files[0]),
                             antenna_xyz=prepare.read_antenna_positions(files[0]))
-    tol = 1e-9 if os.environ.get("CASARCFILES") else 0.05
+    tol = 1e-9 if chgcentre_data else 0.05
     np.testing.assert_allclose(cols["uvw"], ref["uvw"], rtol=0, atol=tol)
-    if os.environ.get("CASARCFILES"):
+    if chgcentre_data:
         np.testing.assert_allclose(cols["data"], ref["data"], rtol=3e-7, atol=1e-6)
     np.testing.assert_array_equal(cols["phase_dir"], ref["phase_dir"][0, 0])
