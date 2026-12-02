@@ -24,6 +24,7 @@ import queue
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -34,8 +35,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from . import (applycal, bandpass, caltable, data, flagging, flagversions, model, plots, prepare, production, qa,
-               selection, solvedata)
+from . import (_version, applycal, bandpass, caltable, data, flagging, flagversions, model, plots, prepare, production, qa,
+               selection, site_config, solvedata)
 
 log = logging.getLogger(__name__)
 
@@ -47,23 +48,21 @@ class Options:
     scratch_dir: str
     nproc: int = 15
     bad_antennas: Optional[List[int]] = None      # None: production MNC lookup
-    badants_pythons: Sequence[str] = ("/opt/devel/pipeline/envs/deployment/bin/python",
-                                      "/opt/devel/pipeline/envs/development/bin/python")
+    badants_pythons: Sequence[str] = site_config.BADANTS_PYTHONS   # bad-antenna lookup, first answer used
     skip_mnc_flagging: bool = False
     single_source: Optional[str] = None
     aoflagger_threads: int = 2                    # executable: -j; Python bindings: processes per subband
-    aoflagger_python: Optional[str] = "/opt/devel/pipeline/envs/development/bin/python"   # None: executable
+    aoflagger_python: Optional[str] = site_config.AOFLAGGER_PYTHON  # None: aoflagger executable
     keep_scratch: bool = False
     skip_cleanup: bool = False
     qa_workers: int = 16
     plot_workers: int = 12
     imaging_overrides: Dict = field(default_factory=dict)   # ImagingConfig fields (gpus, gpu_python, ...)
     write_calibrated_ms: bool = False             # also write <subband>_cal.ms (DATA calibrated)
-    solver: str = "gpu"                           # "gpu" (gpu_worker, converged) or "cpu" (CASA iteration replica)
+    solver: str = "gpu"                           # CASA-replica solve: "gpu" (gpu_worker) or "cpu" (numba)
     gpu_python: str = sys.executable              # Python with CuPy for the GPU solver
     gpu_device: str = "0"                         # GPU(s) for the solver, e.g. "0,1" (one worker per GPU)
     gpu_workers: int = 1                          # concurrent GPU solver processes
-    gpu_mode: str = "casa"                        # "casa": CASA's iteration scheme; "converged": StefCal minimum
     skip_delay: bool = False
     skip_imaging: bool = False
     skip_qa: bool = False
@@ -74,6 +73,7 @@ class Options:
     arrival: Optional["ArrivalOptions"] = None    # start on file arrival (cli --watch) instead of a staged input_dir
     from_stage: str = "prepare"                   # "prepare" (full run) or "solve" (reuse resume_scratch)
     resume_scratch: Optional[str] = None          # scratch run directory of a --keep-scratch run (from_stage solve)
+    run_record: Optional[str] = None              # JSON with commit, timings, bad antennas (default: next to scratch)
     timings: Dict[str, float] = field(default_factory=dict)
 
 
@@ -267,8 +267,9 @@ def sky_model(ctx: Dict, subbands: Sequence[Dict], single_source: Optional[str])
 # ---------------------------------------------------------------- step 3: bandpass
 
 def solve_subband(args) -> Dict:
-    """Model prediction, time averaging and the CASA-replica solve for one subband (worker)."""
-    ms, sources, uvrange, nant, refant, minsnr, dump = args
+    """Model prediction, CASA's model division and time averaging, and the CASA-replica solve for one
+    subband (worker, --solver cpu)."""
+    ms, sources, uvrange, nant, refant, minsnr = args
     t0 = time.time()
     v = prepare.read_visibilities(ms)
     t1 = time.time()
@@ -276,18 +277,16 @@ def solve_subband(args) -> Dict:
     mdl = model.predict(sources, v["uvw"], v["freqs"], ra0, dec0)
     t2 = time.time()
     sel = selection.select_rows(v["uvw"], v["ref_freq"], uvrange)
-    flag = v["flag"] | ~sel[:, None, None]
-    sd = solvedata.solve_rows(v["data"], mdl, flag, v["weight"], v["antenna1"], v["antenna2"], v["time"],
-                              v["time_centroid"])
+    keep = sel | (v["antenna1"] == v["antenna2"])
+    sd = solvedata.average_spw(v["data"][keep], mdl[keep], v["flag"][keep], v["weight"][keep],
+                               v["antenna1"][keep], v["antenna2"][keep], v["time"][keep],
+                               v["time_centroid"][keep], nant)
     t3 = time.time()
-    sol = bandpass.solve_spw(sd["vis"], sd["model"], sd["w"], sd["a1"], sd["a2"], sd["chunk"], nant, refant,
-                             minsnr=minsnr)
+    sol = bandpass.solve_spw(sd["vis"], sd["model"], sd["w"], sd["a1"], sd["a2"], nant, refant, minsnr=minsnr)
     t4 = time.time()
-    if dump:
-        np.savez(dump, model=mdl, flag=flag)
     return {"ms": ms, "cparam": sol["cparam"], "flag": sol["flag"], "paramerr": sol["paramerr"], "snr": sol["snr"],
             "time": sd["time"], "ant_xyz": v["ant_xyz"], "info": sol["info"],
-            "timings": {"read": t1 - t0, "model": t2 - t1, "select": t3 - t2, "solve": t4 - t3}}
+            "timings": {"read": t1 - t0, "model": t2 - t1, "average": t3 - t2, "solve": t4 - t3}}
 
 
 def bandpass_flagging(ctx: Dict, bp_path: str) -> Optional[str]:
@@ -380,7 +379,7 @@ def solve_on_gpu(ms_list: Sequence[str], solve_dirs: Sequence[str], sources: Seq
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=devices[k % len(devices)],
                    PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), **WORKER_ENV)
         idx = list(range(k, len(solve_dirs), n))
-        req = {"inputs": [solve_dirs[i] for i in idx], "uvrange": uvrange, "mode": opts.gpu_mode, "nant": nant,
+        req = {"inputs": [solve_dirs[i] for i in idx], "uvrange": uvrange, "nant": nant,
                "refant": refant, "minblperant": 4, "minsnr": minsnr, "sources": src,
                "out": os.path.join(scratch, f"gpu_solutions_{k}.npz")}
         req_path = os.path.join(scratch, f"gpu_request_{k}.json")
@@ -407,23 +406,23 @@ def solve_on_gpu(ms_list: Sequence[str], solve_dirs: Sequence[str], sources: Seq
 
 
 def write_bandpass(ctx: Dict, results: Sequence[Dict], subband_ms: Sequence[str], refant: int) -> str:
-    """Refant phasing per SPW and the .B table (production name and location)."""
-    params, flags, errs, snrs, times, ant2 = [], [], [], [], [], []
-    for r in results:
-        cp, used = bandpass.apply_refant(r["cparam"], r["flag"], r["ant_xyz"], refant)
-        params.append(cp)
-        flags.append(r["flag"])
-        errs.append(r["paramerr"])
-        snrs.append(r["snr"])
-        times.append(r["time"])
-        ant2.append(used)
-    sols = caltable.Solutions(spw_ids=np.arange(len(results)), times=np.array(times), param=np.stack(params),
-                              paramerr=np.stack(errs), snr=np.stack(snrs), flag=np.stack(flags),
-                              antenna2=refant)
+    """Refant phasing (all SPWs, bandpass.apply_refant) and the .B table (production name and location)."""
+    params, flags, used = bandpass.apply_refant([r["cparam"] for r in results], [r["flag"] for r in results],
+                                                results[0]["ant_xyz"], refant)
+    for spw, u in enumerate(used):
+        if u is None:
+            log.warning("SPW %d: no antenna with unflagged solutions in every polarisation to reference to; "
+                        "all its solutions flagged (CASA applyRefAnt)", spw)
+        elif u != refant:
+            log.info("SPW %d: refant %d flagged, using alternate refant %d", spw, refant, u)
+    sols = caltable.Solutions(spw_ids=np.arange(len(results)), times=np.array([r["time"] for r in results]),
+                              param=np.stack(params), paramerr=np.stack([r["paramerr"] for r in results]),
+                              snr=np.stack([r["snr"] for r in results]), flag=np.stack(flags),
+                              antenna2=np.array([-1 if u is None else u for u in used], np.int32))
     path = os.path.join(ctx["tables_dir"], f"calibration_{ctx['obs_info']['obs_date']}_{ctx['obs_info']['lst_hour']}.B")
     caltable.write_caltable(path, sols, subband_ms[0], [os.path.join(m, "SPECTRAL_WINDOW") for m in subband_ms],
                             "B Jones", os.path.basename(ctx["concat_ms"]))
-    log.info("Wrote %s (refant used per spw: %s)", path, ant2)
+    log.info("Wrote %s (refant used per spw: %s)", path, used)
     return path
 
 
@@ -653,7 +652,13 @@ def run(opts: Options) -> Dict:
     resume = opts.from_stage == "solve"
     if resume and not opts.resume_scratch:
         raise ValueError("from_stage 'solve' needs resume_scratch (a --keep-scratch run's scratch directory)")
-    scratch = opts.resume_scratch if resume else os.path.join(opts.scratch_dir, time.strftime("%Y%m%d_%H%M%S"))
+    if resume:
+        scratch = opts.resume_scratch
+    else:
+        os.makedirs(opts.scratch_dir, exist_ok=True)
+        scratch = tempfile.mkdtemp(prefix=time.strftime("%Y%m%d_%H%M%S_"), dir=opts.scratch_dir)
+    commit = _version.commit()
+    log.info("ovro_fastcal commit %s; scratch %s", commit, scratch)
     pre = None
     workers = _pool(opts.nproc)          # preparation, (CPU solve) and applycal workers, spawned once
     if opts.arrival is not None:
@@ -667,6 +672,7 @@ def run(opts: Options) -> Dict:
         tim["1_data_preparation_after_all_ready"] = tl["all_prepared"] - tl["all_ready"]
     ctx = utils.initialize_context(opts.input_dir, opts.output_base, str(production.VENDOR_DIR))
     _share_production_log_handlers()
+    log.info("ovro_fastcal commit %s", commit)
     ok = True
     plotter = None
     fv_future = None
@@ -731,8 +737,7 @@ def run(opts: Options) -> Dict:
             results = solve_on_gpu(ms_list, [s["solve_dir"] for s in subbands], sources, uvrange, nant, refant,
                                    cfg.BANDPASS_MIN_SNR, scratch, opts)
         else:
-            jobs = [(m, sources, uvrange, nant, refant, cfg.BANDPASS_MIN_SNR,
-                     m.replace(".ms", "_model_flags.npz") if opts.keep_scratch else None) for m in ms_list]
+            jobs = [(m, sources, uvrange, nant, refant, cfg.BANDPASS_MIN_SNR) for m in ms_list]
             results = workers.map(solve_subband, jobs)
         tim["3a_bandpass_solve"] = time.time() - t0
         cleaner.remove([s["solve_dir"] for s in subbands])
@@ -742,11 +747,15 @@ def run(opts: Options) -> Dict:
 
         t0 = time.time()
         flagged = bandpass_flagging(ctx, bp_path)
-        table_to_apply = flagged if flagged and os.path.exists(flagged) else bp_path
-        if flagged:
+        if flagged and os.path.exists(flagged):
+            table_to_apply = flagged
+            log.info("Using flagged bandpass table for application: %s", os.path.basename(flagged))
             ctx["calibration_tables"]["bandpass_flagged"] = flagged
             plotter = plots.BandpassPlots(bp_path, flagged, ctx, n_workers=opts.plot_workers,
                                            cpus=side_cpus(opts), nice=opts.side_nice).start()
+        else:   # production's message and fallback (bandpass_calibration.run_bandpass_calibration)
+            log.warning("Bandpass flagging failed or produced no output. Applying original, unflagged table.")
+            table_to_apply = bp_path
         ctx["calibration_tables"]["bandpass"] = table_to_apply
         tim["3b_bandpass_flagging"] = time.time() - t0
 
@@ -808,10 +817,15 @@ def run(opts: Options) -> Dict:
             fv_future.result()                       # re-raises a failure of the writer
             fv_pool.shutdown()
             tim["3e_flagversions_wait"] = time.time() - tw
-        json.dump({"timings": tim, "bad_antennas": bad, "model_sources": ctx.get("model_sources"),
-                   "subbands": {os.path.basename(s["ms"]): s["timings"] for s in subbands},
-                   "solve": {os.path.basename(r["ms"]): r["timings"] for r in results}},
-                  open(os.path.join(scratch, "fastcal_timings.json"), "w"), indent=1)
+        record = {"commit": commit, "input_dir": opts.input_dir, "working_dir": ctx.get("working_dir"),
+                  "timings": tim, "bad_antennas": bad, "bad_antennas_source": ctx.get("bad_antennas_source"),
+                  "model_sources": ctx.get("model_sources"),
+                  "subbands": {os.path.basename(s["ms"]): s["timings"] for s in subbands},
+                  "solve": {os.path.basename(r["ms"]): r["timings"] for r in results}}
+        record_path = opts.run_record or scratch.rstrip("/") + "_fastcal_run.json"
+        with open(record_path, "w") as f:
+            json.dump(record, f, indent=1, default=str)
+        log.info("Run record (commit, timings, bad-antenna source): %s", record_path)
         log.info("Step wall times [s]: %s", ", ".join(f"{k} {v:.1f}" for k, v in tim.items()))
     except Exception:
         log.exception("Fast calibration failed")

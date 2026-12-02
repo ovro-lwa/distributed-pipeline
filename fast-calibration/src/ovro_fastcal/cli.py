@@ -8,7 +8,7 @@ import sys
 from datetime import datetime
 from typing import List, Optional
 
-from . import pipeline
+from . import pipeline, site_config
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -16,17 +16,22 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("data_folder", help="directory with the 10-s calibration MSs (with --watch: the staging "
                                         "directory the archive files are extracted into)")
     ap.add_argument("--output-dir", required=True, help="parent output directory (production: PARENT_OUTPUT_DIR)")
-    ap.add_argument("--scratch-dir", default="/dev/shm/fastcal", help="RAM-disk directory for subband MSs")
+    ap.add_argument("--scratch-dir", default=site_config.SCRATCH_DIR, help="RAM-disk directory for subband MSs")
     ap.add_argument("--nproc", type=int, default=15, help="parallel subband workers")
     ap.add_argument("--bad-antennas", default=None,
                     help="comma-separated antenna indices to flag instead of the MNC lookup (reproducible reruns)")
     ap.add_argument("--skip_mnc_flagging", action="store_true", help="no antenna-health flagging")
     ap.add_argument("--badants-python", default=None,
-                    help="comma-separated interpreters for the MNC bad-antenna helper, tried in order")
+                    help="comma-separated interpreters for the MNC bad-antenna helper, tried in order (default: "
+                         f"{','.join(site_config.BADANTS_PYTHONS)}); production's own lookup is "
+                         f"{site_config.DEVELOPMENT_PYTHON} alone")
+    ap.add_argument("--replay-production-badants", action="store_true",
+                    help="look bad antennas up the way production does (development env only), to reproduce "
+                         "production's products when its lookup failed")
     ap.add_argument("--single_source", default=None, help="restrict the sky model to one source")
     ap.add_argument("--aoflagger-threads", type=int, default=2,
                     help="AOFlagger threads (executable -j) or processes (Python bindings) per subband")
-    ap.add_argument("--aoflagger-python", default="/opt/devel/pipeline/envs/development/bin/python",
+    ap.add_argument("--aoflagger-python", default=site_config.AOFLAGGER_PYTHON,
                     help="Python with AOFlagger's bindings (>= 3.2.1) for the strategy run; '' runs the "
                          "aoflagger executable on each subband MS instead (same flags, slower)")
     ap.add_argument("--keep-scratch", action="store_true", help="keep subband MSs and arrays")
@@ -51,15 +56,14 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--side-nice", type=int, default=9,
                     help="niceness added to the delay step, QA and plot workers, which overlap imaging")
     ap.add_argument("--solver", default="gpu", choices=["gpu", "cpu"],
-                    help="gpu: converged solve on the GPU; cpu: replica of CASA's iteration scheme")
+                    help="where the CASA-replica bandpass solve runs: gpu (gpu_worker, --gpu-python) or cpu "
+                         "(numba, one worker per subband)")
     ap.add_argument("--gpu-device", default="0", help="GPU id(s) for the bandpass solver, e.g. 0,1 (one solver process per GPU)")
     ap.add_argument("--gpu-workers", type=int, default=1, help="concurrent GPU solver processes")
-    ap.add_argument("--gpu-mode", default="casa", choices=["casa", "converged"],
-                    help="casa: CASA's iteration scheme (matches production); converged: chi2 minimum (StefCal)")
     ap.add_argument("--watch", action="store_true",
                     help="start on arrival: poll the archive for the scheduler's file choice (--date, --t0) and "
                          "stage and prepare each subband as soon as its files are complete")
-    ap.add_argument("--slow-dir", default="/lustre/pipeline/slow", help="archive root polled with --watch")
+    ap.add_argument("--slow-dir", default=site_config.SLOW_DIR, help="archive root polled with --watch")
     ap.add_argument("--date", default=None, help="archive date directory (YYYY-MM-DD) for --watch")
     ap.add_argument("--t0", default=None,
                     help="scheduler target time for --watch, UTC (HH:MM:SS on --date, or YYYY-MM-DDTHH:MM:SS)")
@@ -73,6 +77,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                          "everything after it")
     ap.add_argument("--resume-scratch", default=None,
                     help="scratch run directory (<scratch-dir>/<stamp>) of a --keep-scratch run, for --from-stage")
+    ap.add_argument("--run-record", default=None,
+                    help="JSON file for the run record (code commit, step timings, bad antennas and their source); "
+                         "default: <scratch-dir>/<run>_fastcal_run.json, outside the result tree")
     ap.add_argument("-v", "--verbose", action="store_true")
     return ap.parse_args(argv)
 
@@ -115,8 +122,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         imaging_overrides["extra_env"] = {"CASARCFILES": a.casarc}
     if a.gpu_python:
         imaging_overrides["gpu_python"] = a.gpu_python
-    run_opts = {"solver": a.solver, "gpu_device": a.gpu_device, "gpu_mode": a.gpu_mode, "gpu_workers": a.gpu_workers}
-    if a.badants_python:
+    run_opts = {"solver": a.solver, "gpu_device": a.gpu_device, "gpu_workers": a.gpu_workers}
+    if a.replay_production_badants and (a.badants_python or bad is not None):
+        raise SystemExit("--replay-production-badants cannot be combined with --badants-python or --bad-antennas")
+    if a.replay_production_badants:
+        run_opts["badants_pythons"] = (site_config.DEVELOPMENT_PYTHON,)
+    elif a.badants_python:
         run_opts["badants_pythons"] = tuple(p for p in a.badants_python.split(",") if p.strip())
     if a.gpu_python:
         run_opts["gpu_python"] = a.gpu_python
@@ -129,7 +140,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                             no_move_results=a.no_move_results, skip_cleanup=a.skip_cleanup,
                             qa_workers=a.qa_workers, side_nice=a.side_nice,
                             write_calibrated_ms=a.write_calibrated_ms, cpus=cpus, imager_cpus=imager_cpus,
-                            imaging_overrides=imaging_overrides, **run_opts)
+                            imaging_overrides=imaging_overrides, run_record=a.run_record, **run_opts)
     if a.watch:
         opts.arrival = arrival_options(a)
     if a.from_stage != "prepare":

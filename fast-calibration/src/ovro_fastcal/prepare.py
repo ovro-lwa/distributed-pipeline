@@ -125,7 +125,8 @@ def read_antenna_positions(ms: str) -> np.ndarray:
     return out
 
 
-SOLVE_INPUT_ARRAYS = ("vis", "w", "uvw", "antenna1", "antenna2", "time", "time_centroid")
+SOLVE_INPUT_ARRAYS = ("vis", "w", "uvw", "antenna1", "antenna2", "time", "time_centroid", "wmed_cross",
+                      "row_flagged")
 SUBBAND_COLUMNS = ("DATA", "FLAG", "FLAG_ROW", "WEIGHT", "UVW", "ANTENNA1", "ANTENNA2", "TIME", "TIME_CENTROID")
 
 
@@ -148,19 +149,24 @@ def write_solve_inputs(cols: Dict[str, np.ndarray], out_dir: str) -> str:
 
     Cross-correlations, XX/YY only.  vis (complex64) and the solve weights w (float32: WEIGHT, 0 where
     flagged) are stored channel-major, (nchan, nrow, 2), the layout the GPU solver uses; flagged
-    visibilities are zeroed.  The solver (another process, possibly on the GPU) memory-maps them
-    instead of reading the MS again.  Returns out_dir."""
+    visibilities are zeroed.  For the solution time (solvedata.averaged_time_centroid) also the
+    channel-median weights of XY and YX (wmed_cross, (nrow, 2)) and whether a row is completely flagged
+    (row_flagged).  The solver (another process, possibly on the GPU) memory-maps them instead of
+    reading the MS again.  Returns out_dir."""
     import json
     from .cpu_kernels import solve_layout
     os.makedirs(out_dir, exist_ok=True)
     a1, a2 = cols["antenna1"], cols["antenna2"]
     rows = np.nonzero(a1 != a2)[0]
     nchan = cols["data"].shape[1]
+    weight = cols["weight"].astype(np.float32, copy=False)
     vis = np.empty((nchan, rows.size, 2), np.complex64)
     w = np.empty((nchan, rows.size, 2), np.float32)
-    wrow = np.empty(rows.size, np.float64)
-    nok = np.empty(rows.size, np.int64)
-    solve_layout(cols["data"], cols["flag"], cols["weight"].astype(np.float32, copy=False), rows, vis, w, wrow, nok)
+    nok_cross = np.empty((rows.size, 2), np.int64)
+    row_flagged = np.empty(rows.size, bool)
+    solve_layout(cols["data"], cols["flag"], weight, rows, vis, w, nok_cross, row_flagged)
+    wmed_cross = np.stack([solvedata.constant_median(weight[rows, 1 + h], nok_cross[:, h], nchan) for h in range(2)],
+                          axis=1)
     arrays = {
         "vis": vis,
         "w": w,
@@ -169,14 +175,14 @@ def write_solve_inputs(cols: Dict[str, np.ndarray], out_dir: str) -> str:
         "antenna2": a2[rows].astype(np.int64),
         "time": cols["time"][rows],
         "time_centroid": cols["time_centroid"][rows],
+        "wmed_cross": wmed_cross,
+        "row_flagged": row_flagged,
     }
     for k, v in arrays.items():
         np.save(os.path.join(out_dir, f"{k}.npy"), np.ascontiguousarray(v))
     with open(os.path.join(out_dir, "meta.json"), "w") as f:
         json.dump({"freqs": np.asarray(cols["freqs"]).tolist(), "ref_freq": float(cols["ref_freq"]),
-                   "phase_dir": np.asarray(cols["phase_dir"]).tolist(),
-                   "solution_time": solvedata.solution_time_from_rows(wrow, nok, nchan, arrays["time"],
-                                                                      arrays["time_centroid"])}, f)
+                   "phase_dir": np.asarray(cols["phase_dir"]).tolist()}, f)
     return out_dir
 
 
@@ -194,7 +200,6 @@ def load_solve_inputs(in_dir: str) -> Dict[str, np.ndarray]:
     out["freqs"] = np.asarray(meta["freqs"])
     out["ref_freq"] = float(meta["ref_freq"])
     out["phase_dir"] = np.asarray(meta["phase_dir"])
-    out["solution_time"] = float(meta["solution_time"])
     return out
 
 

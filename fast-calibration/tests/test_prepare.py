@@ -31,7 +31,10 @@ def test_write_solve_inputs_matches_numpy_definition(tmp_path):
     np.testing.assert_array_equal(x["antenna1"], cols["antenna1"][rows])
     assert x["vis"].shape == (7, rows.size, 2)
     from ovro_fastcal import solvedata
-    assert x["solution_time"] == solvedata.solution_time(w, cols["time"][rows], cols["time_centroid"][rows])
+    fl = cols["flag"][rows]
+    np.testing.assert_array_equal(x["row_flagged"], fl.all(axis=(1, 2)))
+    cross = np.where(fl[:, :, 1:3], np.float32(0), cols["weight"][rows][:, None, 1:3]).astype(np.float32)
+    np.testing.assert_array_equal(x["wmed_cross"], solvedata.channel_median(np, cross, axis=1))
 
 
 def _small_ms(path, t0, rng):

@@ -37,7 +37,7 @@ class Solutions:
     paramerr: np.ndarray       # (nspw, nant, nchan, npol) float32
     snr: np.ndarray            # (nspw, nant, nchan, npol) float32
     flag: np.ndarray           # (nspw, nant, nchan, npol) bool
-    antenna2: int = -1         # ANTENNA2 value (CASA bandpass writes the refant)
+    antenna2: object = -1      # ANTENNA2: one value, or one per spw (CASA writes the refant used per spw)
 
 
 def _main_desc(partype: str):
@@ -126,7 +126,7 @@ def write_caltable(path: str, sols: Solutions, ms_template: str, spw_tables: Seq
     t.putcol("FIELD_ID", np.zeros(nrow, np.int32))
     t.putcol("SPECTRAL_WINDOW_ID", spw)
     t.putcol("ANTENNA1", np.tile(np.arange(nant, dtype=np.int32), nspw))
-    t.putcol("ANTENNA2", np.full(nrow, sols.antenna2, np.int32))
+    t.putcol("ANTENNA2", np.repeat(np.broadcast_to(np.asarray(sols.antenna2, np.int32), (nspw,)), nant))
     t.putcol("INTERVAL", np.zeros(nrow))
     t.putcol("SCAN_NUMBER", np.ones(nrow, np.int32))
     t.putcol("OBSERVATION_ID", np.zeros(nrow, np.int32))

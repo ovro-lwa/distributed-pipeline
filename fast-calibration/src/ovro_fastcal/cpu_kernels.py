@@ -40,29 +40,11 @@ def gradhess(par, V, M, W, a1, a2, nant):
     return grad, hess
 
 
-@numba.njit(cache=True)
-def coherent_chisq(par, V, M, W, a1, a2, pair, npair):
-    """sum over baselines of |sum over integrations of w R|^2 (residuals added coherently in time)."""
-    acc = np.zeros((npair, 2), np.complex128)
-    for i in range(V.shape[0]):
-        for p in range(2):
-            w = W[i, p]
-            if w > 0:
-                r = (par[a1[i], p] * M[i, p]) * np.conj(par[a2[i], p]) - V[i, p]
-                acc[pair[i], p] += w * r
-    chi = 0.0
-    for j in range(npair):
-        for p in range(2):
-            chi += acc[j, p].real ** 2 + acc[j, p].imag ** 2
-    return chi
-
-
 class CpuChannel:
-    """One channel on the host: V, M, W (nrow, 2), a1, a2, pair (nrow,)."""
+    """One channel on the host: V, M, W (nrow, 2), a1, a2 (nrow,)."""
 
-    def __init__(self, V, M, W, a1, a2, pair, npair, nant):
-        self.V, self.M, self.W, self.a1, self.a2 = V, M, W, a1, a2
-        self.pair, self.npair, self.nant = pair, npair, nant
+    def __init__(self, V, M, W, a1, a2, nant):
+        self.V, self.M, self.W, self.a1, self.a2, self.nant = V, M, W, a1, a2, nant
 
     def chisq(self, par):
         return chisq(par, self.V, self.M, self.W, self.a1, self.a2)
@@ -70,56 +52,53 @@ class CpuChannel:
     def gradhess(self, par):
         return gradhess(par, self.V, self.M, self.W, self.a1, self.a2, self.nant)
 
-    def coherent_chisq(self, par):
-        return coherent_chisq(par, self.V, self.M, self.W, self.a1, self.a2, self.pair, self.npair)
-
 
 class CpuBackend:
     """Host arrays V, M, W (nrow, nchan, 2)."""
 
-    def __init__(self, V, M, W, a1, a2, pair, npair, nant):
-        self.V, self.M, self.W, self.a1, self.a2 = V, M, W, a1, a2
-        self.pair, self.npair, self.nant = pair, npair, nant
+    def __init__(self, V, M, W, a1, a2, nant):
+        self.V, self.M, self.W, self.a1, self.a2, self.nant = V, M, W, a1, a2, nant
 
     def channel(self, ich, row_ok):
         W = np.ascontiguousarray(self.W[:, ich]) * row_ok[:, None]
         return CpuChannel(np.ascontiguousarray(self.V[:, ich]), np.ascontiguousarray(self.M[:, ich]), W,
-                          self.a1, self.a2, self.pair, self.npair, self.nant)
+                          self.a1, self.a2, self.nant)
 
 
 @numba.njit(cache=True)
-def solve_layout(data, flag, weight, rows, vis_out, w_out, wrow_out, nok_out):
+def solve_layout(data, flag, weight, rows, vis_out, w_out, nok_cross_out, flagged_out):
     """Bandpass solve inputs of the rows `rows` in the solver's channel-major layout, in one pass.
 
     data (nrow, nchan, 4) complex64, flag (nrow, nchan, 4) bool, weight (nrow, 4) float32 with
     correlations XX XY YX YY; fills vis_out (nchan, nsel, 2) complex64 and w_out (nchan, nsel, 2)
     float32 for XX and YY: w = WEIGHT where unflagged, else 0; vis = DATA where w > 0, else 0.
-    Also the per-row sums solvedata.solution_time needs: wrow_out (nsel,) float64 = sum of w over
-    channels and hands, nok_out (nsel,) int64 = channels with w > 0 in either hand.
+    Also what the solution time needs (solvedata.averaged_time_centroid): nok_cross_out (nsel, 2) int64
+    = unflagged channels of XY and YX, flagged_out (nsel,) bool = every channel and correlation flagged.
     Rows are processed in blocks so that the transposition stays in cache."""
     nchan = data.shape[1]
     block = 64
     for r0 in range(0, rows.size, block):
         r1 = min(rows.size, r0 + block)
         for k in range(r0, r1):
-            wrow_out[k] = 0.0
-            nok_out[k] = 0
+            nok_cross_out[k, 0] = 0
+            nok_cross_out[k, 1] = 0
+            flagged_out[k] = True
         for c in range(nchan):
             for k in range(r0, r1):
                 r = rows[k]
-                ok = False
                 for h in range(2):
                     corr = 3 * h
-                    w = np.float32(0.0) if flag[r, c, corr] else weight[r, corr]
-                    w_out[c, k, h] = w
-                    if w > 0:
-                        vis_out[c, k, h] = data[r, c, corr]
-                        ok = True
-                    else:
+                    if flag[r, c, corr]:
+                        w_out[c, k, h] = np.float32(0.0)
                         vis_out[c, k, h] = np.complex64(0)
-                    wrow_out[k] += w
-                if ok:
-                    nok_out[k] += 1
+                    else:
+                        flagged_out[k] = False
+                        w = weight[r, corr]
+                        w_out[c, k, h] = w
+                        vis_out[c, k, h] = data[r, c, corr] if w > 0 else np.complex64(0)
+                    if not flag[r, c, 1 + h]:
+                        nok_cross_out[k, h] += 1
+                        flagged_out[k] = False
 
 
 @numba.njit(cache=True)
