@@ -15,16 +15,18 @@ Emulated behaviour of the production WSClean 3.4 runs (imaging.py of the calibra
 * Full w-term gridding: cuFINUFFT (pruned-FFT variant of ttcalx_imager) with an SVD factorisation of
   exp(-2 pi i w (n - 1)) over the image's own range of n - 1, on WSClean's pixel grid, with WSClean's
   default small inversion: images made at the Nyquist size of the theoretical beam and
-  Fourier-resampled, models resampled down before degridding (``inversion_layout``).
+  Fourier-resampled, models resampled down before degridding (``inversion_layout``).  Optionally
+  (``ProductRequest.w_bins``, used for the full-sky images) the samples are ordered into equal |w|
+  bins, each with its own factorisation about the bin centre: fewer terms per sample, same error bound.
 * CLEAN as radler's generic CLEAN with sub-minor optimisation (WSClean 3.4 source): ``-gain``,
   ``-mgain`` major-cycle thresholds, ``-niter``, ``-threshold``, ``-auto-mask``/``-auto-threshold``/
   ``-local-rms``, ``-horizon-mask``; with ``-join-channels`` peaks are found on the weighted channel
   average and each component's channel values are replaced by the weighted ``-fit-spectral-pol``
   polynomial fit.  Every major cycle recomputes the residuals from the visibilities (degridding as
   WSClean), including the final one.
-* Restoring beam fitted per output channel and for the MFS image as WSClean (``fit_beam``); MFS
-  images are the channel images averaged with the channel imaging-weight sums, the MFS model
-  restored with the MFS beam.
+* Restoring beam fitted per output channel and for the MFS image as WSClean (``_beamfit``, in worker
+  processes); MFS images are the channel images averaged with the channel imaging-weight sums, the
+  MFS model restored with the MFS beam.
 * Output names as WSClean: ``<prefix>[-tNNNN][-NNNN|-MFS]-image.fits`` and ``<prefix>-horizon-mask.fits``.
 
 Not WSClean: the 512 x 512 source images may average channels before gridding (``ProductRequest.chan_avg``).
@@ -40,7 +42,7 @@ import sys
 import threading
 import time
 from collections import defaultdict
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
@@ -51,12 +53,12 @@ import cupyx
 import numpy as np
 from astropy.io import fits
 
-from ttcalx_imager.beam import SIGMA_TO_FWHM, to_fwhm_pa
 from ttcalx_imager.clean import Convolver, gaussian_kernel, horizon_mask, mad_std, rms_image
 from ttcalx_imager.fits import make_header
 from ttcalx_imager.rotate import measures_uvw, parse_phase_centre, parse_phase_centre_chgcentre
 from ttcalx_imager.weights import WeightGrid
 
+from ._beamfit import fit_beam_host
 from ._msread import ArrayInfo, Subband, load_stokes_i
 from .imaging import CleanSpec, ImagingRequest, ProductRequest
 
@@ -608,69 +610,42 @@ class Samples:
 
 # ----------------------------------------------------------------------------- restoring beam
 
-def _fit_gaussian_in_box(img: np.ndarray, beam_estimate: float) -> Tuple[float, float, float]:
-    """schaapcommon GaussianFitter::SingleFit2DGaussianCentred: centred, peak-1 elliptical Gaussian fitted by
-    Levenberg-Marquardt to a (h, w) box; (major, minor [px], pa [rad]).  As in the C++ (unsigned index
-    arithmetic), only the quadrant x >= 0, y >= 0 of the box constrains the fit (ttcalx_imager.beam): the
-    other pixels have a constant residual and no derivative, so they enter as one constant residual of the
-    same norm (identical LM steps and convergence tests, a quarter of the work).  MINPACK with an initial
-    step bound factor of 1 stays in the local minimum next to the estimate, as GSL lmsder does in WSClean;
-    the default bound (100) can jump to a wider minimum in the large boxes."""
-    from scipy.optimize import leastsq
-    h, w = img.shape
-    s = (w + h) // 2
-    q = img[h // 2:, w // 2:].astype(np.float64)
-    X, Y = np.meshgrid(np.arange(q.shape[1]) / s, np.arange(q.shape[0]) / s)
-    X, Y, d = X.ravel(), Y.ravel(), q.ravel()
-    rest = math.sqrt(max(float(np.sum(img.astype(np.float64) ** 2)) - float(np.sum(d * d)), 0.0))
-
-    def model(p):
-        sx, sy, beta = p
-        return np.exp(-X * X / (2 * sx * sx) + beta * X * Y / (sx * sy) - Y * Y / (2 * sy * sy))
-
-    def residual(p):
-        return np.append(model(p) - d, rest)
-
-    def jacobian(p):
-        sx, sy, beta = p
-        e = model(p)
-        J = np.zeros((e.size + 1, 3))
-        J[:-1, 0] = (beta * X * Y / (sx * sx * sy) + X * X / sx ** 3) * e
-        J[:-1, 1] = (beta * X * Y / (sy * sy * sx) + Y * Y / sy ** 3) * e
-        J[:-1, 2] = X * Y / (sx * sy) * e
-        return J
-
-    p0 = beam_estimate / (s * SIGMA_TO_FWHM)
-    p = leastsq(residual, [p0, p0, 0.0], Dfun=jacobian, factor=1.0, xtol=1e-7, ftol=1e-10, maxfev=2000)[0]
-    maj, mnr, pa = to_fwhm_pa(*p)
-    return maj * s, mnr * s, pa
-
-
 def fit_beam(psf: cp.ndarray, scale_deg: float, theo_pix: float, box_scale: float = 10.0
              ) -> Tuple[float, float, float]:
-    """Restoring beam (BMAJ, BMIN [deg], BPA [deg]) as WSClean 3.4 fits it (ImageOperations::FitBeamSize,
-    GaussianFitter::Fit2DGaussianCentred with -beam-fitting-size 10): a box of 10 theoretical beams around
-    the PSF centre, enlarged to 10 fitted beams (at most 5 fits) while the beam exceeds 0.8 of the box."""
-    p = cp.asnumpy(psf).astype(np.float64)
-    H, W = p.shape
-    if p[H // 2, W // 2] != 0:
-        p = p / p[H // 2, W // 2]
-    est = max(float(theo_pix), 1.0)
-    pref = max(int(math.ceil(box_scale)), int(math.ceil(est * box_scale)))
-    pref += pref % 2
-    if not (pref < W or pref < H):
-        maj, mnr, pa = _fit_gaussian_in_box(p, est)
-    else:
-        for _ in range(5):
-            bw, bh = min(pref, W), min(pref, H)
-            x0, y0 = (W - bw) // 2, (H - bh) // 2
-            maj, mnr, pa = _fit_gaussian_in_box(p[y0:(H + bh) // 2, x0:x0 + bw], est)
-            if (maj * box_scale * 0.8 < bw or bw >= W) and (maj * box_scale * 0.8 < bh or bh >= H):
-                break
-            pref = max(int(math.ceil(box_scale)), int(math.ceil(maj * box_scale)))
-            pref += pref % 2
-            est = max(maj, est)
-    return maj * scale_deg, mnr * scale_deg, math.degrees(pa)
+    """``_beamfit.fit_beam_host`` of a device (or host) PSF."""
+    return fit_beam_host(cp.asnumpy(psf), scale_deg, theo_pix, box_scale)
+
+
+_BEAM_POOL: Optional[ProcessPoolExecutor] = None
+
+
+def beam_fit_pool() -> Optional[ProcessPoolExecutor]:
+    """BEAM_FIT_PROCESSES worker processes for the restoring-beam fits (spawned once, without CuPy), or None."""
+    global _BEAM_POOL
+    if _BEAM_POOL is None and BEAM_FIT_PROCESSES > 0:
+        import multiprocessing
+        _BEAM_POOL = ProcessPoolExecutor(BEAM_FIT_PROCESSES, mp_context=multiprocessing.get_context("spawn"))
+    return _BEAM_POOL
+
+
+def close_beam_fit_pool() -> None:
+    global _BEAM_POOL
+    if _BEAM_POOL is not None:
+        _BEAM_POOL.shutdown()
+        _BEAM_POOL = None
+
+
+def fit_beams(jobs: Sequence[Tuple[np.ndarray, float]], scale_deg: float) -> List[Tuple[float, float, float]]:
+    """fit_beam_host of each (host PSF, theoretical beam [px]): in the worker processes (the same results), or
+    in threads if there are none or they fail."""
+    pool = beam_fit_pool()
+    if pool is not None:
+        try:
+            return list(pool.map(fit_beam_host, [j[0] for j in jobs], [scale_deg] * len(jobs), [j[1] for j in jobs]))
+        except Exception:                     # e.g. a worker killed: fit here
+            log.warning("Beam-fit worker processes failed; fitting in threads", exc_info=True)
+    with ThreadPoolExecutor(min(BEAM_FIT_THREADS, len(jobs)) or 1) as tp:
+        return list(tp.map(lambda j: fit_beam_host(j[0], scale_deg, j[1]), jobs))
 
 
 # ----------------------------------------------------------------------------- CLEAN
@@ -730,6 +705,8 @@ extern "C" __global__ void hogbom_joined(const float* __restrict__ psf, const in
 _hogbom_joined = cp.RawKernel(_JOINED_HOGBOM, "hogbom_joined")
 MAX_JOINED_CHANNELS = 64
 BEAM_FIT_THREADS = 8
+# worker processes for the restoring-beam fits (0: threads of the imager process, as before)
+BEAM_FIT_PROCESSES = 4
 # images at least this large use one small-inversion size for all their channels
 SHARED_INVERSION_MIN_SIZE = 2048
 # samples are kept across major cycles for images up to this size, leaving this much device memory free
@@ -1178,9 +1155,7 @@ class ProductImager:
             avg = (lambda X: cp.tensordot(cw, cp.stack([X[i] for i in live]), axes=1))
             jobs.append((avg(c.psf), min(c.theo[i] for i in live)))
         with st("restoring beam fit (CPU)"):
-            host = [(cp.asnumpy(p), theo) for p, theo in jobs]
-            with ThreadPoolExecutor(min(BEAM_FIT_THREADS, len(host)) or 1) as pool:
-                fitted = list(pool.map(lambda j: fit_beam(j[0], scale, j[1]), host))
+            fitted = fit_beams([(cp.asnumpy(p), theo) for p, theo in jobs], scale)
         beam = dict(zip(live, fitted))
         images = [np.zeros((N, N), np.float32)] * len(c.sumw)
         beams = [(0.0, 0.0, 0.0)] * len(c.sumw)
@@ -1336,6 +1311,10 @@ def run(req: ImagingRequest) -> Dict:
     per-stage breakdown, per-product info).  FITS files are written in a background thread."""
     t0 = time.perf_counter()
     st = Stages()
+    pool = beam_fit_pool()                        # its workers start while CUDA starts
+    if pool is not None:
+        for _ in range(BEAM_FIT_PROCESSES):
+            pool.submit(math.sqrt, 1.0)
     with st("start-up: CUDA and cuFFT"):          # overlaps the preparation of the Stokes-I set
         size_plan_cache()
         plans(64, NUFFT_EPS, req.nufft_pruned)
@@ -1440,6 +1419,7 @@ def run(req: ImagingRequest) -> Dict:
             done = [fut.result() for fut in futures]
             summary["files"][prefix] = [f for r in done for f in ([r] if isinstance(r, str) else r)]
         st.seconds["wait for FITS writes"] += time.perf_counter() - t3
+    close_beam_fit_pool()
     summary["timings"]["stages"] = dict(st.seconds)
     summary["timings"]["write FITS (background)"] = write_seconds[0]
     summary["timings"]["total"] = time.perf_counter() - t0

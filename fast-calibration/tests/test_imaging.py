@@ -380,6 +380,24 @@ def test_fit_beam_recovers_elliptical_gaussian():
 
 
 @gpu
+def test_beam_fits_in_worker_processes_match_threads(monkeypatch):
+    """The worker-process fits give the same beams as fits in this process."""
+    yy, xx = np.mgrid[-32:32, -32:32].astype(np.float64)
+    jobs = []
+    for sx, sy, th in ((2.0, 3.5, 0.3), (4.0, 2.5, -0.7), (3.0, 3.0, 0.0)):
+        a = xx * math.cos(th) + yy * math.sin(th)
+        b = -xx * math.sin(th) + yy * math.cos(th)
+        jobs.append((np.exp(-0.5 * (a * a / sx ** 2 + b * b / sy ** 2)).astype(np.float32), 3.0))
+    try:
+        in_procs = gi.fit_beams(jobs, 0.01)
+    finally:
+        gi.close_beam_fit_pool()
+    monkeypatch.setattr(gi, "BEAM_FIT_PROCESSES", 0)
+    in_threads = gi.fit_beams(jobs, 0.01)
+    assert in_procs == in_threads == [gi.fit_beam(cp.asarray(p), 0.01, t) for p, t in jobs]
+
+
+@gpu
 def test_write_product_names(tmp_path):
     info = gi.ArrayInfo(ant_pos=np.zeros((2, 3)), phase_dir=(0.0, 0.0), telescope="OVRO-LWA", observer="o",
                         field_name="zenith")
