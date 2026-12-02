@@ -109,13 +109,13 @@ MNC lookup failed, ADDITIONAL list):
 | backup 03:09 UTC | .B | 0.0036 | 1.3e-5 | 0.063 | -2e-8 | 9.8e-5 | -0.5 % |
 | backup 03:09 UTC | .B.flagged | 0.0012 | 0 | 0.025 | -2e-8 | 8.4e-6 | -0.5 % |
 
-All other criteria pass for both inputs: no antenna-polarisation flagged in one table only, CASA
-applycal of the fast tables, K delays (|dtau| p99 0.0017 ns, identical flags), QA image geometry,
-Cyg A / Cas A fluxes within 2 % or 1 sigma (48 image measurements, 240 CSV rows), and the result
-tree (723 files, same names).  The post-AOFlagger flag version (flags.applycal_1, every visibility
-of the concatenated MS) is bitwise identical to production's.  QA.image_noise fails: the Cas A /
-Cyg A scintillation snapshot images differ in rms by up to 15 % (main) / 10 % (backup), GPU imager
-vs WSClean, under investigation in `imaging`; the full-sky images agree within 0.7-1.7 %.
+All other criteria pass for both inputs (`validate` verdict PASS): no antenna-polarisation flagged in
+one table only, CASA applycal of the fast tables, K delays (|dtau| p99 0.0017 ns, identical flags),
+QA image geometry, Cyg A / Cas A fluxes within 2 % or 1 sigma (48 image measurements, 240 CSV rows),
+image noise within 5 % of production's in every image (worst: main 4.0 %, a Cas A scintillation
+snapshot; backup 0.9 %), CSV noise within 0.1 %, and the result tree (723 files, same names).  The
+post-AOFlagger flag version (flags.applycal_1, every visibility of the concatenated MS) is bitwise
+identical to production's.
 
 The largest per-channel gain differences (main: median amplitude ratio 0.96-1.02, common phase up to
 8.8 deg) occur in 3 of 2880 channels (21.06, 21.92 and 27.16 MHz, the last channel of its subband
@@ -126,21 +126,26 @@ single-precision rounding differences.
 With the live MNC list (57 antennas, `deployment` env), the production CASA code run per subband
 on 41, 55 and 73 MHz agrees with the fast tables on those SPWs: .B z p99 0.0009, flag disagreement
 4e-5; .B.flagged (production flagging of the fast .B with the three CASA SPWs substituted) z p99
-0.0010; all criteria pass.
+0.0010; all criteria pass.  Against production's fallback list (6 antennas) the live list flags 120
+instead of 51 antenna-polarisations completely in .B.flagged; on the remaining solutions the gains
+change by a median 0.15 sigma (p99 0.9 sigma), amplitude ratio 1.000-1.004 per SPW (largest at
+18-27 MHz); Cyg A / Cas A fluxes change by -0.9 to +1.7 %, image rms by 0-16 % (fewer baselines).
 
-Wall time (main input, lwacalim01, 2 x A4000, cores 0-23; production 178 min):
+Wall time (lwacalim01, 2 x A4000, cores 0-23, otherwise idle; production 178 min):
 
-| step | s |
-|---|---|
-| 1 preparation (TaQL build 14, chgcentre 5, read 6, AOFlagger 59, export 5 per subband; 15 in parallel) | 95 |
-| 2 sky model | 0.4 |
-| 3 bandpass solve (GPU, CASA iteration scheme) / table / .B.flagged / applycal | 13 / 0.1 / 3 / 3 |
-| 4 delay (concurrent with imaging) | 20 |
-| 5 imaging (Stokes-I set 15, GPU imager ~105) | 123 |
-| 6 QA after imaging | 8 |
-| total (incl. start-up and bad-antenna lookup) | 251 (4:11) |
+| step | main 02:09 | backup 03:09 |
+|---|---|---|
+| 1 preparation (per subband: build 8, chgcentre 10, read 5, AOFlagger 62, export 3; 15 in parallel; bad-antenna lookup overlapped) | 97 | 96 |
+| 2 sky model | 0.6 | 0.6 |
+| 3 bandpass solve (GPU, CASA iteration scheme) / table / .B.flagged | 14 / 0.1 / 3 | 14 / 0.1 / 3 |
+| 3 applycal (incl. the imager's Stokes-I set) | 8 | 8 |
+| 4 delay (concurrent with imaging) | 16 | 16 |
+| 5 imaging (2 GPUs, ~120 GPU-s each) | 129 | 127 |
+| 6 QA after imaging | 8 | 8 |
+| total (incl. start-up) | 265 (4:25) | 261 (4:21) |
 
-With `--watch` (replay of the 2026-12-02 archive arrival: every file final 94 s after t0) the
-results are complete 356 s after t0; production starts staging at t0 + 749 s.
+With `--watch` (replay of the 2026-12-02 main archive arrival, every file final 94 s after t0, 2-s
+polls) all subbands are ready at t0 + 101 s, prepared at t0 + 200 s, and the results are complete at
+t0 + 367 s; production starts staging at t0 + 749 s.
 
 `validate --only B,B.flagged,K,QA,inventory` restricts the comparison to some sections.
