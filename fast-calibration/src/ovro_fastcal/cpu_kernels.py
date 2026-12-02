@@ -1,7 +1,10 @@
 """Numba CPU kernels: the CASA-replica bandpass solver (one channel; see bandpass.py), the solve-input
-layout and the bandpass application (applycal.py)."""
+layout, the bandpass application (applycal.py) and chgcentre's phase rotation (rephase.py)."""
 import numba
 import numpy as np
+from llvmlite import ir
+from numba import types
+from numba.extending import intrinsic
 
 
 @numba.njit(cache=True)
@@ -119,3 +122,49 @@ def apply_bandpass(vis, flag, a1, a2, J, bad):
                     flag[r, c, k] = True
                     n_new += 1
     return n_new
+
+
+@intrinsic
+def _fma(typingctx, a, b, c):
+    """a * b + c with a single rounding (LLVM llvm.fma.f64: the FMA instruction, or libm's fma)."""
+    sig = types.float64(types.float64, types.float64, types.float64)
+
+    def codegen(context, builder, signature, args):
+        d = ir.DoubleType()
+        fn = builder.module.declare_intrinsic("llvm.fma", [d], fnty=ir.FunctionType(d, [d, d, d]))
+        return builder.call(fn, args)
+
+    return sig, codegen
+
+
+@numba.njit(cache=True)
+def _rotate_row(vis, r, s, lam):
+    for c in range(vis.shape[1]):
+        phi = s / lam[c]
+        sn = np.sin(phi)
+        cs = np.cos(phi)
+        for p in range(vis.shape[2]):
+            v = vis[r, c, p]
+            re = np.float64(v.real)
+            im = np.float64(v.imag)
+            # chgcentre (/opt/bin, GCC with FMA): real = fmsub(re, cos, im * sin), imag = fmadd(re, sin, im * cos)
+            vis[r, c, p] = complex(np.float32(_fma(re, cs, -(im * sn))), np.float32(_fma(re, sn, im * cs)))
+
+
+@numba.njit(cache=True)
+def rotate_visibilities(vis, shift, lam):
+    """In place: chgcentre's rotateVisibilities for every row.  vis (nrow, nchan, ncorr) complex64, shift (nrow,)
+    = -2 pi (w_new - w_old) [m], lam (nchan,) wavelengths [m].  Per channel phi = shift / lam, sin and cos in
+    double, then the operations of production's chgcentre binary (disassembly of rotateVisibilities):
+    real = fma(re, cos, -(im sin)), imag = fma(re, sin, im cos) in double, rounded to single precision.
+    Without the fused multiply-adds ~1e-7 of the samples (those whose real or imaginary part nearly cancels)
+    would differ from chgcentre in the last bit."""
+    for r in range(vis.shape[0]):
+        _rotate_row(vis, r, shift[r], lam)
+
+
+@numba.njit(cache=True, parallel=True)
+def rotate_visibilities_parallel(vis, shift, lam):
+    """rotate_visibilities with the rows split over numba threads (same result)."""
+    for r in numba.prange(vis.shape[0]):
+        _rotate_row(vis, r, shift[r], lam)
