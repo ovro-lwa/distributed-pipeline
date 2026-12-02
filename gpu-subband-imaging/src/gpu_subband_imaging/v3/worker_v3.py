@@ -36,8 +36,6 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-
-import numpy as np
 from typing import Dict, List, Optional
 
 from .. import lst
@@ -166,7 +164,10 @@ class V3Batch:
         self._aofbuf = None                          # v3.aoflag_engine gpu: the band-hour's HourFlagBuffer
         self._aof_keep_dir: Optional[Path] = None    # v3.aoflag_engine gpu, keep shm: the moved-out peeled slots
         self._aof_root: Optional[Path] = None        # v3.aoflag_engine gpu: /dev/shm directory of both
-        self.n_prep_fail = 0                 # prep errors (not the no-data skips)
+        self._aof_fills: List[Future] = []           # v3.aoflag_engine gpu, keep shm: background buffer fills
+        self._aof_filler: Optional[ThreadPoolExecutor] = None   # ... and their threads
+        self._aof_fallback: Optional[str] = None     # v3.aoflag_engine gpu: why the CPU flagger ran instead
+        self.n_prep_fail = 0                # prep errors (not the no-data skips)
         self.failures: Dict[str, dict] = {}  # this attempt: stamp -> {reason, permanent}
         self.given_up: Dict[str, dict] = {}  # inputs failed in max_input_failures attempts (or vanished)
         self._budget_fired = False
@@ -1201,6 +1202,8 @@ class V3Batch:
             if self.aoflag_stats is None:            # cpu engine, or the GPU failed: the CPU flagger on the kept slots
                 self._aofgpu_drop(None)
                 self.aoflag_stats = self._aoflag_hour(cdir, saved)
+                if self.v3.aoflag_engine == "gpu":
+                    self.aoflag_stats["gpu_fallback"] = self._aof_fallback or "unknown"
             self._image_saved(saved)
         finally:
             self._aofgpu_drop(None)
@@ -1211,27 +1214,35 @@ class V3Batch:
             if self._aof_root is not None:
                 shutil.rmtree(self._aof_root, ignore_errors=True)
                 self._aof_root = None
+                from . import memory
+                memory.reserve_extra("aoflag_gpu", 0.0)
 
     def _aoflag_save(self, it: Item, src: Path, dst: Path, first: bool, n: int, cdir: Path,
                      t: Optional[int] = None) -> None:
-        """Pass 1: the peeled ring slot `src` -> `dst` (with its .peelsol), then the ring slot is released.  With
-        v3.aoflag_engine gpu its flagger input goes into the band-hour's flag buffer first, and with the shm keep the
-        slot file itself is moved (no copy)."""
+        """Pass 1: the peeled ring slot `src` -> `dst` (with its .peelsol), then the ring slot is released.
+
+        v3.aoflag_engine gpu: with the slots kept in /dev/shm the slot file itself is moved out of the ring (no
+        copy) and its flag-buffer fill runs in the background from there (self._aof_fills, waited for before the
+        flagging); with copies on disk the fill reads the ring slot before it is copied."""
         try:
             t0 = time.perf_counter()
             buf = self._aofbuf
-            if buf is not None and t is not None:
-                try:
-                    dt = buf.add(t, src)
-                    log.info("timing %sMHz batch%d stamp=%s phase=aoflag_buffer elapsed=%.3f s", self.band,
-                             self.batch, it.stamp, dt)
-                except Exception as e:
-                    self._aofgpu_drop(f"flag buffer: {e}")
             if self._aof_keep_dir is not None and dst.parent == self._aof_keep_dir:
-                self.ring.detach(src, dst)
+                try:
+                    self.ring.detach(src, dst)
+                except OSError as e:              # /dev/shm full: nothing was moved, the ring is unchanged
+                    raise BatchAborted(f"V3_AOFLAG {self.band}MHz batch{self.batch}: keeping the peeled slot "
+                                       f"of {it.stamp} in /dev/shm failed: {e}") from e
+                if buf is not None and t is not None and self._aof_filler is not None:
+                    self._aof_fills.append(self._aof_filler.submit(self._aof_fill, buf, t, dst, it.stamp))
                 log.info("timing %sMHz batch%d stamp=%s phase=aoflag_save elapsed=%.3f s (moved)", self.band,
                          self.batch, it.stamp, time.perf_counter() - t0)
                 return
+            if buf is not None and t is not None:
+                try:
+                    self._aof_fill(buf, t, src, it.stamp)
+                except Exception as e:
+                    self._aofgpu_drop(f"flag buffer: {type(e).__name__}: {e}")
             try:
                 _copy_slot(src, dst)
             except OSError as e:                  # disk full etc.: not the input's fault
@@ -1251,57 +1262,102 @@ class V3Batch:
             self._release(src)
             self._cleanup_item(it)
 
+    def _aof_fill(self, buf, t: int, slot: Path, stamp: str) -> None:
+        """Snapshot t of the band-hour into the flag buffer (amplitudes + OR-ed flags) from `slot`."""
+        dt = buf.add(t, slot)
+        log.info("timing %sMHz batch%d stamp=%s phase=aoflag_buffer elapsed=%.3f s", self.band, self.batch,
+                 stamp, dt)
+
     def _aofgpu_setup(self, n: int, slot: Path, cdir: Path) -> None:
-        """v3.aoflag_engine gpu, at the first peeled slot: the flag buffer, and where the peeled slots are kept."""
-        from . import aoflag_gpu_path, slots
+        """v3.aoflag_engine gpu, at the first peeled slot: the flag buffer, and where the peeled slots are kept.
+
+        Both live in /dev/shm and are registered with the node's RAM reservations (memory.reserve_extra), so
+        another band-hour on the node counts them; /dev/shm must hold them, plus what the other gsi processes
+        on the node reserved, plus v3.ram_reserve_gb."""
+        from . import aoflag_gpu_path, memory, slots
         t0 = time.perf_counter()
         root = Path(slots.SHM_ROOT) / f"gsi_aof_{os.getpid()}_{self.band}_b{self.batch}"
         shutil.rmtree(root, ignore_errors=True)
         self._aof_root = root
+        self._aof_fallback = None
         reserve = self.v3.ram_reserve_gb * 1e9
-        slot_bytes = slots.read_header(slot)["nbytes"]
         try:
-            hdr = slots.read_header(slot)["arrays"]
-            a1, a2 = (np.asarray(slots.view_slot(slot, writable=False).antenna1),
-                      np.asarray(slots.view_slot(slot, writable=False).antenna2))
-            need_buf = n * int(np.count_nonzero(a1 != a2)) * int(hdr["data"]["shape"][1]) * 17
-            free = shutil.disk_usage(slots.SHM_ROOT).free
+            hdr = slots.read_header(slot)
+            slot_bytes = int(hdr["nbytes"])
+            n_rows, nchan = (int(x) for x in hdr["arrays"]["data"]["shape"][:2])
+            need_buf = aoflag_gpu_path.buffer_bytes(n, n_rows, nchan)
+            others = memory.reserved_by_others()
+            free = shutil.disk_usage(slots.SHM_ROOT).free - others
             if free - need_buf < reserve:
-                raise OSError(f"/dev/shm has {free / 1e9:.0f} GB free, the flag buffer needs {need_buf / 1e9:.0f} GB "
-                              f"+ ram_reserve_gb {self.v3.ram_reserve_gb:.0f}")
-            self._aofbuf = aoflag_gpu_path.HourFlagBuffer.for_slot(root, n, slot)
-            free = shutil.disk_usage(slots.SHM_ROOT).free
+                raise OSError(f"/dev/shm has {free / 1e9:.0f} GB free after {others / 1e9:.0f} GB reserved by other "
+                              f"gsi processes; the flag buffer needs {need_buf / 1e9:.0f} GB + ram_reserve_gb "
+                              f"{self.v3.ram_reserve_gb:.0f}")
             keep = self.v3.aoflag_gpu_keep
-            if keep == "shm" or (keep == "auto" and free - n * slot_bytes > reserve):
+            keep_shm = keep == "shm" or (keep == "auto" and free - need_buf - n * slot_bytes > reserve)
+            memory.reserve_extra("aoflag_gpu", need_buf + (n * slot_bytes if keep_shm else 0))
+            self._aofbuf = aoflag_gpu_path.HourFlagBuffer.for_slot(root, n, slot)
+            if keep_shm:
                 self._aof_keep_dir = root / "slots"
                 self._aof_keep_dir.mkdir()
+                self._aof_filler = ThreadPoolExecutor(max_workers=self.v3.aoflag_gpu_fill_threads,
+                                                      thread_name_prefix="v3-aoflag-fill")
             log.info("V3_AOFLAG_GPU %sMHz batch%d: flag buffer %.1f GB in %s, peeled slots kept in %s (%.1f GB), "
                      "setup %.2f s", self.band, self.batch, self._aofbuf.nbytes() / 1e9, root,
-                     "shm (moved, no copy)" if self._aof_keep_dir else f"{cdir} (copies)", n * slot_bytes / 1e9,
-                     time.perf_counter() - t0)
+                     "shm (moved, no copy; buffer filled in the background)" if self._aof_keep_dir
+                     else f"{cdir} (copies)", n * slot_bytes / 1e9, time.perf_counter() - t0)
         except Exception as e:
-            log.warning("V3_AOFLAG_GPU %sMHz batch%d: no flag buffer (%s): the CPU flagger runs on the slot copies",
-                        self.band, self.batch, e)
+            self._aof_fallback = f"no flag buffer: {e}"
+            log.warning("V3_AOFLAG_GPU %sMHz batch%d: %s -> the CPU flagger runs on the slot copies", self.band,
+                        self.batch, self._aof_fallback)
             self._aofgpu_drop(None)
             shutil.rmtree(root, ignore_errors=True)
+            memory.reserve_extra("aoflag_gpu", 0.0)
+
+    def _aofgpu_wait_fills(self) -> None:
+        """Wait for the background buffer fills; a failed one drops the buffer (the CPU flagger runs)."""
+        from . import aoflag_gpu_path
+        fills, self._aof_fills = self._aof_fills, []
+        t0 = time.perf_counter()
+        err = aoflag_gpu_path.wait_fills(fills)
+        if fills:
+            log.info("timing %sMHz batch%d phase=aoflag_fill_wait elapsed=%.3f s n=%d", self.band, self.batch,
+                     time.perf_counter() - t0, len(fills))
+        if err:
+            self._aofgpu_drop(err)
 
     def _aofgpu_drop(self, why: Optional[str]) -> None:
+        """Stop the GPU flagging of this band-hour: wait for (or cancel) the fills, close the buffer; `why`, when
+        given, is logged and recorded as the reason the CPU flagger runs."""
+        filler, self._aof_filler = self._aof_filler, None
+        if filler is not None:
+            for f in self._aof_fills:
+                f.cancel()
+            filler.shutdown(wait=True)
+            self._aof_fills = []
         buf, self._aofbuf = self._aofbuf, None
         if buf is not None:
             if why:
+                self._aof_fallback = why
                 log.warning("V3_AOFLAG_GPU %sMHz batch%d: %s -> the CPU flagger runs on the kept slots", self.band,
                             self.batch, why)
             buf.close()
 
     def _aoflag_gpu(self, saved: List[Item]) -> Optional[dict]:
-        """The band-hour's flag buffer flagged in the engine (op aoflag); None (logged) if that failed."""
+        """The band-hour's flag buffer flagged in the engine (op aoflag); None (reason logged and kept in
+        self._aof_fallback) if that failed."""
         t0 = time.perf_counter()
+        self._aofgpu_wait_fills()
+        if self._aofbuf is None:
+            return None
         req = dict(buffer=self._aofbuf.request(len(saved)), module=self.v3.aoflag_gpu_module,
-                   strategy=self.pl.cal.aoflagger_strategy, mem_gb=self.v3.aoflag_gpu_mem_gb)
+                   pin=self.v3.aoflag_gpu_pin, strategy=self.pl.cal.aoflagger_strategy,
+                   mem_gb=self.v3.aoflag_gpu_mem_gb)
         try:
             r = self.engine.request("aoflag", timeout=self.v3.aoflag_timeout_s, **req)
         except Exception as e:
-            log.error("V3_AOFLAG_GPU %sMHz batch%d failed: %s", self.band, self.batch, e)
+            self._aof_fallback = f"GPU flagger failed: {e}"
+            log.warning("V3_AOFLAG_GPU %sMHz batch%d: %s -> the CPU flagger runs on the kept slots", self.band,
+                        self.batch, self._aof_fallback)
             return None
         stats = dict(r.get("stats") or {})
         stats["strategy"] = self.pl.cal.aoflagger_strategy

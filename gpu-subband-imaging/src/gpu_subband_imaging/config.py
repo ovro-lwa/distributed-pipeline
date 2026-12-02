@@ -432,15 +432,23 @@ class V3Params:
     aoflag_timeout_s: float = 1800.0  # the flagging subprocess is killed (batch fails) after this long
     aoflag_min_snaps: int = 60        # fewer snapshots in one attempt (retries, replays): flagged, but V3_AOFLAG_SMALL
     # aoflag=hour on the GPU (v3/aoflag_gpu_path.py): "gpu" = pass 1 fills a compact flag buffer in /dev/shm (|V| of
-    # the 4 correlations + the OR of their flags, 17 B per cross sample), the band's imaging engine runs the bit-exact
+    # the 4 correlations + the OR of their flags, 17 B per sample), the band's imaging engine runs TTCalX's bit-exact
     # GPU AOFlagger on it (no flagging process, no read of the slot copies), pass 2 ORs the mask into each slot as
-    # it is imaged.  Any GPU failure falls back to the CPU flagger on the kept slots (same flags).  "cpu" = v5.1.
+    # it is imaged.  Any GPU failure falls back to the CPU flagger on the kept slots (same flags; the reason is
+    # logged and recorded as aoflag.stats.gpu_fallback).  "cpu" (default) = v5.1.
     aoflag_engine: str = "cpu"
-    aoflag_gpu_module: str = ""       # GPU flagger module file with flag_hour_amp (TTCalX ttcalx_imager/aoflag_gpu.py)
+    # the GPU flagger: "" = ttcalx_imager.aoflag_gpu of the imager environment (TTCalX with the GPU AOFlagger);
+    # a path = that module file (e.g. an unreleased TTCalX checkout)
+    aoflag_gpu_module: str = ""
+    # pin: a prefix (>= 7 hex digits) of the kernels' aoflag_gpu.source_sha256() or of their clean TTCalX git
+    # commit; other kernels are refused (CPU flagger).  "" = any.  The kernels' provenance is recorded either way.
+    aoflag_gpu_pin: str = ""
     aoflag_gpu_mem_gb: float = 6.0    # its work memory (AOFLAG_GPU_MEM_GB)
+    aoflag_gpu_fill_threads: int = 2  # keep shm: background threads filling the flag buffer from the kept slots
     # where pass 1 keeps the peeled slots for pass 2 with aoflag_engine gpu: "shm" = the ring slot file itself is
     # moved out of the ring (rename, no copy) and imaged from there; "disk" = copied to aoflag_dir as v5.1;
-    # "auto" = shm when /dev/shm holds the band-hour's slots + flag buffer + ram_reserve_gb, else disk
+    # "auto" = shm when /dev/shm holds the band-hour's slots + flag buffer + what other gsi processes on the node
+    # reserved + ram_reserve_gb, else disk
     aoflag_gpu_keep: str = "auto"
     peel_timeout_s: float = 600.0     # peel_io=shm: kill + restart the zest daemon after this
     peel_start_timeout_s: float = 600.0   # peel_io=shm: deadline for the daemon's DAEMON_READY
@@ -590,8 +598,13 @@ class V3Params:
             raise ConfigError("v3.aoflag_load_threads must be >= 1")
         if self.aoflag_engine not in ("cpu", "gpu"):
             raise ConfigError(f"v3.aoflag_engine must be cpu or gpu, not {self.aoflag_engine!r}")
-        if self.aoflag_engine == "gpu" and (self.aoflag != "hour" or not self.aoflag_gpu_module):
-            raise ConfigError("v3.aoflag_engine gpu needs v3.aoflag=hour and v3.aoflag_gpu_module")
+        if self.aoflag_engine == "gpu" and self.aoflag != "hour":
+            raise ConfigError("v3.aoflag_engine gpu needs v3.aoflag=hour")
+        pin = str(self.aoflag_gpu_pin or "")
+        if pin and (len(pin) < 7 or any(c not in "0123456789abcdefABCDEF" for c in pin)):
+            raise ConfigError(f"v3.aoflag_gpu_pin must be empty or >= 7 hex digits, not {pin!r}")
+        if self.aoflag_gpu_fill_threads < 1:
+            raise ConfigError("v3.aoflag_gpu_fill_threads must be >= 1")
         if self.aoflag_gpu_keep not in ("auto", "shm", "disk"):
             raise ConfigError(f"v3.aoflag_gpu_keep must be auto, shm or disk, not {self.aoflag_gpu_keep!r}")
         if self.aoflag_async_io and self.aoflag != "hour":
