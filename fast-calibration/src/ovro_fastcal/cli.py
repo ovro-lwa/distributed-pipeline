@@ -152,8 +152,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if a.replay_production_badants and (a.badants_python or bad is not None):
         raise SystemExit("--replay-production-badants cannot be combined with --badants-python or --bad-antennas")
     if a.replay_production_badants:
-        bad, outcome = replay_badants(a.replay_production_badants)
+        bad, outcome, block = replay_badants(a.replay_production_badants)
         run_opts["bad_antennas_source"] = f"production log {os.path.abspath(a.replay_production_badants)} ({outcome})"
+        run_opts["bad_antennas_log"] = block
     elif bad is not None:
         run_opts["bad_antennas_source"] = "--bad-antennas"
     if a.badants_python:

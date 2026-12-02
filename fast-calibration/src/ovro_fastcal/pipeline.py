@@ -50,6 +50,7 @@ class Options:
     nproc: int = 15
     bad_antennas: Optional[List[int]] = None      # None: production MNC lookup
     bad_antennas_source: str = "given list"       # where a given bad_antennas list came from (logged, recorded)
+    bad_antennas_log: str = ""                    # replayed production log lines of its lookup (re-logged)
     badants_pythons: Sequence[str] = site_config.BADANTS_PYTHONS   # bad-antenna lookup, first answer used
     skip_mnc_flagging: bool = False
     single_source: Optional[str] = None
@@ -225,6 +226,9 @@ def stage_and_prepare_subband(args) -> Dict:
 def resolve_bad_antennas(ctx: Dict, opts: Options) -> List[int]:
     if opts.bad_antennas is not None:
         ctx["bad_antennas_source"] = opts.bad_antennas_source
+        if opts.bad_antennas_log:
+            # verbatim, so that the QA report's run summary quotes the same lookup messages as production's
+            log.info("Bad-antenna lookup as logged by the production run:\n%s", opts.bad_antennas_log)
         log.info("Bad antennas (%s): %s", opts.bad_antennas_source, sorted(set(opts.bad_antennas)))
         return sorted(set(opts.bad_antennas))
     if opts.skip_mnc_flagging:

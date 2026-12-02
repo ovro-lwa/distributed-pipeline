@@ -41,14 +41,20 @@ _REPLAY_OUTCOMES = (
 )
 
 
-def replay_bad_antennas(log_text: str, additional: Sequence[int], fallback: Sequence[int]) -> Tuple[List[int], str]:
+REPLAY_BLOCK_START = "Identifying bad antennas using MNC helper script..."
+
+
+def replay_bad_antennas(log_text: str, additional: Sequence[int],
+                        fallback: Sequence[int]) -> Tuple[List[int], str, str]:
     """The bad-antenna list a production run used, from its log (data_preparation.run_flagging_steps).
 
     Production logs the outcome of its MNC lookup and the number of antennas flagged, not the list:
     a failed lookup means ADDITIONAL_BAD_ANTENNAS, an empty answer FALLBACK_BAD_ANTENNAS, a skipped
     lookup none.  A successful lookup (MNC list combined with ADDITIONAL) cannot be reconstructed from
     the log; then ValueError asks for the list (--bad-antennas).  The last run in the log counts, and
-    its "Total antennas being flagged: N" must match.  Returns (list, outcome)."""
+    its "Total antennas being flagged: N" must match.  Returns (list, outcome, the production log's
+    lines of the lookup up to the outcome: re-logged by the pipeline so that the QA report's run summary,
+    which quotes the log's ERROR:/WARNING: lines, matches production's)."""
     import re
     found = [(log_text.rfind(msg), outcome) for msg, outcome in _REPLAY_OUTCOMES if msg in log_text]
     if not found:
@@ -62,7 +68,11 @@ def replay_bad_antennas(log_text: str, additional: Sequence[int], fallback: Sequ
     if outcome != "skipped" and (m is None or int(m.group(1)) != len(ants)):
         raise ValueError(f"log reports {m.group(1) if m else 'no'} antennas flagged after the '{outcome}' outcome, "
                          f"the configuration list has {len(ants)}")
-    return ants, outcome
+    start = log_text.rfind(REPLAY_BLOCK_START, 0, pos)
+    block = log_text[log_text.rfind("\n", 0, start) + 1:pos].rstrip("\n") if start >= 0 else ""
+    if block:
+        block = block[:block.rfind("\n")] if "\n" in block else ""   # up to the outcome line's own prefix
+    return ants, outcome, block
 
 
 def antenna_flag_rows(a1: np.ndarray, a2: np.ndarray, ants: Sequence[int]) -> np.ndarray:

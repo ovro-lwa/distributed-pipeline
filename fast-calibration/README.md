@@ -87,6 +87,8 @@ ADDITIONAL only; lookup returned nothing: FALLBACK list).  Production runs the l
   production run (e.g. `/fast/pipeline/calibration/logs/calib_lst_2026-12-02_0209_main.log`).  The
   list is taken from the outcome production logged (lookup failed: ADDITIONAL; lookup returned
   nothing: FALLBACK; checked against its "Total antennas being flagged" count); no lookup is run.
+  The production log's lines of the lookup are re-logged verbatim, so that the QA report's run
+  summary (which quotes ERROR:/WARNING: lines of the log) is production's.
   Production does not log the list itself when its lookup succeeds; that case is refused, and
   `--bad-antennas <list>` gives the list explicitly.  All validation results below are replay runs.
 
