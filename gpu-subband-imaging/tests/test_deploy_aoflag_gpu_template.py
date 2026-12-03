@@ -52,3 +52,11 @@ def test_template_loads_with_the_gpu_flagger(monkeypatch):
 def test_engine_default_is_the_cpu_flagger(monkeypatch):
     monkeypatch.setattr(config_mod, "check_protected", lambda path: None)
     assert v3_params(Config.load(V51).pipeline).aoflag_engine == "cpu"
+
+
+def test_header_names_the_ttcalx_release_of_the_pin():
+    """The template's header names the TTCalX release (a tag) whose kernels the pin is, not a development branch."""
+    header = [ln for ln in (AOF / "pipeline.yaml").read_text().splitlines()[:8] if ln.startswith("#")]
+    text = " ".join(header)
+    assert "TTCalX v0.5.1" in text and "cb50580775b5" in text
+    assert "feature/" not in text and "exp/" not in text

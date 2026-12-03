@@ -2,7 +2,7 @@
 
 Earlier versions (v1-v4): the "Versions" table in [README.md](README.md).
 
-## Unreleased: GPU AOFlagger (`feature/gsi-aoflag-gpu`, on `gsi-v5.1` d9097cf; TTCalX `feature/aoflag-gpu` on v0.5.0)
+## Unreleased: GPU AOFlagger (`feature/gsi-aoflag-gpu`, on `gsi-v5.1` d9097cf; TTCalX v0.5.1)
 
 `v3.aoflag: hour` (AOFlagger after peeling on the band-hour) on the GPU. Off by default (`v3.aoflag_engine: cpu`
 in code); [deploy/config-lst-v5.1-aoflag-gpu-template](deploy/config-lst-v5.1-aoflag-gpu-template) is the v5.1
@@ -26,6 +26,22 @@ template plus `v3.aoflag_engine: gpu` and the kernel pin (`tests/test_deploy_aof
   (`v3.aoflag.stats.kernels`). The buffer and kept slots are reserved in the node's RAM reservations
   (`memory.reserve_extra`); `cleanup_stale` removes those of dead workers; `SlotRing.detach` leaves the ring
   unchanged when /dev/shm is full.
+- Checked before the buffer: at the first peeled slot the worker asks the engine (op `aoflag_check`,
+  `aoflag_gpu_path.check_flagger`: CuPy and a device, the module, its kernel source, strategy and pin; no GPU work,
+  ~1 s). An environment that cannot run the GPU flagger (e.g. a venv with TTCalX v0.5.0) falls back with
+  `V3_AOFLAG_GPU ... no flag buffer: GPU flagger unavailable: ... FlaggerUnavailable(...) -> the CPU flagger runs`
+  before any /dev/shm is reserved or filled (before: after the peel loop, with the ~60 GB buffer filled). When it
+  can, the kernels (source hash, ttcalx_imager version, commit, module) are logged once per band-hour.
+- `v3.aoflag.stats.engine` is `cpu` for the CPU flagger too (v3.aoflag_engine cpu, and the GPU engine's fallback).
+- RAM reservations (`memory.reserved_by_others`, also at batch start in `plan_store`): looked up by the pid and uid
+  of each process in /proc instead of listing /dev/shm, which held 6.6 million `__KMP_REGISTERED_LIB_*` files of
+  other programs on lwacalim06 (8.7-12.4 s per buffer setup inside the peel loop; now 0.02 s). Same file names and
+  contents: reservations of older gsi versions are still counted; without a usable /proc the directory is listed.
+- `slots.cleanup_stale` also removes the `<slot>.fresh` file a worker killed inside `SlotRing.detach` leaves.
+- Deploy: [deploy/README-deploy.md](deploy/README-deploy.md) "Switching to the GPU AOFlagger": TTCalX v0.5.1 into
+  the shared gsi-v5 imager venv (check command; without it every band-hour runs the CPU flagger), a new deploy dir
+  `gsi-v5.1-aoflag-gpu` (recommended) or `TEMPLATE=` in gsi-v5.1, the kernel cache warm-up, the confirmation run and
+  the rollback. The template header names TTCalX v0.5.1 as the release of the pin.
 
 ## v5.1 (`release/gsi-v5.1`, 2026-11-25; on `gsi-v5` e3bf59a; TTCalX v0.5.0 unchanged)
 

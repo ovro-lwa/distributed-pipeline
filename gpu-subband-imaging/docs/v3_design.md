@@ -536,15 +536,19 @@ pass 2 (worker)  each kept slot: mask[t] OR-ed into the 4 correlations of its cr
   in the saver thread before the copy.
 - **Memory.** The buffer and the kept slots (~40 GB per band-hour at 48 channels) are registered as the
   `aoflag_gpu` extra of the batch's RAM reservation (`memory.reserve_extra`); the room check subtracts what the
-  other gsi processes of the node reserved and `ram_reserve_gb`. `slots.cleanup_stale` removes the
-  `gsi_aof_<pid>_...` directory of a worker that died. Moving a slot out of the ring allocates the replacement
-  first (`SlotRing.detach`): a full /dev/shm aborts the batch with the ring unchanged.
+  other gsi processes of the node reserved (looked up by pid from /proc, without listing /dev/shm) and
+  `ram_reserve_gb`. `slots.cleanup_stale` removes the `gsi_aof_<pid>_...` directory of a worker that died. Moving
+  a slot out of the ring allocates the replacement first (`SlotRing.detach`, under `<slot>.fresh`, which
+  `cleanup_stale` also removes after a crash): a full /dev/shm aborts the batch with the ring unchanged.
 - **Kernels.** `aoflag_gpu_module: ""` imports `ttcalx_imager.aoflag_gpu` in the engine (the imager environment's
   TTCalX); a path loads that file instead. `aoflag_gpu_pin` (a prefix of `aoflag_gpu.source_sha256()` or of a
   clean TTCalX commit) refuses other kernels. The kernels' `provenance()` (module, version, source hash, commit)
   goes into the band-hour's `provenance.json` (`v3.aoflag.stats.kernels`).
 - **Fallback.** No room for the buffer, a failed fill, no `flag_hour_amp`, another strategy, a pin mismatch or any
   engine error: the worker logs `V3_AOFLAG_GPU ... -> the CPU flagger runs ...` with the reason, runs the CPU
-  flagger on the kept slots (same flags) and records the reason as `v3.aoflag.stats.gpu_fallback`.
+  flagger on the kept slots (same flags) and records the reason as `v3.aoflag.stats.gpu_fallback`. Before it
+  reserves or allocates anything, the buffer setup asks the engine (op `aoflag_check`: CuPy and a device, the
+  module, its kernel source, strategy and pin, no GPU work), so an environment without the GPU flagger falls back
+  before /dev/shm is filled. `v3.aoflag.stats.engine` names the flagger that ran (`gpu` or `cpu`).
 
 Measured (2026-12-02, lwacalim05, RTX A4000): 73 MHz LST 06h, two CPU / GPU pairs: AOFlagger phase 43.9 / 42.8 s -> 6.7 / 6.8 s, wall 855 / 888 s -> 828 / 817 s; buffer fill 0.08 s per snapshot in the background, waited for 0.08-0.12 s; flags 0 differing of 4.27e9; products at the CPU rerun floor (CHANGELOG).

@@ -181,7 +181,9 @@ venv and CuPy kernel cache (the template points there). That is safe because:
 - v5 and v5.1 never run at the same time (one nightly loop at a time), and neither changes those pieces.
 
 So do not update or remove gsi-v5's `TTCalX`, `venv` or `/fast/pipeline/gsi_v5/cupy_cache` while v5.1 is in use. A
-TTCalX change later means a new deploy with its own tree, venv and cache, as for v5.
+TTCalX change later means a new deploy with its own tree, venv and cache, as for v5. The one exception is TTCalX
+v0.5.1 for the GPU AOFlagger: it only adds the module `ttcalx_imager.aoflag_gpu`, which nothing imports unless
+`v3.aoflag_engine` is `gpu`, so it goes into this shared tree ("Switching to the GPU AOFlagger" below).
 
 Run every step as `pipeline` (`sudo -iu pipeline`) on calim02.
 
@@ -245,20 +247,147 @@ zest servers exit by themselves after 30 min idle (or `pkill -u pipeline -f 'gpu
 on each GPU node; v5 does not use them). A night v5.1 stopped in the middle is redone on v5 with
 `G=/opt/devel/pipeline/gsi-v5 night_guarded.sh <date>` under v5's own run label.
 
-## GPU AOFlagger (`config-lst-v5.1-aoflag-gpu-template`)
+## Switching to the GPU AOFlagger (`config-lst-v5.1-aoflag-gpu-template`)
 
-The v5.1 template plus `v3.aoflag_engine: gpu` and `v3.aoflag_gpu_pin` (the TTCalX kernels' source hash
-prefix). The engine imports `ttcalx_imager.aoflag_gpu` from the imager venv, so the venv's TTCalX must be
-`feature/aoflag-gpu` (v0.5.0 plus the GPU AOFlagger; the rest of TTCalX is v0.5.0 unchanged). Check before the
-first night, with the venv's Python:
+What changes against v5.1: the gsi code (this release: `v3.aoflag_engine`, the engine ops `aoflag_check` and
+`aoflag`), the template, and the TTCalX of the shared imager venv, v0.5.0 -> v0.5.1, which adds the bit-exact GPU
+AOFlagger `ttcalx_imager.aoflag_gpu` and changes nothing else. The template is the v5.1 template plus
+`v3.aoflag_engine: gpu` and `v3.aoflag_gpu_pin: 'cb50580775b5'`, the `aoflag_gpu.source_sha256()` prefix of the
+TTCalX v0.5.1 kernels (`tests/test_deploy_aoflag_gpu_template.py` checks the difference). Same flags as the CPU
+AOFlagger; per band-hour the AOFlagger phase drops from ~43 s to ~7 s (CHANGELOG). The flag buffer and the kept
+slots need ~60 GB of /dev/shm per band-hour at 48 channels while the band-hour is flagged; they are counted in the
+node's RAM reservations, and `v3.aoflag_gpu_keep: auto` copies the slots to `aoflag_dir` instead when /dev/shm has
+no room.
+
+**Without the TTCalX step every band-hour silently runs the CPU flagger.** The gsi-v5 venv (shared by v5 and v5.1)
+holds TTCalX v0.5.0, which has no `aoflag_gpu`. Nothing fails: at the start of each band-hour the worker asks the
+engine whether it can run the GPU flagger, and each band-hour logs
 
 ```
-python -c "from ttcalx_imager import aoflag_gpu as a; p = a.provenance(); print(p['source_sha256'][:12], p['git_commit'])"
+V3_AOFLAG_GPU <band>MHz batch<n>: no flag buffer: GPU flagger unavailable: gsi v3 engine aoflag_check: FlaggerUnavailable('ttcalx_imager.aoflag_gpu: ModuleNotFoundError: ...') -> the CPU flagger runs on the slot copies
 ```
 
-The hash must start with the template's pin. With an older TTCalX, or another hash, every band-hour logs
-`V3_AOFLAG_GPU ... -> the CPU flagger runs ...` and flags on the CPU (same flags, the v5.1 time). Rollback:
-the v5.1 template (`aoflag_engine` defaults to `cpu`). The flag buffer and kept slots use ~60 GB of /dev/shm per
-band-hour at 48 channels while a band-hour is flagged; `auto` falls back to copies on `aoflag_dir` when
-/dev/shm has no room.
+and flags on the CPU (same flags, v5.1's time; `v3.aoflag.stats.engine` is `cpu` and `gpu_fallback` holds the
+reason in `provenance.json`). Other kernels than the pin give the same line with `do not match v3.aoflag_gpu_pin`.
 
+Two ways to run the new template; **use the first** (a new deploy dir):
+
+- **New deploy dir `/opt/devel/pipeline/gsi-v5.1-aoflag-gpu` (recommended).** `night_guarded.sh` takes the template
+  name from the deploy dir (`gsi-v5.1-aoflag-gpu` -> `config-lst-v5.1-aoflag-gpu-template`, `config-lst-v5.1-aoflag-gpu-auto`),
+  so no variable has to be remembered at each start; `gsi-v5.1` stays untouched as the rollback, as in every
+  earlier switch; the logs, run labels and `last_good_bp.txt` are its own.
+- **`TEMPLATE` in the existing `gsi-v5.1` deploy.** `TEMPLATE=config-lst-v5.1-aoflag-gpu-template` in the
+  environment of `daily_guarded.sh` (passed on to `night_guarded.sh`). The gsi-v5.1 checkout must first be moved to
+  this release: gsi-v5.1's code refuses the template (`TypeError: __init__() got an unexpected keyword argument
+  'aoflag_engine'`). A loop started without `TEMPLATE` runs the v5.1 template (CPU flagger) without any warning,
+  and the rollback deploy is no longer the v5.1 release.
+
+The steps for the recommended way; run every step as `pipeline` (`sudo -iu pipeline`) on calim02, between two
+nights (the GPU steps on each GPU node).
+
+1. TTCalX v0.5.1 into the shared tree of the imager venv. The tag `v0.5.1` must be on
+   https://github.com/nkosogor/TTCalX.git first, or use a bundle (absolute path) in place of the URL. The venv's
+   `ttcalx_imager` is an editable install of `$T/python/ttcalx_imager` (a `.pth` to its `src`), so the checkout
+   is what the engine imports; the `pip` line only refreshes the venv's package metadata (no other package changes,
+   no download).
+
+   ```bash
+   T=/opt/devel/pipeline/gsi-v5/TTCalX; V=/opt/devel/pipeline/gsi-v5/venv
+   git -C $T status --short                       # empty: the tree is a clean v0.5.0 (Manifest.toml is untracked)
+   git -C $T describe --tags                      # v0.5.0
+   git -C $T fetch https://github.com/nkosogor/TTCalX.git tag v0.5.1
+   git -C $T checkout --detach v0.5.1
+   $V/bin/pip install --no-deps --no-build-isolation -e "$T/python/ttcalx_imager"
+   ```
+
+   Check (any node; prints `0.5.1 cb50580775b5 <the v0.5.1 commit> False True <the module under $T>`):
+
+   ```bash
+   $V/bin/python -c "import ttcalx_imager as t; from ttcalx_imager import aoflag_gpu as a; p = a.provenance(); \
+       print(t.__version__, p['source_sha256'][:12], p['git_commit'], p['git_dirty'], a.matches_pin('cb50580775b5'), p['module'])"
+   ```
+
+   The Julia part of v0.5.1 is v0.5.0's (only the version line of `Project.toml` differs), so the precompiled
+   TTCalX in the shared depot stays valid: `julia --project=$T -e 'using TTCalX'` loads without "Precompiling".
+   v5 and v5.1 keep working on this tree (they never import `aoflag_gpu`).
+2. gsi: this release checked out as `$G/distributed-pipeline` (as "Switching to v5.1" step 1, with its tag), and
+   the env script with this deploy's gsi home:
+
+   ```bash
+   G=/opt/devel/pipeline/gsi-v5.1-aoflag-gpu
+   sed 's#/opt/devel/pipeline/gsi-v5/#'$G'/#; s#gsi-v5 GPU#gsi-v5.1-aoflag-gpu GPU#' \
+       $G/distributed-pipeline/gpu-subband-imaging/deploy/nightly/gsi_env.sh > $G/gsi_env.sh
+   grep GSI_HOME= $G/gsi_env.sh       # /opt/devel/pipeline/gsi-v5.1-aoflag-gpu/distributed-pipeline/gpu-subband-imaging
+   ```
+3. Template and reference table, and the check that this gsi accepts the template and that the engine's
+   environment can run the GPU flagger (what each band-hour asks first; on a GPU node, prints the pin's 12 digits):
+
+   ```bash
+   cp -r $G/distributed-pipeline/gpu-subband-imaging/deploy/config-lst-v5.1-aoflag-gpu-template $G/
+   cp /opt/devel/pipeline/gsi-v5.1/last_good_bp.txt $G/last_good_bp.txt
+   (source $G/gsi_env.sh && python -c "from gpu_subband_imaging.config import Config, v3_params; \
+       v = v3_params(Config.load('$G/config-lst-v5.1-aoflag-gpu-template').pipeline); print(v.aoflag_engine, v.aoflag_gpu_pin)")
+   ssh <GPU node> "CUDA_VISIBLE_DEVICES=0 /opt/devel/pipeline/gsi-v5/venv/bin/python -c \"import sys; \
+       sys.path.insert(0, '$G/distributed-pipeline/gpu-subband-imaging/src'); \
+       from gpu_subband_imaging.v3 import aoflag_gpu_path as a; \
+       print(a.check_flagger('', '/lustre/ghellbourg/AOFlagger_strat_opt/LWA_opt_GH1.lua', 'cb50580775b5')['source_sha256'][:12])\""
+   ```
+4. The GPU AOFlagger's kernels into the deploy's CuPy cache, on each GPU node (once per GPU model), with the venv
+   and this release's `warm_cupy_cache.py` (also re-checks the imager kernels: ~40 s on a warm cache; a cold
+   AOFlagger cache costs one 12-30 s compile in the first band-hour of each node):
+
+   ```bash
+   ssh <GPU node> "CUPY_CACHE_DIR=/fast/pipeline/gsi_v5/cupy_cache CUDA_VISIBLE_DEVICES=0 taskset -c 0-23 nice -n 10 \
+       /opt/devel/pipeline/gsi-v5/venv/bin/python $G/distributed-pipeline/gpu-subband-imaging/deploy/warm_cupy_cache.py"
+   ```
+
+   It must print `warm_cupy_cache: GPU AOFlagger kernels cb50580775b5 in /fast/pipeline/gsi_v5/cupy_cache/aoflag_gpu: ...`;
+   `GPU AOFlagger skipped (...)` means the venv's TTCalX is not v0.5.1 (step 1). Run it while no pipeline runs on
+   the node.
+5. Confirmation run, never overlapping a nightly (a test's `cleanup-nodes` deletes the nightly's node caches): a
+   copy of `$G/config-lst-v5.1-aoflag-gpu-template` with one date and LST hour v5.1 already made, its own
+   `output_root`, `state_dir`, `work_root` and `run_label` (`gsi dry-run`, then `gsi run --config <copy>`). Check:
+   - every worker log has `V3_AOFLAG_GPU ... kernels cb50580775b5 (ttcalx_imager 0.5.1, ...)` and a
+     `V3_AOFLAG ...` stats line with `"engine": "gpu"`, and none has `the CPU flagger runs`:
+     `grep -L '"engine": "gpu"' <output_root>/_logs/<date>/<run_label>/*MHz/worker-*.log` and
+     `grep -l 'the CPU flagger runs' ...` both print nothing;
+   - against v5.1's products of that hour: the same files and snapshot sets, the same band-hour flag fractions, the
+     QA and images at the CPU-vs-CPU rerun floor.
+6. Switch the nightly between two nights exactly as in "Switching to v5" step 6, with `gsi-v5.1` ->
+   `gsi-v5.1-aoflag-gpu`: wait for or stop the running v5.1 loop (`screen -S daily_v5_1 -X quit`),
+   `pgrep -af 'daily_guarded|run_nightly_lst|gpu_subband_imaging.cli'` empty, `cp
+   /opt/devel/pipeline/gsi-v5.1/last_good_bp.txt $G/` again if v5.1 ran since step 3, then
+
+   ```bash
+   N=/opt/devel/pipeline/gsi-v5.1-aoflag-gpu/distributed-pipeline/gpu-subband-imaging/deploy/nightly
+   D=2026-MM-DD      # the next date no loop has started
+   CHECK_ONLY=1 G=/opt/devel/pipeline/gsi-v5.1-aoflag-gpu bash $N/night_guarded.sh $D     # optional: calibration check only
+   screen -dmS daily_aofgpu bash -c "G=/opt/devel/pipeline/gsi-v5.1-aoflag-gpu bash $N/daily_guarded.sh $D 2>&1 | tee -a /opt/devel/pipeline/gsi-v5.1-aoflag-gpu/daily_aofgpu.log; exec bash"
+   ```
+
+   The loop logs "starting night <date> on gsi-v5.1-aoflag-gpu" to `$G/night_guard_<date>.log`. After the first
+   night, the step 5 `grep`s on `/lustre/pipeline/snapshots_gpu_pipeline/_logs/<date>/<run label>/`.
+
+(With `TEMPLATE` instead: step 1 as above; check out this release in `/opt/devel/pipeline/gsi-v5.1/distributed-pipeline`
+(its `gsi_env.sh` stays); with `G=/opt/devel/pipeline/gsi-v5.1`, step 3's `cp -r` of the template and its checks,
+steps 4 and 5; start the loop with `TEMPLATE=config-lst-v5.1-aoflag-gpu-template G=/opt/devel/pipeline/gsi-v5.1 bash
+$N/daily_guarded.sh $D` (`N` in the gsi-v5.1 checkout). The CPU flagger is back with the same command without
+`TEMPLATE`: this release with `aoflag_engine` unset flags and images as v5.1.)
+
+Rollback to v5.1 (its deploy, template, gsi code and CuPy cache are unchanged): stop the loop
+(`screen -S daily_aofgpu -X quit`, `pgrep -af daily_guarded` empty), `cp $G/last_good_bp.txt
+/opt/devel/pipeline/gsi-v5.1/`, and start `daily_v5_1` as in "Switching to v5.1" step 5. A night stopped in the
+middle is redone with `G=/opt/devel/pipeline/gsi-v5.1 night_guarded.sh <date>` under v5.1's own run label. A worker
+killed mid-band-hour leaves its flag buffer `/dev/shm/gsi_aof_<pid>_<band>_b<batch>` (and possibly a
+`/dev/shm/gsi3_<pid>_<ring>_<k>.fresh`); this release removes them at the next batch on the node, v5.1 does not, so
+after a rollback remove `pipeline`'s whose pid no longer runs, on each GPU node:
+
+```bash
+for d in /dev/shm/gsi_aof_* /dev/shm/gsi3_*.fresh; do
+    [ -O "$d" ] || continue
+    p=$(basename "$d" | sed -E 's/^gsi(_aof|3)_([0-9]+)_.*/\2/'); ps -p "$p" > /dev/null || rm -rf "$d"
+done
+```
+
+TTCalX v0.5.1 can stay in the shared tree; to restore v0.5.0 exactly, `git -C $T checkout --detach v0.5.0` and the
+same `pip install --no-deps --no-build-isolation -e` line.

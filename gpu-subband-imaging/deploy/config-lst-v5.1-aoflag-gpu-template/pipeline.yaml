@@ -1,7 +1,8 @@
 # gsi-v5.1 + GPU AOFlagger template: the v5.1 template + v3.aoflag_engine gpu and v3.aoflag_gpu_pin (the bit-exact
-# GPU AOFlagger of TTCalX feature/aoflag-gpu on v0.5.0, kernels source_sha256 cb50580775b5...).  The imager venv's
-# ttcalx_imager must be that TTCalX; with an older one the engine has no flag_hour_amp and every band-hour falls
-# back to the CPU AOFlagger (logged V3_AOFLAG_GPU ... -> the CPU flagger, aoflag.stats.gpu_fallback).
+# GPU AOFlagger ttcalx_imager.aoflag_gpu of TTCalX v0.5.1, kernels source_sha256 cb50580775b5...).  The imager venv
+# (/opt/devel/pipeline/gsi-v5/venv, editable from /opt/devel/pipeline/gsi-v5/TTCalX) must have TTCalX v0.5.1
+# (deploy/README-deploy.md "Switching to the GPU AOFlagger"); with v0.5.0 every band-hour falls back to the CPU
+# AOFlagger (logged V3_AOFLAG_GPU ... FlaggerUnavailable ... -> the CPU flagger runs; aoflag.stats.gpu_fallback).
 # gsi-v5.1 nightly template (2026-11-25, release/gsi-v5.1, TTCalX v0.5.0 tree and imager venv of the gsi-v5 deploy):
 # gsi-v5 template + v3.prep_block_rows 2048, zest_persistent, aoflag_async_io, prefetch, lookahead 16 and
 # cluster.yaml max_feeders 16 (prep_procs 6, zest_recycle_files 0 as v5); work_root /fast/pipeline/gsi_v5_1
@@ -163,4 +164,4 @@ v3:
   lookahead: 16                  # (v5: 8) snapshots staged + prepped ahead of the peel
   # GPU AOFlagger (same flags as the CPU AOFlagger; AOFlagger phase ~41-44 s -> GPU, see CHANGELOG)
   aoflag_engine: gpu
-  aoflag_gpu_pin: 'cb50580775b5'   # TTCalX aoflag_gpu.source_sha256() prefix; other kernels -> CPU
+  aoflag_gpu_pin: 'cb50580775b5'   # TTCalX v0.5.1 aoflag_gpu.source_sha256() prefix; other kernels -> CPU
