@@ -2,6 +2,77 @@
 
 Earlier versions (v1-v4): the "Versions" table in [README.md](README.md).
 
+## v5.2 (`release/gsi-v5.2`, 2026-12-03; on `gsi-v5.1` d9097cf; TTCalX v0.5.1)
+
+v5.1 plus the GPU AOFlagger (opt-in, `deploy/config-lst-v5.1-aoflag-gpu-template`) and the bad-antenna lookup
+fix (`env.badants_python`; the v5, v5.1 and v5.1-aoflag-gpu templates set the deployment python). With
+neither `v3.aoflag_engine: gpu` nor `env.badants_python` set, a v5.1 config runs as v5.1, except that a failed
+or empty bad-antenna lookup is now logged as a warning, runs with a writable HOME and times out after 120 s.
+
+### GPU AOFlagger (`feature/gsi-aoflag-gpu`, on `gsi-v5.1` d9097cf)
+
+`v3.aoflag: hour` (AOFlagger after peeling on the band-hour) on the GPU. Off by default (`v3.aoflag_engine: cpu`
+in code); [deploy/config-lst-v5.1-aoflag-gpu-template](deploy/config-lst-v5.1-aoflag-gpu-template) is the v5.1
+template plus `v3.aoflag_engine: gpu` and the kernel pin (`tests/test_deploy_aoflag_gpu_template.py`).
+
+| option | default | template | what it does |
+|---|---|---|---|
+| `v3.aoflag_engine` | `cpu` | `gpu` | pass 1 moves each peeled slot out of the ring (no copy) and fills a /dev/shm flag buffer (\|V\| of the 4 correlations + the OR of their flags, 17 B per sample) in background threads; the band's engine runs TTCalX `aoflag_gpu.flag_hour_amp` (bit-exact AOFlagger 3.2.1) on it; pass 2 ORs the mask into each slot as it is imaged. No flagging process, no slot round trip through disk. |
+| `v3.aoflag_gpu_module` | `""` | `""` | `""` = the imager environment's `ttcalx_imager.aoflag_gpu`; a path = that file |
+| `v3.aoflag_gpu_pin` | `""` | `cb50580775b5` | refuse other kernels (prefix of `source_sha256()` or of a clean TTCalX commit) |
+| `v3.aoflag_gpu_keep` | `auto` | `auto` | `shm`: slots moved to /dev/shm; `disk`: copied to `aoflag_dir`; `auto`: shm when it has room after the other gsi processes' reservations and `ram_reserve_gb` |
+| `v3.aoflag_gpu_fill_threads` | 2 | 2 | background buffer-fill threads (keep shm) |
+| `v3.aoflag_gpu_mem_gb` | 6 | 6 | the kernels' GPU work memory |
+
+- Same flags as the CPU flagger: 0 differing of 4,270,430,208 flags (all rows, all 4 correlations, with injected single-correlation flags and NaNs) on the 73 MHz LST 06h band-hour of 2026-12-02, CPU aoflag_hour vs pass 1 + engine op aoflag + pass 2; identical band-hour flag fractions in every CPU / GPU pair (73 MHz LST 06h and 09h, 55 MHz LST 03h).
+- Products (CPU vs GPU engine, same inputs): 73 MHz LST 06h (two pairs) and LST 09h: the same 781 files, the same snapshot sets, the same QA rejections; image differences equal to the CPU-vs-CPU rerun floor (inside the horizon: deep worst 0.04-0.09 rms, 10-min worst 2.05 rms on the same image in CPU vs CPU and CPU vs GPU).
+- Time per band-hour: 73 MHz LST 06h, two pairs on lwacalim05 (work_root and aoflag copies in /dev/shm): wall CPU 855 / 888 s, GPU 828 / 817 s (-48 s, -5.5 %); AOFlagger phase 43.9 / 42.8 s -> 6.7 / 6.8 s (4.0 s of flagging); pass-2 slot loads 31-33 s -> 10 s; pass-1 saves 37 s -> 7 s (background); 55 MHz LST 03h: AOFlagger phase 41-44 s (CPU), 17.6-18.3 s (first GPU kernels) -> 6.0 s. A cold kernel cache adds one 12-30 s compile (deploy/warm_cupy_cache.py prevents it).
+- Robustness: any GPU problem (no room, failed fill, kernels without `flag_hour_amp`, other strategy, pin
+  mismatch, engine error) logs `V3_AOFLAG_GPU ... -> the CPU flagger runs` with the reason, flags on the CPU
+  (same flags) and records `v3.aoflag.stats.gpu_fallback`; the kernels' provenance is in `provenance.json`
+  (`v3.aoflag.stats.kernels`). The buffer and kept slots are reserved in the node's RAM reservations
+  (`memory.reserve_extra`); `cleanup_stale` removes those of dead workers; `SlotRing.detach` leaves the ring
+  unchanged when /dev/shm is full.
+- Checked before the buffer: at the first peeled slot the worker asks the engine (op `aoflag_check`,
+  `aoflag_gpu_path.check_flagger`: CuPy and a device, the module, its kernel source, strategy and pin; no GPU work,
+  ~1 s). An environment that cannot run the GPU flagger (e.g. a venv with TTCalX v0.5.0) falls back with
+  `V3_AOFLAG_GPU ... no flag buffer: GPU flagger unavailable: ... FlaggerUnavailable(...) -> the CPU flagger runs`
+  before any /dev/shm is reserved or filled (before: after the peel loop, with the ~60 GB buffer filled). When it
+  can, the kernels (source hash, ttcalx_imager version, commit, module) are logged once per band-hour.
+- `v3.aoflag.stats.engine` is `cpu` for the CPU flagger too (v3.aoflag_engine cpu, and the GPU engine's fallback).
+- RAM reservations (`memory.reserved_by_others`, also at batch start in `plan_store`): looked up by the pid and uid
+  of each process in /proc instead of listing /dev/shm, which held 6.6 million `__KMP_REGISTERED_LIB_*` files of
+  other programs on lwacalim06 (8.7-12.4 s per buffer setup inside the peel loop; now 0.02 s). Same file names and
+  contents: reservations of older gsi versions are still counted; without a usable /proc the directory is listed.
+- `slots.cleanup_stale` also removes the `<slot>.fresh` file a worker killed inside `SlotRing.detach` leaves.
+- Deploy: [deploy/README-deploy.md](deploy/README-deploy.md) "Switching to the GPU AOFlagger": TTCalX v0.5.1 into
+  the shared gsi-v5 imager venv (check command; without it every band-hour runs the CPU flagger), a new deploy dir
+  `gsi-v5.1-aoflag-gpu` (recommended) or `TEMPLATE=` in gsi-v5.1, the kernel cache warm-up, the confirmation run and
+  the rollback. The template header names TTCalX v0.5.1 as the release of the pin.
+
+### Bad-antenna lookup interpreter (`fix/badants-deployment-python`, on `gsi-v5` e3bf59a)
+
+By 2026-12-02 the development env's etcd3 client failed (`ConnectionFailedError: etcd connection failed`), so
+the anthealth lookup through `<env.dev_env>/bin/python` gave no list: a batch that looked it up ran with no bad
+antennas flagged and nothing said so, and `etcd_ok.sh` held the nightly. The deployment env answers.
+
+| change | default | v5, v5.1 and v5.1-aoflag-gpu templates |
+|---|---|---|
+| `env.badants_python`: the interpreter for the MNC anthealth lookup (the workers' per-batch lookup and the nightly's pinned list, `run_nightly_lst.py`) | `""` = `<env.dev_env>/bin/python` (as before) | `/opt/devel/pipeline/envs/deployment/bin/python` |
+| `deploy/nightly/etcd_ok.sh [python]`: the nightly gate's interpreter, the argument, else `GSI_BADANTS_PYTHON` | the deployment env (was the development env) | |
+
+Always on:
+
+- The lookup runs with HOME, XDG_CACHE_HOME and XDG_CONFIG_HOME in `$GSI_BADANTS_HOME`, default
+  `<tmp>/gsi-badants-<user>` (astropy writes `~/.astropy`; a full home made the lookup fail), and each attempt
+  times out after 120 s (the worker's lookup had no timeout).
+- A failed lookup, or one that answers with no bad antennas, is a `WARNING:` line in the worker log (with the
+  tail of the interpreter's output); the batch goes on without bad antennas, as before. A successful lookup
+  logs the list and the anthealth record it came from.
+- v3 `hour_source: memory`: provenance.json `v3.bad_antennas` records where the batch's list came from
+  (`config cal.badants`, or the lookup's interpreter, record MJD, count, error).
+- `pipeline.env.dev_env` is unchanged: AOFlagger's Python bindings (`v3.aoflag_python`) and fpack still use it.
+
 ## v5.1 (`release/gsi-v5.1`, 2026-11-25; on `gsi-v5` e3bf59a; TTCalX v0.5.0 unchanged)
 
 Per-batch overheads: Julia JIT, prep CPU, feed starvation of the first peel pass, the idle GPU during the hour

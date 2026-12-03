@@ -642,6 +642,39 @@ class Engine:
                     products={k: [dict(name=o["name"], n_snap=o["n_snap"], beam=o.get("beam")) for o in v]
                               for k, v in s.get("products", {}).items()})
 
+    def op_aoflag(self, q):
+        """v3.aoflag_engine gpu: TTCalX's bit-exact GPU AOFlagger (flag_hour_amp; q.module or the installed
+        ttcalx_imager.aoflag_gpu, checked against q.strategy and q.pin) on the band-hour flag buffer the worker
+        filled in pass 1 (v3/aoflag_gpu_path.py); the buffer's mask file becomes the final mask.  The flagger's
+        block and work buffers are freed before the reply, so pass 2 imaging has the memory.  Any error goes back
+        to the worker, which runs the CPU flagger instead."""
+        from gpu_subband_imaging.v3 import aoflag_gpu_path as agp
+        self.drain()
+        t0 = time.perf_counter()
+        if q.get("mem_gb"):
+            os.environ["AOFLAG_GPU_MEM_GB"] = str(q["mem_gb"])
+        agp.use_kernel_cache()
+        ag = None
+        try:
+            import cupy as cp
+            cp.get_default_memory_pool().free_all_blocks()
+            ag = agp.load_flagger(q.get("module") or "", q.get("strategy"), q.get("pin") or "")
+            stats = agp.flag_buffer(ag, q["buffer"], block=int(q.get("block", 2048)))
+            stats["kernels"] = agp.kernel_provenance(ag)
+            stats["compile"] = agp.compile_info(ag)
+        finally:
+            agp.free(ag)
+        stats["engine_s"] = round(time.perf_counter() - t0, 2)
+        return dict(status="ok", stats=stats)
+
+    def op_aoflag_check(self, q):
+        """v3.aoflag_engine gpu, before the worker allocates a band-hour's flag buffer: can this engine run the GPU
+        flagger (q.module or the installed ttcalx_imager.aoflag_gpu, checked against q.strategy and q.pin)?  Loads
+        the module only, no GPU work; FlaggerUnavailable goes back to the worker, which then runs the CPU flagger."""
+        from gpu_subband_imaging.v3 import aoflag_gpu_path as agp
+        prov = agp.check_flagger(q.get("module") or "", q.get("strategy"), q.get("pin") or "")
+        return dict(status="ok", kernels=prov)
+
     def op_info(self, q):
         import resource
         with self.store_lock:
@@ -727,7 +760,8 @@ def main() -> int:
     out.reply(dict(id=0, status="ready", pid=os.getpid(), backend=backend.name,
                    imager=getattr(ttcalx_imager, "__file__", "?"), host=os.uname().nodename))
     ops = dict(store_open=eng.op_store_open, image_slot=eng.op_image_slot, spill=eng.op_spill,
-               hour=eng.op_hour, info=eng.op_info)
+               hour=eng.op_hour, info=eng.op_info, aoflag=eng.op_aoflag,
+               aoflag_check=eng.op_aoflag_check)
     for line in sys.stdin:
         if not line.strip():
             continue
