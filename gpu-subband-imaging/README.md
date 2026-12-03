@@ -11,7 +11,7 @@ per band and LST hour: 1-h and 10-min images, QA and a movie.
 | Version | Tag (+ TTCalX) | What's new |
 |---|---|---|
 | v1 | `gsi-v1` | First GPU pipeline (until 2026-10-25) |
-| v2 | `gsi-v2` (+ `gsi-v2`) | LST-hour layout, GPU CLEAN imager; production since 2026-10-26 |
+| v2 | `gsi-v2` (+ `gsi-v2`) | LST-hour layout, GPU CLEAN imager (first production run 2026-10-26) |
 | v3 | `v3:` config (+ `v0.3.0`) | Band-hour in RAM, no disk round trips; ~2.5x faster |
 | v4 | v4 keys (+ `v0.4.0`) | Imager and peel I/O speed-ups; ~1.4-1.7x faster |
 | v5 | `gsi-v5` (+ `v0.5.0`) | Fast peel (~2.6x), faster snapshot imaging |
@@ -19,6 +19,7 @@ per band and LST hour: 1-h and 10-min images, QA and a movie.
 | v5.2 | `gsi-v5.2` (+ `v0.5.1`) | Bit-exact GPU AOFlagger (`v3.aoflag_engine: gpu`); bad-antenna lookup fix (`env.badants_python`) |
 
 Same images across versions (within the rerun floor); new speed paths are opt-in via the deploy templates.
+Last nightly run: v4 (until 2026-11-24). Deployed for the next nightly: v5.2.
 Details: [CHANGELOG.md](CHANGELOG.md).
 
 With no `v3:` block and no new `peel:` options the code runs as v2
