@@ -304,8 +304,9 @@ def _pid_alive(pid: int) -> bool:
 
 
 def cleanup_stale(root: PathLike = SHM_ROOT) -> List[str]:
-    """Remove our gsi3_<pid>_... slot files and gsi_aof_<pid>_... flag-buffer directories (v3.aoflag_engine
-    gpu) whose pid is gone; returns the removed paths.
+    """Remove our gsi3_<pid>_... slot files (with their .peelsol directories and the .fresh files of a
+    SlotRing.detach interrupted by the worker's death) and gsi_aof_<pid>_... flag-buffer directories
+    (v3.aoflag_engine gpu) whose pid is gone; returns the removed paths.
 
     Only entries of this uid, with an exact name, whose pid does not run.  Race (accepted):
     if the pid of a crashed worker has been reused by a live process, its stale slots stay
@@ -332,7 +333,9 @@ def cleanup_stale(root: PathLike = SHM_ROOT) -> List[str]:
                 removed.append(p)
             continue
         sol = name.endswith(".peelsol")          # a slot's peel.save_solutions directory
-        m = _NAME.fullmatch(name[:-len(".peelsol")] if sol else name)
+        fresh = name.endswith(".fresh")          # SlotRing.detach's new slot file, not yet renamed into place
+        base = name[:-len(".peelsol")] if sol else name[:-len(".fresh")] if fresh else name
+        m = _NAME.fullmatch(base)
         if not m:
             continue
         p = os.path.join(str(root), name)
@@ -349,6 +352,8 @@ def cleanup_stale(root: PathLike = SHM_ROOT) -> List[str]:
                     continue
                 shutil.rmtree(p, ignore_errors=True)
             else:
+                if not stat.S_ISREG(st.st_mode):
+                    continue
                 os.unlink(p)
             removed.append(p)
         except FileNotFoundError:

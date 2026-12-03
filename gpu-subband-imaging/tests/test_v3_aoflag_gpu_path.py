@@ -138,6 +138,24 @@ def test_cleanup_stale_removes_flag_buffers_of_dead_workers(tmp_path):
     assert live.exists() and other.exists()
 
 
+def test_cleanup_stale_removes_fresh_files_of_an_interrupted_detach(tmp_path):
+    """A worker killed inside SlotRing.detach leaves <slot>.fresh; the next ring's cleanup removes it (dead pid
+    only, regular files only)."""
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    dead = tmp_path / f"gsi3_{p.pid}_0_1.fresh"
+    dead.write_bytes(b"x")
+    live = tmp_path / f"gsi3_{os.getppid()}_0_1.fresh"        # a live worker's detach in progress
+    live.write_bytes(b"x")
+    odd = tmp_path / f"gsi3_{p.pid}_0_2.fresh"                 # not a file: left alone
+    odd.mkdir()
+    near = tmp_path / f"gsi3_{p.pid}_0_1.fresh.bak"            # not our name
+    near.write_bytes(b"x")
+    removed = slots.cleanup_stale(tmp_path)
+    assert removed == [str(dead)] and not dead.exists()
+    assert live.exists() and odd.exists() and near.exists()
+
+
 def test_reserve_extra_adds_to_the_reservation(tmp_path):
     root = str(tmp_path)
     memory.reserve(10e9, root=root, band=55)
