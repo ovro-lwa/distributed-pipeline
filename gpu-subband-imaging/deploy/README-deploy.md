@@ -128,7 +128,7 @@ git run by another user stops with "detected dubious ownership" (do not add a gl
    $G/venv/bin/pip install -c $G/venv_pins.txt -e "$G/TTCalX/python/ttcalx_imager[gpu]"
    $G/venv/bin/python -c 'import ttcalx_imager as t; print(t.__version__, t.__file__)'   # 0.5.0, under $G/TTCalX
    ```
-3. gsi: `release/gsi-v5` (or its tag) checked out as `$G/distributed-pipeline`, and `$G/gsi_env.sh` =
+3. gsi: the tag `gsi-v5` checked out as `$G/distributed-pipeline`, and `$G/gsi_env.sh` =
    `deploy/nightly/gsi_env.sh` (gsi-v4's with `gsi-v4` -> `gsi-v5`).
    Then pre-warm the CuPy kernel cache on every GPU node ("CuPy kernel cache" above:
    `GSI_WARM_CUPY=1 GSI_IMAGER_PYTHON=$G/venv/bin/python GSI_CUPY_CACHE_DIR=/fast/pipeline/gsi_v5/cupy_cache`).
@@ -188,7 +188,7 @@ v0.5.1 for the GPU AOFlagger: it only adds the module `ttcalx_imager.aoflag_gpu`
 
 Run every step as `pipeline` (`sudo -iu pipeline`) on calim02.
 
-1. gsi: the tag `gsi-v5.1` (on `release/gsi-v5.1`) must be pushed to https://github.com/ovro-lwa/distributed-pipeline.git first,
+1. gsi: the tag `gsi-v5.1` must be on https://github.com/ovro-lwa/distributed-pipeline.git first,
    or use a bundle (absolute path) in place of the URL:
 
    ```bash
