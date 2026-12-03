@@ -631,6 +631,165 @@ class V3Params:
                 "(here %s, %s, %s); ignored", self.hour_source, self.checkpoint, self.archive)
 
 
+PIPELINE_MODES = ("hour", "camera")
+CAMERA_LANES = ("full", "binned", "off")
+CAMERA_STORES = ("float16", "float32")
+CAMERA_SOURCES = ("replay", "stream")
+CAMERA_MOVIE_SCALES = ("trailing", "frame")
+CAMERA_BUDGET_CHECKS = ("refuse", "warn", "off")
+CAMERA_TWO_STAGE_QA = ("exact", "camera")
+CAMERA_LANE_CAPACITY = 400        # ttcalx_imager.camera_flag.CameraFlagConfig.lane_capacity (default)
+
+
+def _pin_ok(pin: str) -> bool:
+    return not pin or (len(pin) >= 7 and all(c in "0123456789abcdefABCDEF" for c in pin))
+
+
+@dataclass(frozen=True)
+class CameraParams:
+    """``mode: camera`` (gsi v6 radio camera, docs/v6_camera.md): one streaming worker per band images every
+    snapshot minutes after it arrives instead of after the whole band-hour.
+
+    The streaming flagger (TTCalX ``ttcalx_imager.camera_flag``) replaces the whole-hour AOFlagger; its defaults
+    are the UNIFORM configuration of the camera study (one setting for every band): 1-min blocks, a 20-min
+    window ending 2 min after the block preceded by 10 1-min bins of the past, the timestep test over the
+    trailing 359 snapshots, self-persistent cells >= 90 %, the hour-so-far lane >= 95 %, float16 storage.
+    The snapshots' pilot V QA and the movie colour scale are causal (trailing references); the 10-min and 1-h
+    products leave out hour mode's hour-relative QA rejections; see the docs for every difference from hour
+    mode."""
+
+    # -- streaming flagger (ttcalx_imager.camera_flag.CameraFlagConfig; validated again by the engine)
+    block: int = 6                  # snapshots per decision block (1 min)
+    window: int = 120               # full-resolution window (20 min)
+    lookahead: int = 12             # snapshots after the block in its window (2 min)
+    past_bins: int = 10             # 1-min bins of the past before the window
+    history: int = 359              # timestep-RMS history / persistence span (snapshots)
+    persist_frac: float = 0.90      # self-persistent cells (0 = off)
+    lane: str = "full"              # hour-so-far lane: full (host ring) | binned (1-min bins, GPU only) | off
+    lane_frac: float = 0.95
+    store: str = "float16"          # amplitude storage: float16 | float32
+    # snapshots in the stream's first block (0 = a full block).  A replay that starts one hour before the hour of
+    # interest sets it to that previous hour's snapshot count modulo `block`, so that the blocks fall where an
+    # emulation aligned to the hour of interest puts them (camB2: the first block of the past hour is short)
+    first_block: int = 0
+    flagger_mem_gb: float = 1.0     # window strategy work memory
+    # memory knobs only (the masks do not depend on them): rows per device gather of the window / lane steps and
+    # the lane strategy's work; 1024 / 1.0 keep the lane step at 1.8 GB (3.6 GB with 2048 / 2.0, docs section 7)
+    row_batch: int = 1024
+    lane_mem_gb: float = 1.0        # lane strategy work memory
+    kernels_module: str = ""        # "" = ttcalx_imager.aoflag_gpu of the imager environment; or a module file
+    kernels_pin: str = ""           # prefix of the kernels' source_sha256 or clean TTCalX commit ("" = any)
+    # -- input (gsi camera --source / --manifest / --cadence override these)
+    source: str = "replay"          # replay (tars or a manifest) | stream (direct recorder feed; not implemented)
+    manifest: str = ""              # replay: file with one input per line ("" = the inputs of date / lst_hours)
+    cadence: str = "realtime"       # replay pacing: realtime | asap | a speed factor (e.g. "4": 4x real time)
+    # -- products
+    interval_products: bool = True  # 10-min I + V images as soon as each 10 min of an LST hour is final
+    hour_products: bool = True      # the 1-h images (hour_imaging.products without the 10-min ones) per hour
+    products_gpu: int = -1          # GPU of the products engine (-1 = the stream's GPU)
+    # both engines on one GPU (products_gpu -1 or the stream's): refused unless allowed (a 16 GB A4000 cannot hold
+    # the stream engine's pool, the zest daemon and the products engine's pool)
+    allow_shared_gpu: bool = False
+    products_device_cache: bool = False   # the products engine's device chunk cache (TTCALX_CACHE_DEVICE)
+    engine_pool_gb: float = 13.0    # the stream engine's CuPy pool limit (flagger state + snapshot imaging)
+    products_pool_gb: float = 10.0  # the products engine's CuPy pool limit
+    # -- GPU budget, checked by the stream engine at the first snapshot (camera/budget.py, docs section 7):
+    # refuse = stop when the flagger + imaging_gpu_gb do not fit engine_pool_gb (warn: log only; off)
+    budget_check: str = "refuse"
+    imaging_gpu_gb: float = 0.0     # snapshot imaging's GPU peak; 0 = from the band's image size (budget.py)
+    zest_gpu_gb: float = 2.5        # the zest daemon's typical GPU use (measured ~2.3 GB beside the stream engine)
+    # -- causal QA (snapshots, movie, 10-min intervals made before the hour ends) and movie
+    qa_window: int = 360            # pilot V QA: trailing snapshots of the reference (the current one included)
+    qa_min_history: int = 30        # fewer pilot V values in the reference: no QA rejection
+    movie_scale: str = "trailing"   # trailing: k x median frame rms of the last movie_window frames; frame: hour mode
+    movie_window: int = 60
+    # -- two-stage: the whole-hour GPU AOFlagger at each hour end and archive-identical 10-min / 1-h products
+    two_stage: bool = False
+    # their pilot V QA: exact = hour mode's statistic of every snapshot with the whole-hour flags (from its record,
+    # ~1-3 GPU-min per band-hour on the products engine), as hour mode's pass 2; camera = the camera snapshots'
+    # (camera flags), the camera products' hour-relative decision (no extra GPU time)
+    two_stage_qa: str = "exact"
+    # -- record store (node-local GSIV file per band-hour)
+    store_dir: str = ""             # "" = the first v3.spill_dirs entry
+    keep_store: bool = False        # keep the band-hour's record file after its products
+
+    def __post_init__(self) -> None:
+        def int_at_least(name: str, lo: int) -> None:
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, int) or v < lo:
+                raise ConfigError(f"camera.{name} must be an integer >= {lo}, not {v!r}")
+
+        def frac(name: str) -> None:
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0.0 <= float(v) <= 1.0:
+                raise ConfigError(f"camera.{name} must be a number in [0, 1], not {v!r}")
+
+        for name in ("block", "window", "history", "qa_window", "qa_min_history", "movie_window", "row_batch"):
+            int_at_least(name, 1)
+        for name in ("lookahead", "past_bins", "first_block"):
+            int_at_least(name, 0)
+        if self.first_block >= self.block:
+            raise ConfigError(f"camera.first_block must be smaller than camera.block ({self.block}), "
+                              f"not {self.first_block}")
+        int_at_least("products_gpu", -1)
+        frac("persist_frac")
+        frac("lane_frac")
+        if self.window < self.block + self.lookahead:
+            raise ConfigError(f"camera.window ({self.window}) must cover camera.block + camera.lookahead "
+                              f"({self.block} + {self.lookahead})")
+        for name, allowed in (("lane", CAMERA_LANES), ("store", CAMERA_STORES), ("source", CAMERA_SOURCES),
+                              ("movie_scale", CAMERA_MOVIE_SCALES), ("budget_check", CAMERA_BUDGET_CHECKS),
+                              ("two_stage_qa", CAMERA_TWO_STAGE_QA)):
+            if getattr(self, name) not in allowed:
+                raise ConfigError(f"camera.{name} must be one of {allowed}, not {getattr(self, name)!r}")
+        for name in ("flagger_mem_gb", "lane_mem_gb", "engine_pool_gb", "products_pool_gb"):
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not v > 0:
+                raise ConfigError(f"camera.{name} must be > 0, not {v!r}")
+        for name in ("imaging_gpu_gb", "zest_gpu_gb"):
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not v >= 0:
+                raise ConfigError(f"camera.{name} must be >= 0, not {v!r}")
+        if self.lane == "full" and self.history + self.lookahead + 2 * self.block > CAMERA_LANE_CAPACITY:
+            raise ConfigError(f"camera: the full lane's host ring holds {CAMERA_LANE_CAPACITY} snapshots, history + "
+                              f"lookahead + 2 blocks need {self.history + self.lookahead + 2 * self.block}")
+        if self.qa_min_history > self.qa_window:
+            raise ConfigError("camera.qa_min_history must not exceed camera.qa_window")
+        object.__setattr__(self, "cadence", str(self.cadence))
+        cadence_speed(self.cadence)                        # raises ConfigError
+        if not _pin_ok(str(self.kernels_pin or "")):
+            raise ConfigError(f"camera.kernels_pin must be empty or >= 7 hex digits, not {self.kernels_pin!r}")
+        for name in ("interval_products", "hour_products", "products_device_cache", "two_stage", "keep_store",
+                     "allow_shared_gpu"):
+            if not isinstance(getattr(self, name), bool):
+                raise ConfigError(f"camera.{name} must be true or false, not {getattr(self, name)!r}")
+        if self.store_dir and Path(self.store_dir).parts[:2] == ("/", "lustre"):
+            raise ConfigError("camera.store_dir must be node-local (the band-hour record file is rewritten often)")
+
+    def flagger_config(self) -> Dict[str, object]:
+        """The keyword arguments of ttcalx_imager.camera_flag.CameraFlagConfig."""
+        return dict(block=self.block, window=self.window, lookahead=self.lookahead, past_bins=self.past_bins,
+                    history=self.history, persist_frac=float(self.persist_frac), lane=self.lane,
+                    lane_frac=float(self.lane_frac), store=self.store, row_batch=int(self.row_batch),
+                    window_mem_gb=float(self.flagger_mem_gb), lane_mem_gb=float(self.lane_mem_gb))
+
+
+def cadence_speed(cadence: str) -> Optional[float]:
+    """Replay pacing: None = as fast as possible, else the speed factor (1 = real time)."""
+    c = str(cadence).strip().lower()
+    if c == "asap":
+        return None
+    if c == "realtime":
+        return 1.0
+    try:
+        v = float(c)
+    except ValueError:
+        raise ConfigError(f"camera.cadence must be realtime, asap or a speed factor > 0, not {cadence!r}") from None
+    if not v > 0 or v != v or v == float("inf"):
+        raise ConfigError(f"camera.cadence speed factor must be > 0 and finite, not {cadence!r}")
+    return v
+
+
 def v3_params(pipeline) -> V3Params:
     """pipeline.v3, or the v2 defaults for a pipeline object without it (tests, old pickles)."""
     v = getattr(pipeline, "v3", None)
@@ -797,6 +956,10 @@ class PipelineConfig:
     # the same image gives the same compressed pixels).  Default off (as v5)
     fpack_deterministic: bool = False
     v3: V3Params = field(default_factory=V3Params)
+    # hour: the band-hour pipeline (every snapshot of the hour peeled, the whole hour AOFlagger, then imaged);
+    # camera: one streaming worker per band (gsi camera, docs/v6_camera.md, settings in `camera`)
+    mode: str = "hour"
+    camera: CameraParams = field(default_factory=CameraParams)
 
     def __post_init__(self) -> None:
         if self.chanbin < 1:
@@ -852,6 +1015,10 @@ class PipelineConfig:
                 f"(hour_imaging.timeout_seconds {self.hour_imaging.timeout_seconds}) and v3.budget_margin_s")
         if self.v3.snapshot_io == "shm" and self.v3.archive != "none" and self.layout != "lst":
             raise ConfigError("v3.snapshot_io=shm with v3.archive needs layout=lst (one record file per batch)")
+        if self.mode not in PIPELINE_MODES:
+            raise ConfigError(f"mode must be one of {PIPELINE_MODES}, not {self.mode!r}")
+        if self.mode == "camera":
+            _check_camera(self)
 
     @property
     def run_key(self) -> str:
@@ -865,6 +1032,31 @@ class PipelineConfig:
 
     def peel_for_band(self, band: int) -> PeelParams:
         return self.peel_overrides.get(band, self.peel)
+
+
+def _check_camera(p: "PipelineConfig") -> None:
+    """mode: camera runs on the gsi v3 in-memory path (shared-memory slots, the engine, hour records)."""
+    v3 = p.v3
+    need = []
+    if p.layout != "lst":
+        need.append("layout: lst")
+    if p.snapshot_phase_centre != "lst":
+        need.append("snapshot_phase_centre: lst")
+    if p.imaging.imager != "ttcalx":
+        need.append("imaging.imager: ttcalx")
+    if v3.peel_io != "shm" or v3.snapshot_io != "shm":
+        need.append("v3.peel_io: shm and v3.snapshot_io: shm")
+    if v3.hour_source != "memory":
+        need.append("v3.hour_source: memory")
+    if v3.aoflag != "off":
+        need.append("v3.aoflag: off (the camera flagger replaces the whole-hour AOFlagger; camera.two_stage adds "
+                    "it back at each hour end)")
+    if v3.archive != "none":
+        need.append("v3.archive: none (camera mode keeps its own record store)")
+    if need:
+        raise ConfigError("mode: camera needs " + "; ".join(need))
+    if not (p.camera.store_dir or [d for d in v3.spill_dirs if d]):
+        raise ConfigError("mode: camera needs camera.store_dir or a v3.spill_dirs entry (node-local record store)")
 
 
 def _badants(v):
@@ -928,7 +1120,22 @@ def load_pipeline(path: Union[str, Path]) -> PipelineConfig:
         dispatch_band_order=_band_order(d.get("dispatch_band_order"), d["bands"]),
         fpack_deterministic=_bool_key(d.get("fpack_deterministic", False), "fpack_deterministic"),
         v3=V3Params(**(d.get("v3") or {})),
+        mode=str(d.get("mode", "hour")),
+        camera=_camera_params(d.get("camera")),
     )
+
+
+def _camera_params(d) -> CameraParams:
+    """pipeline.yaml camera: (a mapping; unknown keys are an error, as in every other block)."""
+    if d is None:
+        return CameraParams()
+    if not isinstance(d, dict):
+        raise ConfigError(f"camera must be a mapping, not {d!r}")
+    known = set(CameraParams.__dataclass_fields__)
+    unknown = sorted(set(d) - known)
+    if unknown:
+        raise ConfigError(f"unknown camera key(s) {unknown}; known: {sorted(known)}")
+    return CameraParams(**d)
 
 
 def _bool_key(value, name: str) -> bool:
