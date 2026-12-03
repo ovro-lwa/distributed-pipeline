@@ -1,8 +1,10 @@
 """The MNC anthealth bad-antenna lookup: its interpreter (env.badants_python), its environment (a writable HOME),
-the warnings when it fails, where the batch's list came from (no MNC access: the
+the warnings when it fails, where the batch's list came from, and the nightly gate etcd_ok.sh (no MNC access: the
 interpreter is a stand-in)."""
 import logging
 import os
+import shutil
+import stat
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +18,8 @@ from gpu_subband_imaging.stages import flag
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "config"
+ETCD_OK = ROOT / "deploy" / "nightly" / "etcd_ok.sh"
+DEPLOYMENT_PYTHON = "/opt/devel/pipeline/envs/deployment/bin/python"
 
 
 @pytest.fixture(autouse=True)
@@ -54,6 +58,12 @@ def test_badants_python_is_read_from_pipeline_yaml(tmp_path):
     assert env.badants_python == "/envs/deployment/bin/python"
     assert env.badants_lookup_python == "/envs/deployment/bin/python"
     assert env.dev_env == d["env"]["dev_env"]                       # AOFlagger's bindings and fpack: unchanged
+
+
+def test_v5_template_uses_the_deployment_python():
+    d = yaml.safe_load((ROOT / "deploy" / "config-lst-v5-template" / "pipeline.yaml").read_text())
+    assert d["env"]["badants_python"] == DEPLOYMENT_PYTHON
+    assert d["env"]["dev_env"] == "/opt/devel/pipeline/envs/development"
 
 
 # -- the lookup subprocess ---------------------------------------------------------------------------------------
@@ -190,3 +200,31 @@ def test_configured_list_is_not_looked_up(monkeypatch):
     w = _batch(badants="3,7,11")
     worker_mod.Worker.resolve_badants(w, "20261203_061000_55MHz")
     assert w._badants == "3,7,11" and w._badants_info == {"source": "config cal.badants", "n": 3}
+
+
+# -- the nightly gate --------------------------------------------------------------------------------------------
+def _fake_python(path: Path, log: Path, rc: int) -> Path:
+    path.write_text(f'#!/bin/bash\necho "$0 HOME=$HOME XDG_CACHE_HOME=$XDG_CACHE_HOME" >> {log}\nexit {rc}\n')
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+@pytest.mark.skipif(shutil.which("timeout") is None, reason="needs coreutils timeout")
+def test_etcd_ok_uses_the_variable_or_the_argument(tmp_path):
+    log = tmp_path / "calls.log"
+    good = _fake_python(tmp_path / "good_python", log, 0)
+    bad = _fake_python(tmp_path / "bad_python", log, 1)
+    env = dict(os.environ, GSI_BADANTS_PYTHON=str(good), GSI_BADANTS_HOME=str(tmp_path / "h"))
+    assert subprocess.run(["bash", str(ETCD_OK)], env=env).returncode == 0
+    assert subprocess.run(["bash", str(ETCD_OK), str(bad)], env=env).returncode == 1      # the argument wins
+    env["GSI_BADANTS_PYTHON"] = str(bad)
+    assert subprocess.run(["bash", str(ETCD_OK)], env=env).returncode == 1
+    lines = log.read_text().splitlines()
+    assert [ln.split()[0] for ln in lines] == [str(good), str(bad), str(bad)]
+    assert all(f"HOME={tmp_path / 'h'} XDG_CACHE_HOME={tmp_path / 'h'}/.cache" in ln for ln in lines)
+
+
+def test_etcd_ok_defaults_to_the_deployment_python():
+    text = ETCD_OK.read_text()
+    assert f"PY=${{1:-${{GSI_BADANTS_PYTHON:-{DEPLOYMENT_PYTHON}}}}}" in text
+    assert "envs/development" not in text.replace("development env", "")
