@@ -48,6 +48,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--aoflag-gpu-timeout", type=float, default=600.0,
                     help="seconds a subband waits for a GPU flagging server (starting servers included) before "
                          "it runs on the CPU")
+    ap.add_argument("--aoflag-start-timeout", type=float, default=None,
+                    help="seconds a subband waits for GPU flagging servers that are still warming up before it "
+                         "runs on the CPU (default 300, or OVRO_FASTCAL_AOFLAG_START_TIMEOUT)")
     ap.add_argument("--prepare", dest="prepare_mode", default="direct", choices=["direct", "ms"],
                     help="preparation: 'direct' reads the input MSs straight into the subband arrays and applies "
                          "chgcentre's rotation there (no concatenated subband MS; default); 'ms' builds each subband "
@@ -192,7 +195,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                             aoflagger_python=a.aoflagger_python or None, keep_scratch=a.keep_scratch,
                             aoflagger_engine=a.aoflagger_engine, aoflag_gpus=a.aoflag_gpus,
                             aoflag_gpu_path=a.aoflag_gpu_path, aoflag_gpu_pin=a.aoflag_gpu_pin,
-                            aoflag_gpu_timeout=a.aoflag_gpu_timeout,
+                            aoflag_gpu_timeout=a.aoflag_gpu_timeout, aoflag_start_timeout=a.aoflag_start_timeout,
                             prepare_mode=a.prepare_mode,
                             uvw_engine=a.uvw_engine, read_threads=a.read_threads, rotate_threads=a.rotate_threads,
                             skip_delay=a.skip_delay_calibration, skip_imaging=a.skip_imaging, skip_qa=a.skip_qa,

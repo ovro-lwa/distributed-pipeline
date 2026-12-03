@@ -195,3 +195,79 @@ def test_refused_kernels_stop_the_server_with_a_record(tmp_path, clean_modules, 
     rec = json.loads((q / "server_0.json").read_text())
     assert "aoflag-gpu-pin" in rec["error"]
     assert not (q / f"server_0{gpu_aoflag.STARTING}").exists()           # requests stop waiting at once
+
+
+def _zombie():
+    """A child process that died (SIGKILL) without being reaped: kill(pid, 0) still succeeds."""
+    import signal
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    os.kill(p.pid, signal.SIGKILL)
+    for _ in range(200):                                 # until the kernel has made it a zombie
+        try:
+            with open(f"/proc/{p.pid}/stat") as f:
+                if f.read().rsplit(")", 1)[1].split()[0] == "Z":
+                    break
+        except OSError:
+            break
+        time.sleep(0.01)
+    return p
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc"), reason="needs /proc")
+def test_server_killed_during_warm_up_is_not_waited_for(tmp_path):
+    q = str(tmp_path)
+    p = _zombie()
+    try:
+        os.kill(p.pid, 0)                                # the zombie still answers
+        gpu_aoflag.write_starting_marker(q, "0", p.pid)
+        st = gpu_aoflag.server_status(q)
+        assert st["starting"] == 0 and "exited during warm-up" in st["notes"][0]
+        t0 = time.time()
+        with pytest.raises(gpu_aoflag.GpuFlagUnavailable, match="exited during warm-up"):
+            gpu_aoflag.flag_on_gpu(q, "18MHz", "/data", "s.lua", timeout=60)
+        assert time.time() - t0 < 1.0                    # falls back at once, not after the start timeout
+    finally:
+        p.wait()
+
+
+def test_start_timeout_caps_the_wait(tmp_path):
+    q = str(tmp_path)
+    path = gpu_aoflag.write_starting_marker(q, "1", os.getpid())
+    old = time.time() - 50
+    os.utime(path, (old, old))
+    assert gpu_aoflag.servers_starting(q, start_timeout=100) == 1
+    st = gpu_aoflag.server_status(q, start_timeout=10)
+    assert st["starting"] == 0 and "start timeout 10 s" in st["notes"][0]
+    with pytest.raises(gpu_aoflag.GpuFlagUnavailable, match="still warming up"):
+        gpu_aoflag.flag_on_gpu(q, "18MHz", "/data", "s.lua", timeout=60, start_timeout=10)
+
+
+def test_pipeline_servers_killed_during_warm_up(tmp_path):
+    """pipeline.GpuFlaggers with a server that hangs in its warm-up (stand-in kernels) and is then killed
+    (SIGKILL): the parent marks it starting at once, reaps it when it dies and the workers fall back."""
+    import signal
+    from ovro_fastcal import pipeline
+    kernels = tmp_path / "kernels" / "ttcalx_imager"
+    kernels.mkdir(parents=True)
+    (kernels / "__init__.py").write_text("")
+    (kernels / "aoflag_gpu.py").write_text(
+        "import time\n"
+        "def flag_hour(data, flags, rows=None, out=None, full_mask='or'):\n    return flags\n"
+        "def check_strategy(path):\n    time.sleep(120)\n")
+    opts = pipeline.Options(input_dir=str(tmp_path), output_base=str(tmp_path), scratch_dir=str(tmp_path),
+                            gpu_python=sys.executable, gpu_device="0", aoflag_gpu_path=str(tmp_path / "kernels"))
+    fl = pipeline.GpuFlaggers(opts, str(tmp_path), "s.lua")
+    try:
+        assert gpu_aoflag.servers_starting(fl.queue) == 1      # marked right after the start
+        _, _, proc = fl.procs[0]
+        time.sleep(0.5)
+        os.kill(proc.pid, signal.SIGKILL)
+        for _ in range(50):
+            if gpu_aoflag.servers_available(fl.queue) == 0:
+                break
+            time.sleep(0.1)
+        assert gpu_aoflag.servers_available(fl.queue) == 0
+        with pytest.raises(gpu_aoflag.GpuFlagUnavailable):
+            gpu_aoflag.flag_on_gpu(fl.queue, "18MHz", "/data", "s.lua", timeout=60)
+    finally:
+        fl.stop(timeout=5)

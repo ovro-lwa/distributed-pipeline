@@ -15,7 +15,8 @@ or the error.  Each server touches ``server_<device>.alive`` every second; a wor
 gone, or that waits longer than its timeout, raises GpuFlagUnavailable and the caller runs the CPU worker
 (same flags), so a GPU problem costs time, never the run.  Requests made while the servers are still starting
 (``server_<device>.starting``, written by the pipeline with the server's pid and removed once it beats) wait for
-them instead of falling back.
+them instead of falling back, unless the server died during its warm-up (the pipeline reaps it and removes the
+marker; a zombie does not count) or is still starting after the start timeout.
 
 What a request does (``flag_data_dir``), equal to aoflag_worker.flag_subband:
   * every integration holds the same baselines in the same row order (correlator output; checked), so
@@ -49,7 +50,9 @@ import numpy as np
 
 REQ, DONE, ALIVE, CANCEL, STARTING = ".req", ".done", ".alive", ".cancel", ".starting"
 ALIVE_SECONDS = 30.0          # a server whose heartbeat is older is taken as gone
-START_SECONDS = 300.0         # a starting server (CUDA, kernels, warm-up) is waited for at most this long
+# a starting server (CUDA, kernels, warm-up) is waited for at most this long (--aoflag-start-timeout, or the
+# start_timeout argument of flag_on_gpu)
+START_SECONDS = float(os.environ.get("OVRO_FASTCAL_AOFLAG_START_TIMEOUT", "300"))
 log = logging.getLogger(__name__)
 GATHER_THREADS = int(os.environ.get("OVRO_FASTCAL_AOFLAG_GATHER_THREADS", "4"))
 
@@ -80,51 +83,91 @@ def servers_alive(queue_dir: str) -> int:
 
 
 def _pid_alive(pid: int) -> bool:
+    """True if process `pid` exists and is not a zombie: a server that died during its warm-up and that the
+    pipeline has not reaped yet still answers kill(pid, 0), but its /proc/<pid>/stat state is Z (or X)."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
-    return True
+        pass
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            state = f.read().rsplit(")", 1)[1].split()[0]
+        return state not in ("Z", "X")
+    except (OSError, IndexError):
+        return True                                  # no /proc: trust kill(pid, 0)
 
 
-def servers_starting(queue_dir: str) -> int:
-    """Servers still starting: a ``server_<d>.starting`` marker (the server's pid) younger than START_SECONDS
-    whose process runs."""
+def write_starting_marker(queue_dir: str, device: str, pid: int) -> str:
+    """``server_<device>.starting`` naming the server process `pid`, written by the pipeline right after it
+    starts the server (no window before the server has imported in which a worker would fall back)."""
+    path = os.path.join(queue_dir, f"server_{device}{STARTING}")
+    _write_json_atomic(path, int(pid))
+    return path
+
+
+def server_status(queue_dir: str, start_timeout: Optional[float] = None) -> Dict:
+    """{"alive": servers with a fresh heartbeat, "starting": servers still warming up, "notes": why a
+    ``.starting`` marker was not counted}.  A marker counts while its process runs (not a zombie) and is
+    younger than `start_timeout` (default START_SECONDS)."""
+    cap = START_SECONDS if start_timeout is None else float(start_timeout)
     now = time.time()
-    n = 0
+    out: Dict = {"alive": servers_alive(queue_dir), "starting": 0, "notes": []}
     for name in os.listdir(queue_dir):
-        if name.startswith("server_") and name.endswith(STARTING):
-            p = os.path.join(queue_dir, name)
-            try:
-                with open(p) as f:
-                    pid = int(f.read().strip() or 0)
-                if pid > 0 and now - os.path.getmtime(p) < START_SECONDS and _pid_alive(pid):
-                    n += 1
-            except (OSError, ValueError):
-                pass
-    return n
+        if not (name.startswith("server_") and name.endswith(STARTING)):
+            continue
+        path = os.path.join(queue_dir, name)
+        try:
+            with open(path) as f:
+                pid = int(f.read().strip() or 0)
+            age = now - os.path.getmtime(path)
+        except (OSError, ValueError):
+            continue
+        if pid <= 0 or not _pid_alive(pid):
+            out["notes"].append(f"{name[:-len(STARTING)]} (pid {pid}) exited during warm-up")
+        elif age >= cap:
+            out["notes"].append(f"{name[:-len(STARTING)]} still warming up after {age:.0f} s "
+                                f"(start timeout {cap:.0f} s)")
+        else:
+            out["starting"] += 1
+    return out
 
 
-def servers_available(queue_dir: str) -> int:
+def servers_starting(queue_dir: str, start_timeout: Optional[float] = None) -> int:
+    """Servers still starting (server_status): requests made now are taken once they are ready."""
+    return server_status(queue_dir, start_timeout)["starting"]
+
+
+def servers_available(queue_dir: str, start_timeout: Optional[float] = None) -> int:
     """Servers that are alive or still starting (a request to them is answered or waited for)."""
-    return servers_alive(queue_dir) + servers_starting(queue_dir)
+    st = server_status(queue_dir, start_timeout)
+    return st["alive"] + st["starting"]
+
+
+def _unavailable(queue_dir: str, start_timeout: Optional[float], what: str) -> Optional[str]:
+    """None if a server is alive or starting, else the reason (`what` and the notes of server_status)."""
+    st = server_status(queue_dir, start_timeout)
+    if st["alive"] or st["starting"]:
+        return None
+    return f"{what} in {queue_dir}" + (": " + "; ".join(st["notes"]) if st["notes"] else "")
 
 
 # ---------------------------------------------------------------- client (preparation workers)
 
 def flag_on_gpu(queue_dir: str, name: str, data_dir: str, strategy: str, timeout: float = 600.0,
-                poll: float = 0.02) -> Dict:
+                poll: float = 0.02, start_timeout: Optional[float] = None) -> Dict:
     """Have a GPU server flag `data_dir` (flag.npy updated in place); returns its statistics.
 
-    Raises GpuFlagUnavailable when no server is alive or starting (at submission or while waiting), on
+    Raises GpuFlagUnavailable when no server is alive or starting (at submission or while waiting; a server
+    that died during its warm-up, or is still warming up after `start_timeout`, does not count), on
     timeout (`timeout` counts from the submission, waiting for a starting server included), or when the
     server failed.  The server writes flag.npy block by block as results come back, so after a failure or a
     withdrawal flag.npy may be partly written: the caller restores it (restore_flags, a new file, never a
     write into the one a server may still have mapped) before it runs the CPU worker."""
-    if servers_available(queue_dir) == 0:
-        raise GpuFlagUnavailable(f"no GPU flagging server alive or starting in {queue_dir}")
+    reason = _unavailable(queue_dir, start_timeout, "no GPU flagging server alive or starting")
+    if reason:
+        raise GpuFlagUnavailable(reason)
     t0 = time.time()
     req = os.path.join(queue_dir, name + REQ)
     done = os.path.join(queue_dir, name + DONE)
@@ -137,9 +180,10 @@ def flag_on_gpu(queue_dir: str, name: str, data_dir: str, strategy: str, timeout
             raise GpuFlagUnavailable(f"GPU flagging of {name} not done after {timeout:.0f} s")
         if now - last_check > 2.0:
             last_check = now
-            if servers_available(queue_dir) == 0:
+            reason = _unavailable(queue_dir, start_timeout, "GPU flagging servers stopped")
+            if reason:
                 _withdraw(req)
-                raise GpuFlagUnavailable(f"GPU flagging servers in {queue_dir} stopped")
+                raise GpuFlagUnavailable(reason)
         time.sleep(poll)
     with open(done) as f:
         res = json.load(f)

@@ -61,6 +61,7 @@ class Options:
     aoflag_gpu_path: str = site_config.AOFLAG_GPU_PATH   # sys.path entry with ttcalx_imager.aoflag_gpu
     aoflag_gpu_pin: str = site_config.AOFLAG_GPU_PIN     # source-hash / commit prefix of the accepted kernels
     aoflag_gpu_timeout: float = 600.0             # a subband waits this long for a GPU server, then runs on the CPU
+    aoflag_start_timeout: Optional[float] = None  # a starting GPU server is waited for this long (None: module default)
     prepare_mode: str = "direct"                  # "direct": arrays from the input MSs; "ms": build + chgcentre + read
     uvw_engine: str = "chgcentre"                 # direct: new UVW by "chgcentre" -only-uvw (bitwise) or "measures"
     read_threads: int = 1                         # direct: input files read concurrently per subband
@@ -323,7 +324,8 @@ def _flag_arrays(cols: Dict, out_ms: str, data_dir: str, spw_id: int, bad_ants, 
         from . import gpu_aoflag
         try:
             stats = gpu_aoflag.flag_on_gpu(flagger["gpu_queue"], os.path.basename(out_ms)[:-3], data_dir,
-                                           flagger["strategy"], timeout=flagger.get("gpu_timeout", 600.0))
+                                           flagger["strategy"], timeout=flagger.get("gpu_timeout", 600.0),
+                                           start_timeout=flagger.get("gpu_start_timeout"))
         except gpu_aoflag.GpuFlagUnavailable as e:
             gpu_error = str(e)
             log.warning("%s: GPU AOFlagger unavailable (%s); the CPU AOFlagger runs (same flags)",
@@ -775,7 +777,7 @@ def _flagger(opts: Options, cfg, obs: Optional[Dict] = None) -> Dict:
     return {"executable": cfg.AOFLAGGER_EXECUTABLE, "strategy": cfg.AOFLAGGER_STRATEGY_PATH,
             "threads": opts.aoflagger_threads, "python": opts.aoflagger_python,
             "gpu_queue": getattr(opts, "_aoflag_queue", None), "gpu_timeout": opts.aoflag_gpu_timeout,
-            "direct": _direct_options(opts, obs)}
+            "gpu_start_timeout": opts.aoflag_start_timeout, "direct": _direct_options(opts, obs)}
 
 
 def _direct_options(opts: Options, obs: Optional[Dict] = None) -> Optional[Dict]:
@@ -815,12 +817,32 @@ class GpuFlaggers:
             p = subprocess.Popen(
                 [opts.gpu_python, "-m", "ovro_fastcal.gpu_aoflag", "serve", self.queue, d, strategy,
                  opts.aoflag_gpu_path, opts.aoflag_gpu_pin or ""], env=env, stdout=out, stderr=subprocess.STDOUT)
-            with open(os.path.join(self.queue, f"server_{d}{gpu_aoflag.STARTING}"), "w") as f:
-                f.write(str(p.pid))
+            # at once, not after the server's imports: workers ready before then queue instead of falling back
+            gpu_aoflag.write_starting_marker(self.queue, d, p.pid)
             self.procs.append((d, out, p))
         log.info("GPU AOFlagger servers on GPU(s) %s, queue %s, kernels from %s%s", ",".join(self.devices),
                  self.queue, opts.aoflag_gpu_path or "the GPU Python's ttcalx_imager",
                  f", pin {opts.aoflag_gpu_pin}" if opts.aoflag_gpu_pin else "")
+        self._halt = threading.Event()
+        self._reaper = threading.Thread(target=self._reap, name="aoflag-gpu-reaper", daemon=True)
+        self._reaper.start()
+
+    def _reap(self, interval: float = 0.5) -> None:
+        """Reap servers that exit before stop() (no zombie looks alive to the workers), remove their
+        .starting and .alive markers and log it: the workers then fall back to the CPU AOFlagger at once."""
+        from . import gpu_aoflag
+        reported = set()
+        while not self._halt.wait(interval):
+            for d, _out, p in list(self.procs):
+                if d not in reported and p.poll() is not None:
+                    reported.add(d)
+                    for suffix in (gpu_aoflag.STARTING, gpu_aoflag.ALIVE):
+                        try:
+                            os.remove(os.path.join(self.queue, f"server_{d}{suffix}"))
+                        except OSError:
+                            pass
+                    log.warning("GPU AOFlagger server on GPU %s exited early (code %s); see %s",
+                                d, p.returncode, self.logs[d])
 
     def servers(self) -> List[Dict]:
         """Each server's record (server_<d>.json: device, pid, kernels' provenance or the error)."""
@@ -835,6 +857,7 @@ class GpuFlaggers:
 
     def stop(self, timeout: float = 60.0) -> List[Dict]:
         """Stop the servers; their status lines go to the run log; returns servers()."""
+        self._halt.set()
         open(os.path.join(self.queue, "stop"), "w").close()
         for d, out, p in self.procs:
             try:
