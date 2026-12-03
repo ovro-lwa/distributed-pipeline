@@ -57,6 +57,7 @@ class Options:
     aoflagger_threads: int = 2                    # executable: -j; Python bindings: processes per subband
     aoflagger_python: Optional[str] = site_config.AOFLAGGER_PYTHON  # None: aoflagger executable
     aoflagger_engine: str = "cpu"                 # "gpu": GPU flagging servers (gpu_aoflag), CPU fallback
+    aoflagger_engine_reason: str = ""             # why this engine (resolve_aoflagger_engine; logged, recorded)
     aoflag_gpus: Optional[str] = None             # GPU ids of the flagging servers (default: gpu_device)
     aoflag_gpu_path: str = site_config.AOFLAG_GPU_PATH   # sys.path entry with ttcalx_imager.aoflag_gpu
     aoflag_gpu_pin: str = site_config.AOFLAG_GPU_PIN     # source-hash / commit prefix of the accepted kernels
@@ -793,6 +794,60 @@ def _direct_options(opts: Options, obs: Optional[Dict] = None) -> Optional[Dict]
     return out
 
 
+def resolve_aoflagger_engine(requested: str, gpu_python: Optional[str], aoflag_gpu_path: str,
+                             aoflagger_python: Optional[str]) -> Tuple[str, str]:
+    """The AOFlagger engine of a run ("gpu" or "cpu") and the reason, from --aoflagger-engine.
+
+    auto (the command line's default): the GPU when a GPU environment is given, i.e. a GPU Python
+    (--gpu-python) and the GPU AOFlagger kernels (--aoflag-gpu-path or OVRO_FASTCAL_AOFLAG_GPU_PATH); the
+    CPU otherwise.  The GPU engine works on the arrays that the AOFlagger Python bindings would flag, so
+    with the aoflagger executable (--aoflagger-python '') the engine is the CPU whatever was asked.  The GPU
+    engine falls back to the CPU per subband (same flags) when its servers are not available."""
+    if not aoflagger_python:
+        return "cpu", "aoflagger executable on each subband MS (--aoflagger-python '')"
+    if requested in ("cpu", "gpu"):
+        return requested, f"--aoflagger-engine {requested}"
+    if requested != "auto":
+        raise ValueError(f"unknown AOFlagger engine {requested!r}")
+    missing = [name for name, v in (("--gpu-python", gpu_python), ("--aoflag-gpu-path", aoflag_gpu_path)) if not v]
+    if missing:
+        return "cpu", f"auto: no GPU environment ({', '.join(missing)} not given)"
+    return "gpu", "auto: GPU environment given (--gpu-python, --aoflag-gpu-path)"
+
+
+def run_configuration(opts: Options) -> Dict:
+    """The choices that change how a run works (not its products): AOFlagger engine and its kernels, the
+    preparation path and the full-sky w bins.  Logged to run.log and kept in the run record."""
+    from . import imaging
+    direct = _direct_options(opts)
+    out: Dict = {"aoflagger_engine": opts.aoflagger_engine,
+                 "aoflagger_engine_reason": opts.aoflagger_engine_reason or "Options.aoflagger_engine"}
+    if opts.aoflagger_engine == "gpu":
+        out.update(aoflag_gpu_path=opts.aoflag_gpu_path or "the GPU Python's ttcalx_imager",
+                   aoflag_gpu_pin=opts.aoflag_gpu_pin or None,
+                   aoflag_gpus=str(opts.aoflag_gpus or opts.gpu_device))
+    out["prepare"] = "direct" if direct else "ms"
+    if direct:
+        out.update(uvw_engine=opts.uvw_engine, read_threads=opts.read_threads, rotate_threads=opts.rotate_threads)
+    elif opts.prepare_mode == "direct":
+        out["prepare_reason"] = "the aoflagger executable works on subband MSs (--aoflagger-python '')"
+    out["fullsky_w_bins"] = int(opts.imaging_overrides.get("fullsky_w_bins", imaging.ImagingConfig.fullsky_w_bins))
+    return out
+
+
+def _log_configuration(conf: Dict) -> None:
+    eng = f"AOFlagger engine {conf['aoflagger_engine']} ({conf['aoflagger_engine_reason']})"
+    if conf["aoflagger_engine"] == "gpu":
+        eng += (f", GPU(s) {conf['aoflag_gpus']}, kernels from {conf['aoflag_gpu_path']}, "
+                f"kernel pin {conf['aoflag_gpu_pin'] or 'none'}")
+    prep = f"preparation {conf['prepare']}"
+    if conf["prepare"] == "direct":
+        prep += f" (UVW engine {conf['uvw_engine']})"
+    elif conf.get("prepare_reason"):
+        prep += f" ({conf['prepare_reason']})"
+    log.info("Configuration: %s; %s; full-sky w bins %d", eng, prep, conf["fullsky_w_bins"])
+
+
 class GpuFlaggers:
     """The GPU flagging servers of --aoflagger-engine gpu (gpu_aoflag.serve), one per GPU, for the duration of
     the preparation.  They start before the first subband is ready (CUDA, kernels and work buffers are then
@@ -1012,6 +1067,8 @@ def run(opts: Options) -> Dict:
     ctx = utils.initialize_context(opts.input_dir, opts.output_base, str(production.VENDOR_DIR))
     _share_production_log_handlers()
     log.info("ovro_fastcal commit %s", commit)
+    conf = run_configuration(opts)
+    _log_configuration(conf)
     casarc = opts.imaging_overrides.get("extra_env", {}).get("CASARCFILES")
     if casarc:
         log.info("Imager casarc %s: %s", casarc, open(casarc).read().strip() if os.path.isfile(casarc) else "missing")
@@ -1167,7 +1224,7 @@ def run(opts: Options) -> Dict:
             fv_pool.shutdown()
             tim["3e_flagversions_wait"] = time.time() - tw
         record = {"commit": commit, "input_dir": opts.input_dir, "working_dir": ctx.get("working_dir"),
-                  "imager_casarc": casarc,
+                  "imager_casarc": casarc, "configuration": conf,
                   "timings": tim, "bad_antennas": bad, "bad_antennas_source": ctx.get("bad_antennas_source"),
                   "model_sources": ctx.get("model_sources"), "aoflagger": aoflag_rec,
                   "subbands": {os.path.basename(s["ms"]): s["timings"] for s in subbands},

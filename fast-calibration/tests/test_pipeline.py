@@ -91,3 +91,34 @@ def test_records_before_the_log_file_reach_it(tmp_path):
         prod.removeHandler(console)
         fh.close()
     assert "ERROR: anthealth.get_badants failed" in (tmp_path / "pipeline.log").read_text()
+
+
+def test_aoflagger_engine_auto_needs_a_gpu_environment():
+    from ovro_fastcal.pipeline import resolve_aoflagger_engine as resolve
+    assert resolve("auto", "/gpu/python", "/ttcalx/src", "/aoflagger/python")[0] == "gpu"
+    engine, why = resolve("auto", None, "/ttcalx/src", "/aoflagger/python")
+    assert engine == "cpu" and "--gpu-python" in why
+    engine, why = resolve("auto", "/gpu/python", "", "/aoflagger/python")
+    assert engine == "cpu" and "--aoflag-gpu-path" in why
+    assert resolve("gpu", None, "", "/aoflagger/python") == ("gpu", "--aoflagger-engine gpu")
+    assert resolve("cpu", "/gpu/python", "/ttcalx/src", "/aoflagger/python")[0] == "cpu"
+    engine, why = resolve("gpu", "/gpu/python", "/ttcalx/src", None)     # the executable flags MSs
+    assert engine == "cpu" and "executable" in why
+
+
+def test_cli_defaults_and_run_configuration():
+    from ovro_fastcal import cli, pipeline
+    a = cli.parse_args(["in", "--output-dir", "out"])
+    assert (a.aoflagger_engine, a.prepare_mode, a.fullsky_w_bins) == ("auto", "direct", None)
+    opts = pipeline.Options(input_dir="in", output_base="out", scratch_dir="s", aoflagger_python="/aoflagger/python",
+                            aoflagger_engine="gpu", aoflagger_engine_reason="auto: GPU environment given",
+                            aoflag_gpu_path="/ttcalx/src", aoflag_gpu_pin="9a22c14", gpu_device="0,1")
+    conf = pipeline.run_configuration(opts)
+    assert conf["aoflagger_engine"] == "gpu" and conf["aoflag_gpu_pin"] == "9a22c14"
+    assert conf["aoflag_gpus"] == "0,1" and conf["prepare"] == "direct" and conf["uvw_engine"] == "chgcentre"
+    assert conf["fullsky_w_bins"] == 6                                   # ImagingConfig default
+    opts = pipeline.Options(input_dir="in", output_base="out", scratch_dir="s", aoflagger_python=None,
+                            imaging_overrides={"fullsky_w_bins": 1})
+    conf = pipeline.run_configuration(opts)
+    assert conf["aoflagger_engine"] == "cpu" and "aoflag_gpu_pin" not in conf
+    assert conf["prepare"] == "ms" and "executable" in conf["prepare_reason"] and conf["fullsky_w_bins"] == 1

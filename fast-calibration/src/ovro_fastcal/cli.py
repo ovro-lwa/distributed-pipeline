@@ -35,9 +35,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--aoflagger-python", default=site_config.AOFLAGGER_PYTHON,
                     help="Python with AOFlagger's bindings (>= 3.2.1) for the strategy run; '' runs the "
                          "aoflagger executable on each subband MS instead (same flags, slower)")
-    ap.add_argument("--aoflagger-engine", default="cpu", choices=["cpu", "gpu"],
+    ap.add_argument("--aoflagger-engine", default="auto", choices=["auto", "cpu", "gpu"],
                     help="gpu: run the strategy on the GPU (bit-exact port of AOFlagger 3.2.1, one flagging server "
-                         "per --aoflag-gpus device during the preparation; CPU bindings as fallback)")
+                         "per --aoflag-gpus device during the preparation; CPU bindings as fallback); auto "
+                         "(default): gpu when a GPU environment is given (--gpu-python and --aoflag-gpu-path), "
+                         "cpu otherwise")
     ap.add_argument("--aoflag-gpus", default=None, help="GPU ids of the GPU flagging servers (default: --gpu-device)")
     ap.add_argument("--aoflag-gpu-path", default=site_config.AOFLAG_GPU_PATH,
                     help="directory with the ttcalx_imager package that has aoflag_gpu (TTCalX python/ttcalx_imager/src; "
@@ -195,12 +197,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         run_opts["badants_pythons"] = tuple(p for p in a.badants_python.split(",") if p.strip())
     if a.gpu_python:
         run_opts["gpu_python"] = a.gpu_python
+    engine, engine_reason = pipeline.resolve_aoflagger_engine(a.aoflagger_engine, a.gpu_python, a.aoflag_gpu_path,
+                                                              a.aoflagger_python or None)
     opts = pipeline.Options(input_dir=os.path.abspath(a.data_folder), output_base=os.path.abspath(a.output_dir),
                             scratch_dir=a.scratch_dir, nproc=a.nproc, bad_antennas=bad,
                             skip_mnc_flagging=a.skip_mnc_flagging, single_source=a.single_source,
                             aoflagger_threads=a.aoflagger_threads,
                             aoflagger_python=a.aoflagger_python or None, keep_scratch=a.keep_scratch,
-                            aoflagger_engine=a.aoflagger_engine, aoflag_gpus=a.aoflag_gpus,
+                            aoflagger_engine=engine, aoflagger_engine_reason=engine_reason, aoflag_gpus=a.aoflag_gpus,
                             aoflag_gpu_path=a.aoflag_gpu_path, aoflag_gpu_pin=a.aoflag_gpu_pin,
                             aoflag_gpu_timeout=a.aoflag_gpu_timeout, aoflag_start_timeout=a.aoflag_start_timeout,
                             prepare_mode=a.prepare_mode,
