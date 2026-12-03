@@ -228,3 +228,9 @@ def test_etcd_ok_defaults_to_the_deployment_python():
     text = ETCD_OK.read_text()
     assert f"PY=${{1:-${{GSI_BADANTS_PYTHON:-{DEPLOYMENT_PYTHON}}}}}" in text
     assert "envs/development" not in text.replace("development env", "")
+
+
+def test_v5_1_template_uses_the_deployment_python():
+    d = yaml.safe_load((ROOT / "deploy" / "config-lst-v5.1-template" / "pipeline.yaml").read_text())
+    assert d["env"]["badants_python"] == DEPLOYMENT_PYTHON
+    assert d["env"]["dev_env"] == "/opt/devel/pipeline/envs/development"
