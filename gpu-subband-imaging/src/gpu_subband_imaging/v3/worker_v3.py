@@ -881,17 +881,7 @@ class V3Batch:
         w._xy = w._stage_cal(self.pl.cal.xy)
         log.info("timing %sMHz batch%d phase=stage_cal elapsed=%.2f s", self.band, self.batch, time.perf_counter() - t0)
         if getattr(self.pl, "do_badants", True):
-            from ..stages import flag
-            from ..worker import _mjd
-            t0 = time.perf_counter()
-            first = _stamp((todo or self.tars)[0])
-            fixed = self.pl.cal.badants_for(self.band, w.group(first))   # backlog re-runs: the original list
-            w._badants = (fixed if fixed is not None
-                          else flag.badants(_mjd(first), f"{self.pl.env.dev_env}/bin/python"))
-            log.info("timing %sMHz batch%d phase=badants(batch) n=%s elapsed=%.2f s", self.band, self.batch,
-                     len(w._badants.split(",")) if w._badants else 0, time.perf_counter() - t0)
-            if fixed is not None:
-                log.info("bad antennas %sMHz batch%d (config): %s", self.band, self.batch, w._badants)
+            w.resolve_badants(_stamp((todo or self.tars)[0]))
 
     def _run_main(self, tars, todo, have_fits, batch_start) -> None:
         from . import memory, slots
@@ -1868,6 +1858,8 @@ class V3Batch:
             v3b["store_file_bytes"] = self.store_path.stat().st_size
         if self.v3.aoflag != "off":
             v3b["aoflag"] = dict(mode=self.v3.aoflag, after="peeling", stats=self.aoflag_stats)
+        if getattr(w, "_badants_info", None) is not None:
+            v3b["bad_antennas"] = w._badants_info
         hour_lst.write_provenance(self.cfg, self.band, group, w.gpu, rec, v3b)
         self.hour_rec = rec
         log.info("timing %sMHz lst=%s phase=hour_total elapsed=%.2f s rc=%s n_ms=%d", self.band, group,

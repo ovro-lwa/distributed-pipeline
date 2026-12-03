@@ -29,6 +29,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 from gpu_subband_imaging import lst  # noqa: E402
+from gpu_subband_imaging.config import resolve_badants_python  # noqa: E402
 
 DEFAULT_CAL_ROOT = "/lustre/pipeline/calibration/results"
 
@@ -165,15 +166,16 @@ def wideband(run_dir: Path, log_path: Path) -> None:
     print(f"wideband summary {run_dir} rc={rc}", flush=True)
 
 
-def pin_badants(date: str, dev_python: str, deadline: datetime) -> Optional[dict]:
+def pin_badants(date: str, python: str, deadline: datetime) -> Optional[dict]:
     """One bad-antenna list for the whole night: the anthealth record of `date` itself (keyed ~08:00 UTC of
     the date, written hours later), so every hour of the night uses the same antennas and a rerun can repeat
     it.  None while that record does not exist yet (or the lookup fails) and `deadline` has not passed; after
     the deadline the newest record is pinned (own_night False), or, if the lookup still fails, nothing is
-    pinned (pinned False: the batches look the list up themselves, as before pinning) so the night never stalls."""
+    pinned (pinned False: the batches look the list up themselves, as before pinning) so the night never stalls.
+    `python` runs the lookup: the template's env.badants_python, else <env.dev_env>/bin/python."""
     from gpu_subband_imaging.stages import flag
     from astropy.time import Time
-    rec, csv = flag.badants_record(Time(f"{date}T23:59:00").mjd, dev_python)
+    rec, csv = flag.badants_record(Time(f"{date}T23:59:00").mjd, python)
     rec_utc = Time(rec, format="mjd").isot[:19] if rec is not None else None
     own = rec_utc is not None and rec_utc[:10] == date
     if not own and utcnow() < deadline:
@@ -325,9 +327,9 @@ def main(argv=None) -> int:
         if not a.no_pin_badants:
             badants = state.get("badants")           # one list for the whole night, kept across restarts
             if badants is None:
-                dev_python = f"{tpl['env']['dev_env']}/bin/python"
+                python = resolve_badants_python(tpl["env"]["dev_env"], tpl["env"].get("badants_python"))
                 dl = datetime.strptime(a.date, "%Y-%m-%d") + timedelta(hours=a.badants_deadline_utc)
-                badants = pin_badants(a.date, dev_python, dl)
+                badants = pin_badants(a.date, python, dl)
                 if badants is None:
                     print(f"{now:%H:%M:%S} waiting for the {a.date} bad-antenna record (deadline {dl:%H:%M} UTC)",
                           flush=True)

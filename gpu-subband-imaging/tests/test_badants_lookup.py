@@ -1,0 +1,192 @@
+"""The MNC anthealth bad-antenna lookup: its interpreter (env.badants_python), its environment (a writable HOME),
+the warnings when it fails, where the batch's list came from (no MNC access: the
+interpreter is a stand-in)."""
+import logging
+import os
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+from gpu_subband_imaging import worker as worker_mod
+from gpu_subband_imaging.config import CalTables, Config, RuntimeEnv, load_pipeline, resolve_badants_python
+from gpu_subband_imaging.stages import flag
+
+ROOT = Path(__file__).resolve().parents[1]
+EXAMPLE = ROOT / "examples" / "config"
+
+
+@pytest.fixture(autouse=True)
+def _lookup_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("GSI_BADANTS_HOME", str(tmp_path / "home"))
+
+
+class _Run:
+    """Stand-in for subprocess.run: records each call and answers with the given CompletedProcess fields."""
+
+    def __init__(self, rc=0, stdout="", stderr="", exc=None):
+        self.rc, self.stdout, self.stderr, self.exc, self.calls = rc, stdout, stderr, exc, []
+
+    def __call__(self, cmd, **kw):
+        self.calls.append((cmd, kw))
+        if self.exc is not None:
+            raise self.exc
+        return subprocess.CompletedProcess(cmd, self.rc, self.stdout, self.stderr)
+
+
+# -- config -------------------------------------------------------------------------------------------------------
+def test_default_is_the_dev_env_python():
+    env = RuntimeEnv(conda_env="c", dev_env="/envs/dev", julia_bin="j", ttcalx="t", shared_depot="d")
+    assert env.badants_python == ""
+    assert env.badants_lookup_python == "/envs/dev/bin/python"
+    assert Config.load(EXAMPLE).pipeline.env.badants_python == ""      # the shipped example leaves it unset
+    assert resolve_badants_python("/envs/dev", None) == "/envs/dev/bin/python"
+
+
+def test_badants_python_is_read_from_pipeline_yaml(tmp_path):
+    d = yaml.safe_load((EXAMPLE / "pipeline.yaml").read_text())
+    d["env"]["badants_python"] = "/envs/deployment/bin/python"
+    p = tmp_path / "pipeline.yaml"
+    p.write_text(yaml.safe_dump(d))
+    env = load_pipeline(p).env
+    assert env.badants_python == "/envs/deployment/bin/python"
+    assert env.badants_lookup_python == "/envs/deployment/bin/python"
+    assert env.dev_env == d["env"]["dev_env"]                       # AOFlagger's bindings and fpack: unchanged
+
+
+# -- the lookup subprocess ---------------------------------------------------------------------------------------
+def test_lookup_runs_the_given_python_with_a_writable_home(tmp_path, monkeypatch):
+    run = _Run(stdout="Read antpos from default source\nGSI_BADANTS=61376.33 13,15,22\n")
+    monkeypatch.setattr(subprocess, "run", run)
+    res = flag.lookup_badants(61377.09, "/envs/deployment/bin/python")
+    assert res.ok and res.csv == "13,15,22" and res.n == 3 and res.record_mjd == 61376.33
+    (cmd, kw), = run.calls
+    assert cmd[0] == "/envs/deployment/bin/python" and cmd[1] == "-c" and "time=61377.09" in cmd[2]
+    home = str(tmp_path / "home")
+    assert kw["env"]["HOME"] == home
+    assert kw["env"]["XDG_CACHE_HOME"] == os.path.join(home, ".cache")
+    assert kw["env"]["XDG_CONFIG_HOME"] == os.path.join(home, ".config")
+    assert Path(home, ".cache").is_dir() and Path(home, ".config").is_dir()
+    assert kw["timeout"] == flag.LOOKUP_TIMEOUT_S
+    assert res.as_dict() == {"source": "mnc.anthealth selfcorr", "python": "/envs/deployment/bin/python",
+                             "mjd": 61377.09, "record_mjd": 61376.33, "ok": True, "n": 3}
+
+
+def test_default_home_is_per_user_in_the_temp_dir(monkeypatch, tmp_path):
+    monkeypatch.delenv("GSI_BADANTS_HOME")
+    monkeypatch.setattr(flag.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(flag.getpass, "getuser", lambda: "someone")
+    assert flag.lookup_home() == str(tmp_path / "gsi-badants-someone")
+    assert flag.lookup_env()["HOME"] == str(tmp_path / "gsi-badants-someone")
+
+
+def test_failed_lookup_warns_with_the_output_tail(monkeypatch, caplog):
+    err = "Traceback (most recent call last):\n  ...\netcd3.exceptions.ConnectionFailedError: etcd connection failed\n"
+    run = _Run(rc=1, stdout="Read antpos from default source\n", stderr=err)
+    monkeypatch.setattr(subprocess, "run", run)
+    with caplog.at_level(logging.WARNING, logger="gsi.flag"):
+        res = flag.lookup_badants(61377.09, "/envs/development/bin/python", label="55MHz batch3")
+    assert not res.ok and res.csv == "" and res.n == 0 and res.record_mjd is None
+    assert len(run.calls) == flag.LOOKUP_ATTEMPTS
+    msg = "\n".join(r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+    assert "FAILED for 55MHz batch3" in msg and "NO antennas are flagged" in msg
+    assert "ConnectionFailedError: etcd connection failed" in msg and "exit 1" in msg
+    assert "/envs/development/bin/python" in msg
+    assert res.as_dict()["ok"] is False and "ConnectionFailedError" in res.as_dict()["error"]
+
+
+def test_long_output_is_cut_to_its_tail(monkeypatch, caplog):
+    monkeypatch.setattr(subprocess, "run", _Run(rc=1, stderr="x" * 10000 + "THE END"))
+    with caplog.at_level(logging.WARNING, logger="gsi.flag"):
+        res = flag.lookup_badants(60000.0, "/py")
+    assert res.error.endswith("THE END") and len(res.error) < 2000
+
+
+@pytest.mark.parametrize("exc", [OSError(2, "No such file or directory"),
+                                 subprocess.TimeoutExpired(cmd="py", timeout=120)])
+def test_missing_or_hung_python_is_a_failed_lookup(monkeypatch, caplog, exc):
+    monkeypatch.setattr(subprocess, "run", _Run(exc=exc))
+    with caplog.at_level(logging.WARNING, logger="gsi.flag"):
+        res = flag.lookup_badants(60000.0, "/py")
+    assert not res.ok and res.csv == ""
+    assert any("FAILED" in r.getMessage() for r in caplog.records)
+
+
+def test_empty_answer_and_missing_record_warn(monkeypatch, caplog):
+    monkeypatch.setattr(subprocess, "run", _Run(stdout="GSI_BADANTS=61376.33 \n"))
+    with caplog.at_level(logging.WARNING, logger="gsi.flag"):
+        res = flag.lookup_badants(61377.09, "/py")
+    assert res.ok and res.n == 0 and res.record_mjd == 61376.33        # a record with no bad antennas
+    assert any("answered with NO bad antennas" in r.getMessage() for r in caplog.records)
+    caplog.clear()
+    monkeypatch.setattr(subprocess, "run", _Run(stdout="GSI_BADANTS=None \n"))
+    with caplog.at_level(logging.WARNING, logger="gsi.flag"):
+        res = flag.lookup_badants(61377.09, "/py")
+    assert not res.ok and "no anthealth record" in res.error
+    assert any("FAILED" in r.getMessage() for r in caplog.records)
+
+
+def test_badants_and_badants_record_warn_on_failure(monkeypatch, caplog):
+    monkeypatch.setattr(subprocess, "run", _Run(rc=1, stderr="etcd connection failed"))
+    with caplog.at_level(logging.WARNING, logger="gsi.flag"):
+        assert flag.badants(60000.0, "/py") == ""
+        assert flag.badants_record(60000.0, "/py") == (None, "")
+    fails = [r for r in caplog.records if "FAILED" in r.getMessage()]
+    assert len(fails) == 2 and all("etcd connection failed" in r.getMessage() for r in fails)
+
+
+def test_badants_record_answer(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", _Run(stdout="GSI_BADANTS=61376.33 1,2\n"))
+    assert flag.badants_record(61377.09, "/py") == (61376.33, "1,2")
+
+
+# -- the batch's list --------------------------------------------------------------------------------------------
+def _batch(badants=None, badants_python="", band=55):
+    env = SimpleNamespace(dev_env="/envs/dev", badants_python=badants_python)
+    pl = SimpleNamespace(env=env, cal=CalTables("bp", "xy", "s", "ao", badants=badants))
+    return SimpleNamespace(cfg=SimpleNamespace(pipeline=pl), band=band, batch=4, group=lambda stamp: "05h",
+                           _badants="", _badants_info=None)
+
+
+def test_batch_lookup_uses_badants_python(monkeypatch, caplog):
+    seen = []
+
+    def fake_lookup(mjd, python, **kw):
+        seen.append((mjd, python, kw))
+        return flag.BadantsLookup(mjd, python, "13,15", 61376.33)
+
+    monkeypatch.setattr(flag, "lookup_badants", fake_lookup)
+    w = _batch(badants_python="/envs/deployment/bin/python")
+    with caplog.at_level(logging.INFO, logger="gsi.worker"):
+        worker_mod.Worker.resolve_badants(w, "20261203_061000_55MHz")
+    assert w._badants == "13,15"
+    assert seen[0][1] == "/envs/deployment/bin/python" and seen[0][2]["label"] == "55MHz batch4"
+    assert w._badants_info["python"] == "/envs/deployment/bin/python" and w._badants_info["n"] == 2
+    assert w._badants_info["record_mjd"] == 61376.33
+    assert any("phase=badants(batch) n=2" in r.getMessage() for r in caplog.records)
+    assert any("anthealth record 61376.33" in r.getMessage() and "13,15" in r.getMessage() for r in caplog.records)
+
+
+def test_batch_lookup_defaults_to_the_dev_env(monkeypatch):
+    seen = []
+    monkeypatch.setattr(flag, "lookup_badants",
+                        lambda mjd, python, **kw: seen.append(python) or flag.BadantsLookup(mjd, python, "1", 1.0))
+    worker_mod.Worker.resolve_badants(_batch(), "20261203_061000_55MHz")
+    assert seen == ["/envs/dev/bin/python"]
+
+
+def test_batch_lookup_failure_keeps_the_batch_going(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", _Run(rc=1, stderr="etcd connection failed"))
+    w = _batch()
+    worker_mod.Worker.resolve_badants(w, "20261203_061000_55MHz")
+    assert w._badants == "" and w._badants_info["ok"] is False and w._badants_info["n"] == 0
+    assert "etcd connection failed" in w._badants_info["error"]
+
+
+def test_configured_list_is_not_looked_up(monkeypatch):
+    monkeypatch.setattr(flag, "lookup_badants", lambda *a, **k: pytest.fail("looked up"))
+    w = _batch(badants="3,7,11")
+    worker_mod.Worker.resolve_badants(w, "20261203_061000_55MHz")
+    assert w._badants == "3,7,11" and w._badants_info == {"source": "config cal.badants", "n": 3}

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from . import lst
-from .config import Config, v3_params
+from .config import Config, resolve_badants_python, v3_params
 from .stages import (average, calibrate, compress, fastcal, flag, image, movie, peel_solutions, quality,
                      stage_ms, uvw)
 from .stages.peel import ZestDaemon
@@ -61,6 +61,7 @@ class Worker:
         self.out = Path(pl.output_root) / f"{band}MHz" / pl.date
         self.geom = cfg.subbands.geom(band)
         self._badants = ""
+        self._badants_info: Optional[dict] = None   # where self._badants came from (provenance.json)
         self._bp = pl.cal.bp
         self._xy = pl.cal.xy
         self._lst: dict = {}
@@ -98,6 +99,33 @@ class Worker:
         if stamp not in self._lst:
             self._lst[stamp] = lst.lst_hours([stamp])[0]
         return self._lst[stamp]
+
+    def resolve_badants(self, stamp: str) -> None:
+        """The batch's bad antennas: cal.badants if set (the night's pinned list, a backlog re-run's list),
+        else the MNC anthealth lookup at `stamp` with env.badants_python.  Sets self._badants (CSV) and
+        self._badants_info (where the list came from, for provenance.json).  A failed lookup leaves no bad
+        antennas and the batch goes on; flag.lookup_badants logs it as a warning."""
+        pl = self.cfg.pipeline
+        t0 = time.perf_counter()
+        fixed = pl.cal.badants_for(self.band, self.group(stamp))
+        if fixed is not None:          # pinned for the night, or the list a previous run used (backlog re-runs)
+            self._badants = fixed
+            self._badants_info = {"source": "config cal.badants",
+                                  "n": len([x for x in fixed.split(",") if x.strip()])}
+        else:
+            python = resolve_badants_python(pl.env.dev_env, getattr(pl.env, "badants_python", ""))
+            res = flag.lookup_badants(_mjd(stamp), python, label=f"{self.band}MHz batch{self.batch}")
+            self._badants = res.csv
+            self._badants_info = res.as_dict()
+        log.info("timing %sMHz batch%d phase=badants(batch) n=%s elapsed=%.2f s",
+                 self.band, self.batch,
+                 len(self._badants.split(",")) if self._badants else 0,
+                 time.perf_counter() - t0)
+        if fixed is not None:
+            log.info("bad antennas %sMHz batch%d (config): %s", self.band, self.batch, self._badants)
+        elif self._badants_info["ok"]:
+            log.info("bad antennas %sMHz batch%d (anthealth record %s, %s): %s", self.band, self.batch,
+                     self._badants_info["record_mjd"], self._badants_info["python"], self._badants)
 
     def group(self, stamp: str) -> str:
         return lst.label(self.lst_hour(stamp)) if self.lst_layout else _hour(stamp)
@@ -868,19 +896,7 @@ class Worker:
         log.info("timing %sMHz batch%d phase=stage_cal elapsed=%.2f s",
                  self.band, self.batch, time.perf_counter() - t0)
         if getattr(self.cfg.pipeline, 'do_badants', True):
-            t0 = time.perf_counter()
-            fixed = self.cfg.pipeline.cal.badants_for(self.band, self.group(_stamp(todo[0])))
-            if fixed is not None:          # the list a previous run used (backlog re-runs)
-                self._badants = fixed
-            else:
-                dev_python = f"{self.cfg.pipeline.env.dev_env}/bin/python"
-                self._badants = flag.badants(_mjd(_stamp(todo[0])), dev_python)
-            log.info("timing %sMHz batch%d phase=badants(batch) n=%s elapsed=%.2f s",
-                     self.band, self.batch,
-                     len(self._badants.split(",")) if self._badants else 0,
-                     time.perf_counter() - t0)
-            if fixed is not None:
-                log.info("bad antennas %sMHz batch%d (config): %s", self.band, self.batch, self._badants)
+            self.resolve_badants(_stamp(todo[0]))
         daemon = self._start_daemon()  # Julia JIT overlaps preprocessing.
         if getattr(self.cfg.pipeline.imaging, "imager", "wsclean") == "ttcalx":
             self._gpu_imager = self._start_gpu_imager()   # started at the first snapshot

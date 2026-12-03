@@ -664,6 +664,17 @@ class RuntimeEnv:
     julia_bin: str
     ttcalx: str
     shared_depot: str
+    # Python with `mnc` and `lwa_antpos` for the MNC anthealth bad-antenna lookup; "" = <dev_env>/bin/python
+    badants_python: str = ""
+
+    @property
+    def badants_lookup_python(self) -> str:
+        return resolve_badants_python(self.dev_env, self.badants_python)
+
+
+def resolve_badants_python(dev_env: str, badants_python: Optional[str] = "") -> str:
+    """The interpreter for the bad-antenna lookup: env.badants_python, else <env.dev_env>/bin/python."""
+    return badants_python or f"{dev_env}/bin/python"
 
 
 FIX_UVW_MODES = ("off", "centroid", "time")
