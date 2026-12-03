@@ -1,6 +1,8 @@
 """gsi v3 step 7 (minimal): v3/memory.py store policy, reservations, mid-batch guard; HourStore.spill."""
 import json
 import os
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -59,18 +61,50 @@ def test_forced_modes_and_checkpoint_dir(tmp_path, monkeypatch):
     assert p.backend == "ram" and "unknown" in p.reason
 
 
-def test_reservations_of_live_processes_only(tmp_path):
+HAVE_PROC = memory._processes() is not None
+
+
+@pytest.fixture
+def live_child():
+    """A running process of this user (another gsi process on the node)."""
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    yield p.pid
+    p.kill()
+    p.wait()
+
+
+@pytest.mark.parametrize("lookup", ["proc", "listing"])
+def test_reservations_of_live_processes_only(tmp_path, monkeypatch, live_child, lookup):
+    if lookup == "proc" and not HAVE_PROC:
+        pytest.skip("no /proc listing all processes")
+    if lookup == "listing":                                         # no usable /proc: list the directory
+        monkeypatch.setattr(memory, "PROC", str(tmp_path / "no_proc"))
     assert memory.reserve(5 * GB, root=str(tmp_path), band=23) is not None
     assert memory.reserved_by_others(str(tmp_path)) == 0.0          # our own does not count
     me = memory.reservation_path(str(tmp_path))
-    other = tmp_path / f"{memory.RES_PREFIX}{os.getuid()}_1.json"   # pid 1: alive (init)
+    other = tmp_path / f"{memory.RES_PREFIX}{os.getuid()}_{live_child}.json"
     other.write_text(json.dumps(dict(bytes=7 * GB)))
     dead = tmp_path / f"{memory.RES_PREFIX}{os.getuid()}_999999999.json"
     dead.write_text(json.dumps(dict(bytes=50 * GB)))
     (tmp_path / f"{memory.RES_PREFIX}junk.json").write_text("{")
+    (tmp_path / f"{memory.RES_PREFIX}{os.getuid()}_{os.getppid()}.json").write_text("[1]")     # not a record
     assert memory.reserved_by_others(str(tmp_path)) == 7 * GB
     memory.unreserve(str(tmp_path))
     assert not me.exists()
+
+
+@pytest.mark.skipif(not HAVE_PROC, reason="no /proc listing all processes")
+def test_reserved_by_others_does_not_list_the_directory(tmp_path, monkeypatch, live_child):
+    """/dev/shm can hold millions of other programs' files: the reservations are looked up by pid, not listed."""
+    (tmp_path / f"{memory.RES_PREFIX}{os.getuid()}_{live_child}.json").write_text(json.dumps(dict(bytes=3 * GB)))
+    listdir = os.listdir
+
+    def no_listing(path="."):
+        assert os.path.abspath(str(path)) != str(tmp_path), "reserved_by_others listed the reservation directory"
+        return listdir(path)
+
+    monkeypatch.setattr(memory.os, "listdir", no_listing)
+    assert memory.reserved_by_others(str(tmp_path)) == 3 * GB
 
 
 def test_guard_fires_every_n_while_below(tmp_path):

@@ -7,8 +7,11 @@ spills: the records are appended to a GSIV file in the first ``v3.spill_dirs`` e
 ``need * 1.2`` free and memory-mapped from there (``HourStore`` memmap backend).
 
 Reservations: each batch writes ``/dev/shm/gsi3_mem_<uid>_<pid>.json`` with the bytes it keeps
-in RAM (plus named extras such as the v3.aoflag_engine gpu flag buffer, ``reserve_extra``); ``reserved_by_others`` sums the files of live processes (stale ones are ignored), so
-two GPU processes on one node do not both count the same free RAM.
+in RAM (plus named extras such as the v3.aoflag_engine gpu flag buffer, ``reserve_extra``);
+``reserved_by_others`` sums the files of live processes (stale ones are ignored), so two GPU processes on
+one node do not both count the same free RAM.  It looks the files up by the pids in /proc instead of
+listing /dev/shm, which can hold millions of other programs' files (OpenMP's __KMP_REGISTERED_LIB_*
+leak: 6.6 million on lwacalim06, ~10 s per listing).
 
 ``MemoryGuard.check`` is called during the batch (every ``every`` snapshots): MemAvailable below
 the reserve -> spill now (logged V3_MEM_SPILL by the caller).  numpy only; Linux /proc/meminfo
@@ -21,7 +24,7 @@ import os
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 GB = 1e9
 RECORD_BYTES = 34.5e6          # typical compact record (2.03 M kept samples); design 1.2
@@ -126,13 +129,41 @@ def unreserve(root: str = "/dev/shm") -> None:
         pass
 
 
-def reserved_by_others(root: str = "/dev/shm") -> float:
-    """Bytes reserved by other live gsi v3 processes (any user) on this node."""
-    tot = 0.0
+PROC = "/proc"
+
+
+def _processes(proc: Optional[str] = None) -> Optional[List[Tuple[int, int]]]:
+    """(pid, uid) of every process on the node from /proc (`proc`, default PROC); None when /proc cannot list them
+    all (not Linux, or mounted with hidepid: then /proc/1 of root is not visible)."""
+    proc = PROC if proc is None else proc
+    if not os.path.isdir(os.path.join(proc, "1")):
+        return None
+    try:
+        names = os.listdir(proc)
+    except OSError:
+        return None
+    out = []
+    for n in names:
+        if n.isdigit():
+            try:
+                out.append((int(n), os.stat(os.path.join(proc, n)).st_uid))
+            except OSError:              # exited meanwhile
+                continue
+    return out
+
+
+def _reservation_files(root: str) -> List[Path]:
+    """The reservation files of the other live processes: looked up by pid and uid from /proc (one lookup per
+    process; /dev/shm is not listed), else, without a usable /proc, by listing `root`."""
+    me = os.getpid()
+    procs = _processes()
+    if procs is not None:
+        return [Path(root, f"{RES_PREFIX}{uid}_{pid}.json") for pid, uid in procs if pid != me]
     try:
         names = os.listdir(root)
     except OSError:
-        return 0.0
+        return []
+    files = []
     for n in names:
         if not (n.startswith(RES_PREFIX) and n.endswith(".json")):
             continue
@@ -140,11 +171,18 @@ def reserved_by_others(root: str = "/dev/shm") -> float:
             pid = int(n[len(RES_PREFIX):-len(".json")].split("_")[-1])
         except ValueError:
             continue
-        if pid == os.getpid() or not _pid_alive(pid):
-            continue
+        if pid != me and _pid_alive(pid):
+            files.append(Path(root, n))
+    return files
+
+
+def reserved_by_others(root: str = "/dev/shm") -> float:
+    """Bytes reserved by other live gsi v3 processes (any user) on this node."""
+    tot = 0.0
+    for p in _reservation_files(root):
         try:
-            tot += float(json.loads(Path(root, n).read_text()).get("bytes", 0.0))
-        except (OSError, ValueError):
+            tot += float(json.loads(p.read_text()).get("bytes", 0.0))
+        except (OSError, ValueError, AttributeError):    # no file (most processes are not gsi), or unreadable
             continue
     return tot
 
