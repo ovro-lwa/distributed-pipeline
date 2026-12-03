@@ -2,30 +2,14 @@
 
 Earlier versions (v1-v4): the "Versions" table in [README.md](README.md).
 
-## Bad-antenna lookup interpreter (`fix/badants-deployment-python` on gsi-v5; 2026-12-03)
+## v5.2 (`release/gsi-v5.2`, 2026-12-03; on `gsi-v5.1` d9097cf; TTCalX v0.5.1)
 
-By 2026-12-02 the development env's etcd3 client failed (`ConnectionFailedError: etcd connection failed`), so
-the anthealth lookup through `<env.dev_env>/bin/python` gave no list: a batch that looked it up ran with no bad
-antennas flagged and nothing said so, and `etcd_ok.sh` held the nightly. The deployment env answers.
+v5.1 plus the GPU AOFlagger (opt-in, `deploy/config-lst-v5.1-aoflag-gpu-template`) and the bad-antenna lookup
+fix (`env.badants_python`; the v5, v5.1 and v5.1-aoflag-gpu templates set the deployment python). With
+neither `v3.aoflag_engine: gpu` nor `env.badants_python` set, a v5.1 config runs as v5.1, except that a failed
+or empty bad-antenna lookup is now logged as a warning, runs with a writable HOME and times out after 120 s.
 
-| change | default | v5, v5.1 and v5.1-aoflag-gpu templates |
-|---|---|---|
-| `env.badants_python`: the interpreter for the MNC anthealth lookup (the workers' per-batch lookup and the nightly's pinned list, `run_nightly_lst.py`) | `""` = `<env.dev_env>/bin/python` (as before) | `/opt/devel/pipeline/envs/deployment/bin/python` |
-| `deploy/nightly/etcd_ok.sh [python]`: the nightly gate's interpreter, the argument, else `GSI_BADANTS_PYTHON` | the deployment env (was the development env) | |
-
-Always on:
-
-- The lookup runs with HOME, XDG_CACHE_HOME and XDG_CONFIG_HOME in `$GSI_BADANTS_HOME`, default
-  `<tmp>/gsi-badants-<user>` (astropy writes `~/.astropy`; a full home made the lookup fail), and each attempt
-  times out after 120 s (the worker's lookup had no timeout).
-- A failed lookup, or one that answers with no bad antennas, is a `WARNING:` line in the worker log (with the
-  tail of the interpreter's output); the batch goes on without bad antennas, as before. A successful lookup
-  logs the list and the anthealth record it came from.
-- v3 `hour_source: memory`: provenance.json `v3.bad_antennas` records where the batch's list came from
-  (`config cal.badants`, or the lookup's interpreter, record MJD, count, error).
-- `pipeline.env.dev_env` is unchanged: AOFlagger's Python bindings (`v3.aoflag_python`) and fpack still use it.
-
-## Unreleased: GPU AOFlagger (`feature/gsi-aoflag-gpu`, on `gsi-v5.1` d9097cf; TTCalX v0.5.1)
+### GPU AOFlagger (`feature/gsi-aoflag-gpu`, on `gsi-v5.1` d9097cf)
 
 `v3.aoflag: hour` (AOFlagger after peeling on the band-hour) on the GPU. Off by default (`v3.aoflag_engine: cpu`
 in code); [deploy/config-lst-v5.1-aoflag-gpu-template](deploy/config-lst-v5.1-aoflag-gpu-template) is the v5.1
@@ -65,6 +49,29 @@ template plus `v3.aoflag_engine: gpu` and the kernel pin (`tests/test_deploy_aof
   the shared gsi-v5 imager venv (check command; without it every band-hour runs the CPU flagger), a new deploy dir
   `gsi-v5.1-aoflag-gpu` (recommended) or `TEMPLATE=` in gsi-v5.1, the kernel cache warm-up, the confirmation run and
   the rollback. The template header names TTCalX v0.5.1 as the release of the pin.
+
+### Bad-antenna lookup interpreter (`fix/badants-deployment-python`, on `gsi-v5` e3bf59a)
+
+By 2026-12-02 the development env's etcd3 client failed (`ConnectionFailedError: etcd connection failed`), so
+the anthealth lookup through `<env.dev_env>/bin/python` gave no list: a batch that looked it up ran with no bad
+antennas flagged and nothing said so, and `etcd_ok.sh` held the nightly. The deployment env answers.
+
+| change | default | v5, v5.1 and v5.1-aoflag-gpu templates |
+|---|---|---|
+| `env.badants_python`: the interpreter for the MNC anthealth lookup (the workers' per-batch lookup and the nightly's pinned list, `run_nightly_lst.py`) | `""` = `<env.dev_env>/bin/python` (as before) | `/opt/devel/pipeline/envs/deployment/bin/python` |
+| `deploy/nightly/etcd_ok.sh [python]`: the nightly gate's interpreter, the argument, else `GSI_BADANTS_PYTHON` | the deployment env (was the development env) | |
+
+Always on:
+
+- The lookup runs with HOME, XDG_CACHE_HOME and XDG_CONFIG_HOME in `$GSI_BADANTS_HOME`, default
+  `<tmp>/gsi-badants-<user>` (astropy writes `~/.astropy`; a full home made the lookup fail), and each attempt
+  times out after 120 s (the worker's lookup had no timeout).
+- A failed lookup, or one that answers with no bad antennas, is a `WARNING:` line in the worker log (with the
+  tail of the interpreter's output); the batch goes on without bad antennas, as before. A successful lookup
+  logs the list and the anthealth record it came from.
+- v3 `hour_source: memory`: provenance.json `v3.bad_antennas` records where the batch's list came from
+  (`config cal.badants`, or the lookup's interpreter, record MJD, count, error).
+- `pipeline.env.dev_env` is unchanged: AOFlagger's Python bindings (`v3.aoflag_python`) and fpack still use it.
 
 ## v5.1 (`release/gsi-v5.1`, 2026-11-25; on `gsi-v5` e3bf59a; TTCalX v0.5.0 unchanged)
 
