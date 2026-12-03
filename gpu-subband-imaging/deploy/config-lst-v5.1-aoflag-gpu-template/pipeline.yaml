@@ -132,6 +132,7 @@ movie:
 env:
   conda_env: /opt/devel/pipeline/envs/py38_orca_nkosogor
   dev_env: /opt/devel/pipeline/envs/development
+  badants_python: /opt/devel/pipeline/envs/deployment/bin/python   # MNC anthealth lookup (2026-12-03: the dev env's etcd3 fails)
   julia_bin: /opt/devel/nkosogor/nkosogor/julia-1.10.4/bin
   ttcalx: /opt/devel/pipeline/gsi-v5/TTCalX
   shared_depot: /opt/devel/nkosogor/nkosogor/julia_depot

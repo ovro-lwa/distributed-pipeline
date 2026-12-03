@@ -234,3 +234,10 @@ def test_v5_1_template_uses_the_deployment_python():
     d = yaml.safe_load((ROOT / "deploy" / "config-lst-v5.1-template" / "pipeline.yaml").read_text())
     assert d["env"]["badants_python"] == DEPLOYMENT_PYTHON
     assert d["env"]["dev_env"] == "/opt/devel/pipeline/envs/development"
+
+
+def test_aoflag_gpu_template_uses_the_deployment_python():
+    d = yaml.safe_load((ROOT / "deploy" / "config-lst-v5.1-aoflag-gpu-template" / "pipeline.yaml").read_text())
+    assert d["env"]["badants_python"] == DEPLOYMENT_PYTHON
+    assert d["env"]["dev_env"] == "/opt/devel/pipeline/envs/development"     # AOFlagger's bindings: unchanged
+    assert d["v3"].get("aoflag_python", "") in ("", None) or "deployment" not in d["v3"]["aoflag_python"]
