@@ -2,6 +2,124 @@
 
 Earlier versions (v1-v4): the "Versions" table in [README.md](README.md).
 
+## Unreleased: v6 camera mode (`feature/gsi-v6-camera`, on `main` after gsi-v5.2; TTCalX v0.6.0)
+
+`mode: camera` (default `mode: hour`, unchanged): a real-time radio-camera mode, one streaming worker per band
+(`gsi camera`, `workers/run_camera.sh`). Design and every difference from hour mode: [docs/v6_camera.md](docs/v6_camera.md).
+
+- Flagging: TTCalX `ttcalx_imager.camera_flag.StreamingFlagger` in the band's engine (ops `camera_open`,
+  `camera_push`, `camera_flush`, `camera_info`), the UNIFORM configuration of the camB / camB2 study for every
+  band: 1-min blocks decided 2 min later, the strategy without its final timestep test on a 20-min window +
+  10 one-minute bins of the past, AOFlagger's timestep rule over the trailing 359 snapshots, self-persistent cells
+  (>= 90 %), the hour-so-far lane (>= 95 %; `camera.lane: full | binned | off`), float16 storage. Kernel pin
+  `camera.kernels_pin` (TTCalX v0.6.0 `source_sha256` 50a2d88b1af0).
+- Imaging: `image_slot {camera: true}` images a copy of the slot's flags with the final mask OR-ed in and records
+  the snapshot with its input flags plus bit planes (`hourstore.camera_planes`); `hourstore.derive_record` gives
+  exactly the record of the snapshot with any mask applied (`tests/test_camera_records.py`). Records go to a
+  node-local GSIV file per band-hour (engine `store_open {key}` / `store_close`: several band-hours open at an
+  hour boundary).
+- Products: a second engine process (`camera.products_gpu`; op `camera_products`) makes each 10-min interval's
+  I + V as soon as it is final (hour mode's membership and names, see below) and the 1-h images at the end of the hour,
+  under `<band dir>/camera/`; `camera.two_stage` adds the whole-hour GPU AOFlagger on a /dev/shm flag buffer and
+  hour mode's 10-min / 1-h products with those flags in the standard places.
+- Causal QA and movie: pilot V QA with hour mode's rule over the trailing 360 values; movie vmax from the median
+  frame rms of the trailing 60 frames (`camera.movie_scale: frame` = hour mode); both applied in stream order.
+- Input sources (`camera/source.py`): `replay` (a manifest or the date's inputs under data_root; `realtime`, a speed
+  factor or `asap`) and the `stream` interface (not implemented).
+- Metrics (`camera/metrics.py`): per-snapshot marks (arrival, prepped, peeled, pushed, decided, imaged, archived),
+  GPU time per stage, GPU memory high-water, per band-hour `QA/<band>MHz-camera-metrics.json` and a run summary.
+- Config: `mode`, the `camera:` block (`config.CameraParams`, validated; unknown keys refused); camera mode needs
+  the v3 in-memory path with `v3.aoflag: off` (checked). `gsi run` refuses a camera config.
+- `Worker._post_image` takes an optional precomputed `vmax` / `v_stats` (camera); hour mode unchanged.
+- Fake engine (tests): `GSI_V3_FAKE_AOFLAG` makes op `aoflag` keep the buffer's input mask.
+- Deploy: `deploy/config-lst-v6-camera-template/` (the v5.1 GPU-AOFlagger template + `mode: camera` + the camera
+  block; disabled by default: no nightly script uses it; `tests/test_deploy_v6_camera_template.py`).
+- 10-min intervals: hour mode's rule (interval k = indices [floor(k n / 6), floor((k + 1) n / 6)) of the hour's n
+  imaged snapshots, `<mid>` from those) on a predicted n (the hour so far + the frames left at the measured
+  cadence); at the end of the hour any interval whose snapshots changed (missing inputs, failed snapshots, a
+  partial hour) is made again and its earlier files removed (`CAMERA_INTERVAL_REDO`, provenance
+  `intervals_redone`). The time-based rule gave other names than hour mode for 5 of 6 intervals at 32 MHz when
+  inputs were skipped.
+- GPU budget check at the first snapshot (`camera/budget.py`, with TTCalX `camera_flag.estimate_memory`):
+  `camera.budget_check: refuse | warn | off` (refuse), `camera.imaging_gpu_gb` (3.5), `camera.zest_gpu_gb`
+  (2.5). The stream pool must hold the flagger and snapshot imaging (`store: float32` at 61776 x 48 needs
+  16.4 GB of the 14 GB pool and is refused; it ran out of memory in validation); the device and host totals
+  are warnings.
+- Memory metrics: each engine samples the GPU every 0.25 s and before releasing memory (`metrics.MemWatch`);
+  camera replies carry `mem_peak`. The products engine's high-water was recorded as 0.5 GB / 0 (read after its
+  pool was released); `products_*_GB` now hold its peak. `store_underflow` joins the flagger counts.
+- Hour-relative QA for the hour-end products (QA round): the 1-h images, the two-stage
+  products and the final 10-min set leave out hour mode's QA rejections (`camera/qa.hour_reject`, i.e.
+  `hour_lst.qa_reject` on the complete hour's pilot V values) instead of the causal ones; a 10-min interval made
+  early whose exclusions differ under them is made again at the end of the hour (`CAMERA_INTERVAL_REDO`,
+  provenance / run summary / log `intervals_redone_qa`; `schedule.HourBook(causal_qa, hour_qa)`, `Interval.exclude`).
+  Snapshots, movie and the real-time QA rows stay causal. QA files: `flagged` and `pilot_qa_rejected.txt` are
+  hour mode's decision, `camera_qa.jsonl` gains `rejected_hour`,
+  provenance `hour.qa.rule: hour` with `rejected_causal`, `causal_only`, `hour_only`. No extra memory (every
+  imaged snapshot is already in the store; exclusions apply at product time); ~12-18 s of products time per
+  interval made again. GPU validation: the causal lists gave 3 vs 9 (82 MHz) and 32 vs 19 (41 MHz) rejections and
+  1-h products 4-16 % of the noise apart (V up to 28 %).
+- GPU memory margin (QA round, with TTCalX's memory defaults): the budget estimate
+  covers the measured high-waters (pool 13.5-13.6 GB at 73 / 82 MHz against an estimate of 12.8; device 16.04-16.18
+  of 16.89 GB). Pool = flagger state + kept window work + max(the larger flagger step + 70 % of the imaging peak,
+  the imaging peak) + 0.2 GB (the imager keeps its plans and tables cached through the lane step; the imaging
+  peak is the zenith path's, 0.37 GB + 629 B per pixel = 6.5 GB at 3122 px, not 3.5); device = the pool LIMIT
+  (CuPy caches up to it) + 0.51 GB context + 0.25 GB cuFINUFFT outside the pool + zest, with 0.5 GB to spare.
+  New defaults: `camera.row_batch` 1024 (new) and `lane_mem_gb` 1.0 (lane step 3.62 -> 1.81 GB; masks unchanged),
+  `engine_pool_gb` 13.0 (need 12.4 GB at 3122 px; device worst case 16.26 GB, 0.63 GB free),
+  `imaging_gpu_gb` 0 = from the image size. Engines report `pool_used_GB`; metrics `stream_pool_used_GB`,
+  `products_pool_used_GB`. Docs section 7.
+- Tests (no GPU): `test_camera_config.py`, `test_camera_units.py`, `test_camera_records.py`, `test_camera_worker.py`
+  (the worker end to end with the fake engine over two LST hours, two-stage, a failed peel). GPU validation:
+  docs/v6_camera.md section 12.
+- Robustness and two-stage (robustness round, with TTCalX's failure-safe flagger; docs
+  sections 5 and 11):
+  - a fatal stop (stream engine death, timeout, fatal error, failed source) fails the snapshots in flight and
+    leaves every hour not ended incomplete: no products from part of an hour under hour mode's names, early
+    intervals moved to `camera/incomplete/`, record file kept, provenance `status: incomplete`;
+  - imaging: every exit releases the slot and puts or skips the snapshot's index (an exception before the request,
+    e.g. ENOSPC, stalled the archive order for good); a failed image is made once more, the engine keeps the mask
+    until the image is done and frees given-up ones (`camera_drop`);
+  - the hour end: each step in its own try, the bookkeeping in a finally;
+  - the products engine restarts (stateless; `PRODUCTS_MAX_RESTARTS` 3 in a row) and makes a failed request once
+    more after a death, a timeout or a GPU out of memory;
+  - `camera_push`: inputs the flagger cannot take are refused untouched and skipped; a GPU out of memory in the
+    flagger is retried once (TTCalX's failure-safe push); `MAX_PUSH_ERRORS` in a row stop the run;
+  - late and duplicate inputs are dropped; a band-hour that begins sweeps the earlier run's record file (refused
+    while a live process writes it) and camera images (`camera/superseded/`);
+  - `run_camera.sh` and `gsi camera` exec the worker (SIGTERM is its graceful stop), the log's tee ignores
+    signals; two-stage flag buffers are removed at teardown and after a crash (`cleanup_stale`);
+  - both engines on one GPU are refused unless `camera.allow_shared_gpu: true`; `CameraRun` takes
+    `camera.products_gpu` from the config;
+  - `snapshot_qa_<band>MHz.csv` and `pilot_qa_rejected.txt` are in hour mode's format again (no `flagged_causal`
+    column, hour mode's header line); the causal decision is in the camera-only `camera_qa.jsonl`;
+  - interval remakes are renamed into place before the earlier files go; hour mode's `run_<key>.json` and engine
+    info have no camera keys again;
+  - two-stage: steps of one products request each on a priority queue (real-time products first; they waited for
+    all of two-stage, ~5 min at 82 MHz); QA with hour mode's statistic on the snapshots with the whole-hour flags
+    (`camera.two_stage_qa: exact`, engine op `camera_vqa`, `QA/two_stage_qa_<band>MHz.csv`; `camera` = the
+    camera snapshots' as before); provenance lists the rejected stems of each rule (`hour.qa.rejected_stems`,
+    `rejected_causal_stems`, `hour.two_stage.qa`).
+- Final round (docs sections 5 and 12):
+  - two-stage QA files: with `two_stage_qa: exact` the two-stage decision and values (rms and, new, the pilot V
+    peak: engine `camera_vqa` -> TTCalX `hour.snapshot_v_stats`) replace the camera's in
+    `QA/snapshot_qa_<band>MHz.csv`, `pilot_qa_rejected.txt` and the plot, written by `hour_lst.write_qa` (hour
+    mode's files, byte for byte, for the same values), since the archive products in `I/` and `V/` leave out
+    those snapshots; `camera_qa.jsonl` and provenance keep the camera's decisions (`hour.qa.files_decision`);
+    `QA/two_stage_qa_<band>MHz.csv` is gone;
+  - the hour end and two-stage are chains of products-queue tasks (`StepChain`): the camera's 1-h products one
+    request per image product (an I image with its V, `products.product_groups`), the movie, then two-stage's
+    AOFlagger, QA chunks, decision, each of hour mode's six 10-min intervals and each 1-h product. A real-time
+    request waits for one step at most (before: the camera's whole 1-h request, ~4 min at 82 MHz, or a
+    two-stage products request, ~2.5 min); the waits are logged (`phase=wait-interval-<k>`) and kept in the hour
+    metrics (`products_wait_s`) and the run summary (`products_wait_max_s`);
+  - the camera worker logs `CAMERA_MEASURES` when casacore would find no measures tables (`casarc.py`;
+    `measures_directory` in the run summary). The remaining two-stage-vs-hour-mode difference of the earlier
+    validation (1-h up to 0.04 of the noise) came from replays without `CASARCFILES`; with it two-stage equals
+    hour mode at the rerun floor (docs section 12);
+  - `camera.two_stage` stays off by default (code and template); docs section 1 says how to turn it on, what it
+    costs (~6-7 GPU-min per band-hour at 82 MHz, ~19 GB `/dev/shm`) and what it gives.
+
 ## v5.2 (`release/gsi-v5.2`, 2026-12-03; on `gsi-v5.1` d9097cf; TTCalX v0.5.1)
 
 v5.1 plus the GPU AOFlagger (opt-in, `deploy/config-lst-v5.1-aoflag-gpu-template`) and the bad-antenna lookup

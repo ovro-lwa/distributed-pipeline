@@ -17,6 +17,7 @@ per band and LST hour: 1-h and 10-min images, QA and a movie.
 | v5 | `gsi-v5` (+ `v0.5.0`) | Fast peel (~2.6x), faster snapshot imaging |
 | v5.1 | `gsi-v5.1` (+ `v0.5.0`) | Lower per-batch overheads; ~1.1-1.2x faster |
 | v5.2 | `gsi-v5.2` (+ `v0.5.1`) | Bit-exact GPU AOFlagger (`v3.aoflag_engine: gpu`); bad-antenna lookup fix (`env.badants_python`) |
+| v6 | branch `feature/gsi-v6-camera` (+ `v0.6.0`) | Opt-in real-time camera mode (`mode: camera`): snapshots ~2-3 min after arrival, 10-min and 1-h images as they are final; hour mode unchanged ([docs/v6_camera.md](docs/v6_camera.md)) |
 
 Same images across versions (within the rerun floor); new speed paths are opt-in via the deploy templates.
 Last nightly run: v4 (until 2026-11-24). Deployed for the next nightly: v5.2.
@@ -125,6 +126,22 @@ skipped jobs is not marked done. It works with the v2 and the v3 config. A sky o
 a Scaife & Heald calibrator (3C 48, 147, 196, 286, 295, 380, by name or within 1°) is refused at
 config load. With any backlog option set, `provenance.json` also records `description`,
 `data_root`, `chanbin`, `bad_antennas`, `peeling_solutions` and `peeled_sources`.
+
+## v6: camera mode (`mode: camera`, opt-in)
+
+A real-time "radio camera" for quick-look movies, 10-min images and transients, one long-running process per
+band (`gsi camera --config <dir> --band <B> --gpu 0 --products-gpu 1`, or `workers/run_camera.sh`): snapshots are
+prepped, peeled and pushed into TTCalX's streaming AOFlagger (`ttcalx_imager.camera_flag`: per 1-min block, a
+20-min window with 2 min of look-ahead and 10 min of past bins, the timestep test over the trailing hour,
+persistent cells, the hour-so-far lane), imaged as soon as their flags are final, and their compact records kept
+per band-hour; the 10-min images come as each 10 min is final, the 1-h images at the end of the LST hour (under
+`<band dir>/camera/`). The pilot V QA and the movie colour scale use trailing references. `camera.two_stage`
+(off by default; ~6-7 GPU-min per band-hour at 82 MHz) also runs the whole-hour GPU AOFlagger at each hour end and
+writes hour mode's 10-min / 1-h images where hour mode puts them, with hour mode's QA decision in the QA files. Input: `replay` (tars or a manifest, real-time / faster / as-fast-as-possible pacing) or the
+`stream` interface for a future recorder feed. Per-snapshot latency, GPU time per stage and memory high-water go
+to `QA/<band>MHz-camera-metrics.json`. Hour mode (`mode: hour`, the default) is unchanged and remains the mode for
+the archive. Design, differences from hour mode, memory, latency and validation:
+[docs/v6_camera.md](docs/v6_camera.md); template `deploy/config-lst-v6-camera-template/` (disabled by default).
 
 ## v3: in-memory band-hour (opt-in)
 

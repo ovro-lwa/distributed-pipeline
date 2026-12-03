@@ -392,3 +392,39 @@ done
 
 TTCalX v0.5.1 can stay in the shared tree; to restore v0.5.0 exactly, `git -C $T checkout --detach v0.5.0` and the
 same `pip install --no-deps --no-build-isolation -e` line.
+
+## Camera mode (gsi v6, `config-lst-v6-camera-template`; disabled by default)
+
+Camera mode (`mode: camera`, [docs/v6_camera.md](../docs/v6_camera.md)) is not a nightly: nothing starts it
+automatically, and the archive stays on hour mode. A camera run is one long-running process per band on a GPU
+node, started by hand. Never on a node / GPU a nightly or another user's job is using (`nvidia-smi` first).
+
+1. TTCalX v0.6.0 in an imager venv (the streaming flagger `ttcalx_imager.camera_flag` and
+   `aoflag_gpu.flag_window_amp`). The shared gsi-v5 venv serves hour mode; for camera mode use a deploy of its own
+   (`/opt/devel/pipeline/gsi-v6-camera` with its own TTCalX checkout and venv, built as in "Switching to v5"), or
+   check that the venv's TTCalX is v0.6.0:
+
+   ```bash
+   V=<camera deploy>/venv
+   $V/bin/python -c "import ttcalx_imager as t; from ttcalx_imager import aoflag_gpu as a, camera_flag as c; \
+       print(t.__version__, a.source_sha256()[:12], c.UNIFORM.key())"
+   # 0.6.0 50a2d88b1af0 120_12p60+h+P90+L.rollH.95.fp16
+   ```
+2. gsi `feature/gsi-v6-camera` checked out in the deploy, the template copied and edited (date, run_label,
+   output_root, `imaging.gpu_python` / `hour_imaging.ttcalx_image` of the camera venv, `camera.store_dir` on the
+   node's NVMe), the GPU AOFlagger kernels warmed (`warm_cupy_cache.py` with the camera venv, as "Switching to the
+   GPU AOFlagger" step 4: it prints the 50a2d88b1af0 kernels).
+3. One band (stream on GPU 0, products on GPU 1), e.g. in a screen, as the user that owns the output tree:
+
+   ```bash
+   source <deploy>/gsi_env.sh
+   gsi camera --config <cfg copy> --band 55 --gpu 0 --products-gpu 1 --cadence realtime \
+       [--manifest <inputs.txt>] --summary <output_root>/_logs/camera-55-summary.json
+   ```
+
+   The log goes to `<output_root>/_logs/<date>/<run_label>/55MHz/camera-55-<host>-gpu0-<time>.log`
+   (`CAMERA_STOP` = the run stopped, with the reason). Stop gracefully with SIGTERM to the worker's PID (it finishes
+   what is in flight and makes the products of complete intervals / hours), or at once with Ctrl-C.
+4. Per band-hour check: `provenance.json` (`hour.mode: camera`, `hour.status: ok`, `hour.flagger.kernels`),
+   `QA/<band>MHz-camera-metrics.json` (latency, GPU seconds per stage, memory high-water), `camera/I/10min`,
+   `camera/I/deep`; with `camera.two_stage: true` also the archive-identical `I/deep`, `I/10min`.
