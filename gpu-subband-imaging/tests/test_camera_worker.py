@@ -884,6 +884,7 @@ def test_hour_end_work_is_one_request_per_image_product(env, monkeypatch, caplog
     with caplog.at_level(logging.INFO, logger="gsi"):
         run, summ, _ = _run(env, cfg)
     assert summ["stopped"] is None and set(summ["products_wait_max_s"]) == {"interval", "hour"}
+    assert "measures_directory" in summ
     for g in ("05h", "06h"):
         h = _prov(tmp, g)
         assert h["status"] == "ok" and h["two_stage"]["ok"], h["two_stage"]

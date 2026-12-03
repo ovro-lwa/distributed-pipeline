@@ -274,6 +274,7 @@ class CameraRun:
                                 f"({self.cam.products_pool_gb} GB). Put the products on the node's other GPU "
                                 f"(camera.products_gpu, gsi camera --products-gpu) or set camera.allow_shared_gpu: "
                                 f"true on a GPU that holds both")
+        self._check_measures()
         w.work.mkdir(parents=True, exist_ok=True)
         t0 = time.perf_counter()
         w._bp = w._stage_cal(self.pl.cal.bp)
@@ -294,6 +295,20 @@ class CameraRun:
         log.info("camera %sMHz: streaming flagger %s (%s), kernels %s (ttcalx_imager %s, commit %s); ring of %d slots",
                  self.band, r.get("key"), r.get("backend"), str(k.get("source_sha256"))[:12], k.get("package_version"),
                  k.get("git_commit"), n_ring)
+
+    def _check_measures(self) -> None:
+        """casacore's measures tables (casarc.py): without them the prep and record rotations lose precision and
+        the products differ from production's.  Logged (CAMERA_MEASURES) and kept in the run summary; the run
+        goes on."""
+        from ..casarc import measures_directory
+        md = measures_directory()
+        self.summary["measures_directory"] = md
+        if md is None:
+            log.error("CAMERA_MEASURES %sMHz: casacore finds no measures tables (leap seconds, IERS) through "
+                      "CASARCFILES / ~/.casarc: rotations lose precision and the products differ from production's; "
+                      "set CASARCFILES as deploy/nightly/gsi_env.sh does", self.band)
+        else:
+            log.info("camera %sMHz: casacore measures tables in %s", self.band, md)
 
     def _budget_request(self) -> Dict[str, object]:
         """What the stream engine checks at the first snapshot (camera/budget.py); camera.imaging_gpu_gb 0: the
