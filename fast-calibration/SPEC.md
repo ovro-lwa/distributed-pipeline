@@ -40,10 +40,33 @@ integration (J2000), TIME = integration start.  Antenna names (LWA266, ...) are 
   FLAG_ROW alone (production's post-AOFlagger flag version, 2026-12-02: flags identical across
   correlations, no autocorrelation flagged, FLAG_ROW set only on the antenna-flagged rows).
 
-Fast pipeline: one MS per subband with its 6 files' rows in time order and the subtables of the
-first file, FIELD_ID = 0 (the first file copied, the others' rows appended column by column: every
-column and subtable identical to the TaQL concatenation `SELECT * FROM [files] GIVING ... AS PLAIN`,
-2.3x faster), production's `set_phase_center` on each, then the MS is read once.  The antenna flags are set on the arrays
+Fast pipeline, `--prepare direct` (default): no subband MS is built.  The 6 input files of a subband are
+read straight into its arrays (rows in file order, the rows CASA concat gives; DATA and FLAG into the
+memory-mapped SubbandData directory), FIELD_ID = 0 implied.  chgcentre's rotation is done on the arrays
+(`rephase.py`, from wsclean/chgcentre/main.cpp `processField` and the disassembly of production's
+`/opt/bin/chgcentre`): production's own RA/Dec strings (`set_phase_center` with its command runner
+recorded), parsed as aocommon `RaDecCoord` does (long double); new UVW = uvw[ANTENNA1] - uvw[ANTENNA2]
+with the per-antenna J2000 UVW at each TIME computed by the chgcentre binary itself, run with
+`-only-uvw` on a metadata-only MS (ANTENNA1/2, TIME, UVW and the subtables; ~0.3 s); visibilities
+multiplied by exp(i phi), phi = -2 pi (w_new - w_old) / lambda, lambda = c/nu in long double, sin and cos
+in double, real = fma(re, cos, -(im sin)), imag = fma(re, sin, im cos) (the build's fused multiply-adds),
+rounded to single precision; PHASE_DIR = (atan2(y, x), asin(z)) of the direction cosines, as casacore
+stores it.  Verified on whole subbands (18, 82 MHz, 2026-12-02): UVW, DATA, FLAG and PHASE_DIR
+bit-identical to the MS path.  The "subband MS" kept for the later steps is the first input file with
+its rows rotated: the delay step reads only that integration, the table writers and the imager only the
+subtables; applycal writes its flags to those rows.  `--uvw-engine measures` computes the UVW with
+python-casacore measures (chgcentre's measures data, /opt/measures): ~2e-12 m from chgcentre's, which
+changes ~1e-5 of the rotated samples in the last bit.  Order of work per subband: the small columns
+are read, chgcentre -only-uvw is launched on them and runs while DATA and FLAG are read; the
+rotation; antenna flags; while AOFlagger runs, the first-integration MS and the flag-independent half
+of the solve inputs (visibility and weight layout) are written; after it, the flag pass of the solve
+inputs.  The chgcentre command (production's strings) is computed once by the main process.
+
+`--prepare ms` (and automatically with the aoflagger executable): one MS per subband with its 6 files'
+rows in time order and the subtables of the first file, FIELD_ID = 0 (the first file copied, the
+others' rows appended column by column: every column and subtable identical to the TaQL concatenation
+`SELECT * FROM [files] GIVING ... AS PLAIN`, 2.3x faster), production's `set_phase_center` on each,
+then the MS is read once.  The antenna flags are set on the arrays
 (FLAG and FLAG_ROW of the cross-correlation rows), the arrays are kept as a SubbandData directory
 on the RAM disk, and the AOFlagger strategy runs on it through AOFlagger's Python bindings
 (`aoflag_worker`, `development` env, AOFlagger 3.2.1): per cross baseline the 4 correlations as 8
@@ -55,6 +78,11 @@ Verified: production's post-AOFlagger flag version (flags.applycal_1, 5 591 520 
 the fast one are bitwise identical (2026-12-02 main input; production ran the executable on the
 concatenated MS); executable vs bindings on the same subband MS also bitwise identical (18, 55,
 82 MHz).  `--aoflagger-python ''` runs the executable on each subband MS instead.
+With a GPU environment (`--aoflagger-engine auto`, the default, with `--gpu-python` and
+`--aoflag-gpu-path`; or `--aoflagger-engine gpu`) the same strategy runs on the GPU instead (`gpu_aoflag`:
+TTCalX `ttcalx_imager.aoflag_gpu.flag_hour(..., full_mask="keep")`, a bit-exact port of AOFlagger 3.2.1, one
+server per GPU during the preparation, the CPU bindings as the fallback per subband): flags identical per
+correlation to `aoflag_worker` on all 15 subbands of the 2026-12-02 main input.
 
 ## Step 2: sky model (`add_sky_model.main`)
 
@@ -166,7 +194,11 @@ output names; one deliberate deviation: the Cyg A / Cas A spectrum and scintilla
 imager reproduces WSClean 3.4's default small inversion (each image made at the Nyquist size of the
 theoretical beam and Fourier-resampled, with WSClean's one-row pixel offset; models resampled down
 before degridding) and grids at accuracy 1e-5 for the source images, 1e-4 for the full-sky images:
-dirty images match WSClean to 0.04-0.09 % of the rms.  The Stokes-I set it images (I = (XX + YY) / 2,
+dirty images match WSClean to 0.04-0.09 % of the rms.  The w term exp(-2 pi i w (n - 1)) is a
+low-rank SVD factorisation of NUFFTs; for the full-sky images the samples are ordered into 6 equal
+|w| bins, each factorised about its centre (6 terms per sample instead of 13 at 41-64 MHz, same
+error bound; `fullsky_w_bins`, 1 = one factorisation).  Restoring-beam fits run in worker processes.
+The Stokes-I set it images (I = (XX + YY) / 2,
 cross-correlations) is written by the applycal workers; the two GPU processes each image a share of
 the 7 products chosen to balance their expected GPU time and then take over the other's products not
 yet started.  FITS files are written atomically.  QA is the production code with its per-image work
