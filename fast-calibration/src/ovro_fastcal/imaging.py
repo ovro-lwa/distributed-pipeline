@@ -38,6 +38,8 @@ FULLSKY_BANDS: Tuple[Tuple[str, int, int], ...] = (("18-41MHz", 18, 40), ("41-64
 # 2026-12-02 input; full-sky with 6 w bins), to share the products between GPUs
 PRODUCT_COST = {"spectrum": 25.0, "scintillation": 19.0, "fullsky": 30.0}
 FULLSKY_COST = {"18-41MHz": 30.0, "41-64MHz": 41.0, "64-82MHz": 26.0}
+# full-sky bands with one w factorisation (--fullsky-w-bins 1, the imager's earlier table): ~1.3x the 6-bin time
+FULLSKY_COST_ONE_BIN = {"18-41MHz": 37.0, "41-64MHz": 53.0, "64-82MHz": 35.0}
 EXACT_SPLIT_MAX = 100000      # assignments tried by split_targets before it falls back to largest-first
 
 # WSClean options set per run by the pipeline or without effect on the images
@@ -275,9 +277,17 @@ def plan_targets(dirs: Mapping[str, Path], time_identifier: str, sources: Sequen
     targets.append(TargetRequest(name="Zenith", kind="zenith", radec=zenith, products=[
         ProductRequest(str(dirs["allsky"] / f"FullSky_zenith_{band}_{time_identifier}"), "fullsky", config.fullsky,
                        lo, hi, accuracy=config.fullsky_accuracy, w_bins=config.fullsky_w_bins,
-                       cost=FULLSKY_COST.get(band, PRODUCT_COST["fullsky"]))
+                       cost=fullsky_cost(band, config.fullsky_w_bins))
         for band, lo, hi in FULLSKY_BANDS]))
     return targets
+
+
+def fullsky_cost(band: str, w_bins: int) -> float:
+    """Expected GPU seconds of a full-sky band: FULLSKY_COST (measured with 6 w bins, within ~10 % for 4 and 8)
+    or, with one bin, FULLSKY_COST_ONE_BIN, so that the products are still shared evenly between the GPUs."""
+    if w_bins <= 1:
+        return FULLSKY_COST_ONE_BIN.get(band, PRODUCT_COST["fullsky"] * 1.3)
+    return FULLSKY_COST.get(band, PRODUCT_COST["fullsky"])
 
 
 def split_targets(targets: Sequence[TargetRequest], n: int) -> List[List[TargetRequest]]:

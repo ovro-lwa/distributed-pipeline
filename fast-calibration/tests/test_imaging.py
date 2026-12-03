@@ -99,6 +99,18 @@ def test_split_targets_balances_products():
         assert [t.name for t in g] == [t.name for t in targets if t.name in {x.name for x in g}]
 
 
+def test_fullsky_costs_follow_the_w_bins():
+    """With one w bin the full-sky bands cost ~1.3x more: the split uses that table, so the GPUs stay balanced."""
+    dirs = imaging.product_dirs(imaging.Path("/x"))
+    six = imaging.plan_targets(dirs, "d_00h", [], config(), ZEN)[0].products
+    one = imaging.plan_targets(dirs, "d_00h", [], config(fullsky_w_bins=1), ZEN)[0].products
+    bands = [b for b, _, _ in imaging.FULLSKY_BANDS]
+    assert [p.cost for p in six] == [imaging.FULLSKY_COST[b] for b in bands]
+    assert [p.cost for p in one] == [imaging.FULLSKY_COST_ONE_BIN[b] for b in bands]
+    assert all(a.cost > 1.2 * b.cost for a, b in zip(one, six))
+    assert imaging.fullsky_cost("18-41MHz", 4) == imaging.FULLSKY_COST["18-41MHz"]
+
+
 def test_request_json_round_trip(tmp_path):
     targets = imaging.plan_targets(imaging.product_dirs(tmp_path), "d_00h", ["CasA"], config(), ZEN)
     req = ImagingRequest(set_dir=str(tmp_path / "set"), targets=targets)
