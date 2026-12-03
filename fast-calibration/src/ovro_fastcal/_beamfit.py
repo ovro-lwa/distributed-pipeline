@@ -1,17 +1,54 @@
-"""Restoring-beam fits of the GPU imager (numpy and SciPy only).
+"""Restoring-beam fits of the GPU imager (numpy and SciPy only), and the worker processes that run them.
 
 Kept out of ``_gpu_imager`` so that they can run in worker processes that do not import CuPy: the fits are
 Python-heavy (MINPACK with Python callbacks), and in threads of the imager process they hold the GIL that the
-GPU driving thread needs.
+GPU driving thread needs.  The workers are spawned; the imager runs as ``python -m ovro_fastcal._imager_main``
+so that they do not re-import ``_gpu_imager`` (and CuPy) as their main module.  Each worker exits by itself
+within PARENT_POLL_SECONDS once its imager has gone (killed, out of memory), so no fit worker outlives it.
+A PSF reaches a worker as a file on the RAM disk (``fit_beam_file``), not through the executor's pipe: with
+megabyte-sized items in the pipe, a worker that dies leaves the executor's feeder thread blocked on a full pipe
+and the imager hangs at exit (CPython 3.10's ProcessPoolExecutor).
 """
 from __future__ import annotations
 
 import math
+import multiprocessing
+import os
+import threading
+import time
+from concurrent.futures import ProcessPoolExecutor
 from typing import Tuple
 
 import numpy as np
 
-from ttcalx_imager.beam import SIGMA_TO_FWHM, to_fwhm_pa
+PARENT_POLL_SECONDS = 1.0     # how often a worker checks that its imager still runs
+
+
+def _exit_with_parent(parent_pid: int, poll: float) -> None:
+    while os.getppid() == parent_pid:
+        time.sleep(poll)
+    os._exit(1)                                   # reparented: the imager has gone
+
+
+def fit_beam_file(path: str, scale_deg: float, theo_pix: float, box_scale: float = 10.0
+                  ) -> Tuple[float, float, float]:
+    """fit_beam_host of a PSF saved with numpy.save (run in a fit worker)."""
+    return fit_beam_host(np.load(path), scale_deg, theo_pix, box_scale)
+
+
+def worker_init(parent_pid: int, poll: float = PARENT_POLL_SECONDS) -> None:
+    """Initializer of a fit worker: a daemon thread ends the worker once it is no longer `parent_pid`'s child.
+    (Not prctl's parent-death signal: that fires when the thread that spawned the worker ends, and the
+    executor may spawn workers from a restoration thread.)"""
+    if os.getppid() != parent_pid:
+        os._exit(1)
+    threading.Thread(target=_exit_with_parent, args=(parent_pid, poll), name="parent-watch", daemon=True).start()
+
+
+def make_pool(n: int) -> ProcessPoolExecutor:
+    """`n` spawned fit workers (no CUDA state is inherited) that end with this process."""
+    return ProcessPoolExecutor(n, mp_context=multiprocessing.get_context("spawn"), initializer=worker_init,
+                               initargs=(os.getpid(),))
 
 
 def _fit_gaussian_in_box(img: np.ndarray, beam_estimate: float) -> Tuple[float, float, float]:
@@ -23,6 +60,8 @@ def _fit_gaussian_in_box(img: np.ndarray, beam_estimate: float) -> Tuple[float, 
     step bound factor of 1 stays in the local minimum next to the estimate, as GSL lmsder does in WSClean;
     the default bound (100) can jump to a wider minimum in the large boxes."""
     from scipy.optimize import leastsq
+
+    from ttcalx_imager.beam import SIGMA_TO_FWHM, to_fwhm_pa
     h, w = img.shape
     s = (w + h) // 2
     q = img[h // 2:, w // 2:].astype(np.float64)

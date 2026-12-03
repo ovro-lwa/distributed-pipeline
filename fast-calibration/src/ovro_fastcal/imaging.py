@@ -18,6 +18,7 @@ import contextlib
 import json
 import logging
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -326,7 +327,7 @@ def split_targets(targets: Sequence[TargetRequest], n: int) -> List[List[TargetR
 
 
 def _imager_command(config: ImagingConfig, request: str, summary: str) -> List[str]:
-    cmd = [config.gpu_python, "-m", "ovro_fastcal._gpu_imager", request, summary]
+    cmd = [config.gpu_python, "-m", "ovro_fastcal._imager_main", request, summary]
     if config.nice:
         cmd = ["nice", "-n", str(config.nice)] + cmd
     if config.cpu_affinity:
@@ -366,11 +367,23 @@ def _start_imager(config: ImagingConfig, gpu: int, targets: List[TargetRequest],
     names = [os.path.basename(p) for p in planned] or [os.path.basename(p.prefix) for t in targets for p in t.products]
     log.info("GPU %d imaging %s%s: %s", gpu, ", ".join(names), " (then unclaimed others)" if claim_dir else "",
              " ".join(cmd))
+    # own session (process group): _kill_imager stops the imager with its beam-fit workers and their
+    # resource tracker
     proc = subprocess.Popen(cmd, env=_imager_env(config, gpu, config.scratch_dir or tmp),
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
     th = threading.Thread(target=_forward, args=(proc.stdout, f"[gpu{gpu}]"), daemon=True)
     th.start()
     return proc, th, sum_path
+
+
+def _kill_imager(proc: subprocess.Popen) -> None:
+    """SIGKILL an imager started by _start_imager and every process of its group (beam-fit workers, resource
+    tracker), then reap it."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        proc.kill()
+    proc.wait()
 
 
 @contextlib.contextmanager
@@ -445,15 +458,23 @@ def run_imaging(calibrated: Sequence[Any], out_dir: Path, *, date_str: str, lst_
             else:
                 _msread.prepare_stokes_i(items, set_dir, info, config.data_column, config.read_procs)
             open(os.path.join(set_dir, "READY"), "w").close()
-        except Exception:
-            log.exception("Could not prepare the calibrated visibilities for imaging")
+        except BaseException as e:
+            # the imagers run in their own sessions, so a Ctrl-C of the pipeline does not reach them: stop them
+            if isinstance(e, Exception):
+                log.exception("Could not prepare the calibrated visibilities for imaging")
             for _, _, proc, _, _ in procs:
-                proc.kill()
+                _kill_imager(proc)
             raise
         result["timings"]["prepare Stokes I (read / convert)"] = time.time() - t1
         log.info("Stokes-I set of %d subbands ready in %.1f s", len(items), time.time() - t1)
         for gpu, targets, proc, th, sum_path in procs:
-            rc = proc.wait()
+            try:
+                rc = proc.wait()
+            except BaseException:                  # interrupted: the imagers do not outlive the pipeline
+                for _, _, other, _, _ in procs:
+                    if other.poll() is None:
+                        _kill_imager(other)
+                raise
             th.join()
             if rc != 0 or not os.path.exists(sum_path):
                 log.error("GPU imager on GPU %d failed (exit %d)", gpu, rc)

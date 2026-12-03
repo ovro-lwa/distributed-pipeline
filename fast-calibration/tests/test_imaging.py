@@ -111,6 +111,75 @@ def test_fullsky_costs_follow_the_w_bins():
     assert imaging.fullsky_cost("18-41MHz", 4) == imaging.FULLSKY_COST["18-41MHz"]
 
 
+def _run_python(code, timeout=60):
+    import subprocess
+    import sys
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(
+        [os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")]
+        + [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]))
+    return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=timeout, env=env)
+
+
+def test_imager_entry_module_is_light():
+    """A spawned beam-fit worker re-imports its parent's main module as __mp_main__: with the imager's entry
+    module that must not import the GPU engine (CuPy)."""
+    out = _run_python("import runpy, sys\n"
+                      "runpy.run_module('ovro_fastcal._imager_main', run_name='__mp_main__')\n"
+                      "print(sorted(m for m in ('ovro_fastcal._gpu_imager', 'cupy') if m in sys.modules))")
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == "[]"
+
+
+def _gone(pid, seconds=10.0):
+    import time
+    t_end = time.time() + seconds
+    while time.time() < t_end:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                if f.read().rsplit(")", 1)[1].split()[0] in ("Z", "X"):
+                    return True
+        except OSError:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc"), reason="needs /proc")
+def test_beam_fit_workers_end_with_a_killed_imager():
+    """An imager killed with SIGKILL (proc.kill, out of memory) leaves no beam-fit worker behind."""
+    pytest.importorskip("scipy")
+    out = _run_python("import os, signal\n"
+                      "from ovro_fastcal import _beamfit\n"
+                      "pool = _beamfit.make_pool(2)\n"
+                      "pids = set()\n"
+                      "while len(pids) < 2:\n"
+                      "    pids |= {f.result() for f in [pool.submit(os.getpid) for _ in range(8)]}\n"
+                      "print(' '.join(map(str, sorted(pids))), flush=True)\n"
+                      "os.kill(os.getpid(), signal.SIGKILL)\n")
+    pids = [int(x) for x in out.stdout.split()]
+    assert len(pids) == 2, (out.stdout, out.stderr)
+    assert all(_gone(pid) for pid in pids)
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc"), reason="needs /proc")
+def test_kill_imager_stops_its_process_group():
+    import subprocess
+    import sys
+    code = ("import subprocess, sys, time\n"
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "print(p.pid, flush=True)\n"
+            "time.sleep(60)\n")
+    proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, start_new_session=True)
+    child = int(proc.stdout.readline())
+    imaging._kill_imager(proc)
+    proc.stdout.close()
+    assert proc.returncode is not None and _gone(child)
+
+
 def test_request_json_round_trip(tmp_path):
     targets = imaging.plan_targets(imaging.product_dirs(tmp_path), "d_00h", ["CasA"], config(), ZEN)
     req = ImagingRequest(set_dir=str(tmp_path / "set"), targets=targets)
@@ -122,7 +191,7 @@ def test_imager_command_and_env(tmp_path):
     cfg = config(gpu_python="/venv/bin/python", cpu_affinity="0-23", nice=10, extra_env={"X": "1"})
     cmd = imaging._imager_command(cfg, "r.json", "s.json")
     assert cmd[:6] == ["taskset", "-c", "0-23", "nice", "-n", "10"]
-    assert cmd[6:] == ["/venv/bin/python", "-m", "ovro_fastcal._gpu_imager", "r.json", "s.json"]
+    assert cmd[6:] == ["/venv/bin/python", "-m", "ovro_fastcal._imager_main", "r.json", "s.json"]
     env = imaging._imager_env(cfg, 1, str(tmp_path))
     assert env["CUDA_VISIBLE_DEVICES"] == "1" and env["X"] == "1"
     assert env["PYTHONPATH"].split(os.pathsep)[0].endswith("src")
@@ -458,6 +527,47 @@ def test_beam_fits_in_worker_processes_match_threads(monkeypatch):
     monkeypatch.setattr(gi, "BEAM_FIT_PROCESSES", 0)
     in_threads = gi.fit_beams(jobs, 0.01)
     assert in_procs == in_threads == [gi.fit_beam(cp.asarray(p), 0.01, t) for p, t in jobs]
+
+
+def _psfs():
+    yy, xx = np.mgrid[-32:32, -32:32].astype(np.float64)
+    jobs = []
+    for sx, sy, th in ((2.0, 3.5, 0.3), (4.0, 2.5, -0.7), (3.0, 3.0, 0.0)):
+        a = xx * math.cos(th) + yy * math.sin(th)
+        b = -xx * math.sin(th) + yy * math.cos(th)
+        jobs.append((np.exp(-0.5 * (a * a / sx ** 2 + b * b / sy ** 2)).astype(np.float32), 3.0))
+    return jobs
+
+
+@gpu
+def test_beam_fit_error_is_raised_not_taken_for_a_worker_failure(caplog):
+    """An exception of the fit itself comes back as itself; the workers stay in use."""
+    try:
+        with pytest.raises(ValueError):
+            gi.fit_beams([(np.zeros(5, np.float32), 3.0)], 0.01)        # 1-D: not a PSF
+        assert "unavailable" not in caplog.text
+        assert gi.beam_fit_pool() is not None
+        assert gi.fit_beams(_psfs(), 0.01) == [gi.fit_beam_host(p, 0.01, t) for p, t in _psfs()]
+    finally:
+        gi.close_beam_fit_pool()
+
+
+@gpu
+def test_beam_fits_fall_back_to_threads_when_workers_die_or_time_out(caplog):
+    import signal
+    want = [gi.fit_beam_host(p, 0.01, t) for p, t in _psfs()]
+    try:
+        pool = gi.beam_fit_pool()
+        os.kill(pool.submit(os.getpid).result(), signal.SIGKILL)        # a worker killed
+        assert gi.fit_beams(_psfs(), 0.01) == want
+        assert "BrokenProcessPool" in caplog.text and gi.beam_fit_pool() is None     # threads from now on
+        gi.close_beam_fit_pool()
+        caplog.clear()
+        gi.beam_fit_pool()
+        assert gi.fit_beams(_psfs() * 20, 0.01, timeout=0.0) == want * 20
+        assert "not done after 0 s" in caplog.text and gi.beam_fit_pool() is None
+    finally:
+        gi.close_beam_fit_pool()
 
 
 @gpu

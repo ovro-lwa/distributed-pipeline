@@ -1,6 +1,6 @@
 """GPU imaging engine for the calibration QA images (CuPy + cuFINUFFT + ttcalx_imager).
 
-Runs in the GPU imager environment as ``python -m ovro_fastcal._gpu_imager <request.json> <summary.json>``,
+Runs in the GPU imager environment as ``python -m ovro_fastcal._imager_main <request.json> <summary.json>``,
 one process per GPU; ``imaging.run_imaging`` writes the requests, prepares the shared Stokes-I set
 (``_msread``) and reads the JSON summaries (files, per-stage timings).
 
@@ -39,10 +39,13 @@ import logging
 import math
 import os
 import sys
+import tempfile
 import threading
 import time
 from collections import defaultdict
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
@@ -58,7 +61,7 @@ from ttcalx_imager.fits import make_header
 from ttcalx_imager.rotate import measures_uvw, parse_phase_centre, parse_phase_centre_chgcentre
 from ttcalx_imager.weights import WeightGrid
 
-from ._beamfit import fit_beam_host
+from ._beamfit import fit_beam_file, fit_beam_host, make_pool
 from ._msread import ArrayInfo, Subband, load_stokes_i
 from .imaging import CleanSpec, ImagingRequest, ProductRequest
 
@@ -617,33 +620,67 @@ def fit_beam(psf: cp.ndarray, scale_deg: float, theo_pix: float, box_scale: floa
 
 
 _BEAM_POOL: Optional[ProcessPoolExecutor] = None
+_BEAM_POOL_LOCK = threading.Lock()
+_BEAM_POOL_DISABLED = False                       # the workers failed or timed out once: threads from then on
 
 
 def beam_fit_pool() -> Optional[ProcessPoolExecutor]:
-    """BEAM_FIT_PROCESSES worker processes for the restoring-beam fits (spawned once, without CuPy), or None."""
+    """BEAM_FIT_PROCESSES worker processes for the restoring-beam fits (spawned once, without CuPy), or None
+    (BEAM_FIT_PROCESSES = 0, or the workers failed earlier in this process)."""
     global _BEAM_POOL
-    if _BEAM_POOL is None and BEAM_FIT_PROCESSES > 0:
-        import multiprocessing
-        _BEAM_POOL = ProcessPoolExecutor(BEAM_FIT_PROCESSES, mp_context=multiprocessing.get_context("spawn"))
-    return _BEAM_POOL
+    with _BEAM_POOL_LOCK:
+        if _BEAM_POOL is None and BEAM_FIT_PROCESSES > 0 and not _BEAM_POOL_DISABLED:
+            _BEAM_POOL = make_pool(BEAM_FIT_PROCESSES)
+        return _BEAM_POOL
 
 
 def close_beam_fit_pool() -> None:
-    global _BEAM_POOL
-    if _BEAM_POOL is not None:
-        _BEAM_POOL.shutdown()
-        _BEAM_POOL = None
+    global _BEAM_POOL, _BEAM_POOL_DISABLED
+    with _BEAM_POOL_LOCK:
+        if _BEAM_POOL is not None:
+            _BEAM_POOL.shutdown()
+            _BEAM_POOL = None
+        _BEAM_POOL_DISABLED = False
 
 
-def fit_beams(jobs: Sequence[Tuple[np.ndarray, float]], scale_deg: float) -> List[Tuple[float, float, float]]:
+def _discard_beam_fit_pool(pool: ProcessPoolExecutor) -> None:
+    """Stop a broken or stuck pool (its workers terminated) and fit in threads for the rest of the process."""
+    global _BEAM_POOL, _BEAM_POOL_DISABLED
+    with _BEAM_POOL_LOCK:
+        _BEAM_POOL_DISABLED = True
+        if _BEAM_POOL is pool:
+            _BEAM_POOL = None
+    for p in list((getattr(pool, "_processes", None) or {}).values()):   # a stuck fit never returns
+        p.terminate()
+    pool.shutdown(wait=False, cancel_futures=True)
+
+
+def fit_beams(jobs: Sequence[Tuple[np.ndarray, float]], scale_deg: float,
+              timeout: Optional[float] = None) -> List[Tuple[float, float, float]]:
     """fit_beam_host of each (host PSF, theoretical beam [px]): in the worker processes (the same results), or
-    in threads if there are none or they fail."""
+    in threads if there are none, or if they died or did not finish within `timeout` seconds (default
+    BEAM_FIT_TIMEOUT).  An exception raised by a fit itself is raised here."""
     pool = beam_fit_pool()
     if pool is not None:
-        try:
-            return list(pool.map(fit_beam_host, [j[0] for j in jobs], [scale_deg] * len(jobs), [j[1] for j in jobs]))
-        except Exception:                     # e.g. a worker killed: fit here
-            log.warning("Beam-fit worker processes failed; fitting in threads", exc_info=True)
+        timeout = BEAM_FIT_TIMEOUT if timeout is None else timeout
+        with tempfile.TemporaryDirectory(prefix="fastcal_beamfit_", dir=BEAM_FIT_DIR) as d:
+            paths = [os.path.join(d, f"{i}.npy") for i in range(len(jobs))]
+            for path, (p, _) in zip(paths, jobs):
+                np.save(path, p)
+            try:
+                futures = [pool.submit(fit_beam_file, path, scale_deg, t) for path, (_, t) in zip(paths, jobs)]
+                deadline = time.monotonic() + timeout
+                return [f.result(timeout=max(deadline - time.monotonic(), 0.0)) for f in futures]
+            except BrokenProcessPool as e:                 # a worker died (killed, out of memory)
+                why = f"{type(e).__name__}: {e}"
+            except FutureTimeout:
+                why = f"not done after {timeout:.0f} s"
+            except RuntimeError as e:                      # submit after a concurrent discard; else the fit's own
+                if "after shutdown" not in str(e):
+                    raise
+                why = f"{type(e).__name__}: {e}"
+            log.warning("Beam-fit worker processes unavailable (%s); fitting in threads from now on", why)
+            _discard_beam_fit_pool(pool)                   # before the files go: no worker still reads them
     with ThreadPoolExecutor(min(BEAM_FIT_THREADS, len(jobs)) or 1) as tp:
         return list(tp.map(lambda j: fit_beam_host(j[0], scale_deg, j[1]), jobs))
 
@@ -707,6 +744,10 @@ MAX_JOINED_CHANNELS = 64
 BEAM_FIT_THREADS = 8
 # worker processes for the restoring-beam fits (0: threads of the imager process, as before)
 BEAM_FIT_PROCESSES = 4
+# a batch of fits (one product's channels) not done in the workers after this long is fitted in threads
+BEAM_FIT_TIMEOUT = 300.0
+# where the PSFs are handed to the fit workers (RAM disk; None: the system's temporary directory)
+BEAM_FIT_DIR = "/dev/shm" if os.path.isdir("/dev/shm") else None
 # images at least this large use one small-inversion size for all their channels
 SHARED_INVERSION_MIN_SIZE = 2048
 # samples are kept across major cycles for images up to this size, leaving this much device memory free
@@ -1431,7 +1472,7 @@ def run(req: ImagingRequest) -> Dict:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
     if len(argv) != 2:
-        print("usage: python -m ovro_fastcal._gpu_imager <request.json> <summary.json>", file=sys.stderr)
+        print("usage: python -m ovro_fastcal._imager_main <request.json> <summary.json>", file=sys.stderr)
         return 2
     logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
