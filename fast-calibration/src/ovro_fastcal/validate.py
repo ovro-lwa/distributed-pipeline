@@ -768,10 +768,10 @@ def compare_flagversions(ref: ResultDir, cand: ResultDir) -> Dict[str, Any]:
     fr, fc = rdirs[0], cdirs[0]
 
     def version_list(d: Path, res: ResultDir) -> List[str]:
-        """Version names and comments; the autosave time of day is run-specific."""
+        """Version names and comments; the autosave date and time are run-specific (runs across midnight)."""
         f = d / "FLAG_VERSION_LIST"
-        return [re.sub(r"\d{2}:\d{2}:\d{2}", "<TIME>", res.normalise(x)) for x in f.read_text().splitlines()] \
-            if f.is_file() else []
+        return [re.sub(r"(\d{4}-\d{2}-\d{2}|<DATE>) \d{2}:\d{2}:\d{2}", "<DATETIME>", res.normalise(x))
+                for x in f.read_text().splitlines()] if f.is_file() else []
 
     out: Dict[str, Any] = {"list_ref": version_list(fr, ref), "list_cand": version_list(fc, cand), "versions": {}}
     out["list_equal"] = out["list_ref"] == out["list_cand"]

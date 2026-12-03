@@ -415,3 +415,24 @@ def test_date_obs_is_part_of_the_image_geometry() -> None:
     assert v.compare_wcs(h, c) == []
     c["DATE-OBS"] = "2026-12-02T02:09:09.0"
     assert any("DATE-OBS" in x for x in v.compare_wcs(h, c))
+
+
+def test_flag_version_list_ignores_the_autosave_date_and_time(tmp_path):
+    """Two runs on either side of midnight: the same versions, autosave stamps of different days."""
+    pytest.importorskip("casacore")
+    from ovro_fastcal.validate import ResultDir, compare_flagversions
+
+    def result(name, lines):
+        root = tmp_path / name
+        fv = root / "ms" / "fullband_calibration_2026-12-02_23h.ms.flagversions"
+        fv.mkdir(parents=True)
+        (fv / "FLAG_VERSION_LIST").write_text("".join(f"{x}\n" for x in lines))
+        return ResultDir(root, "2026-12-02", "23h")
+
+    ref = result("ref", ["flagdata_1 : Flags autosave on 2026-12-02 23:53:19",
+                         "applycal_1 : Flags autosave on 2026-12-02 23:55:33"])
+    same = result("same", ["flagdata_1 : Flags autosave on 2026-12-03 00:02:09",
+                           "applycal_1 : Flags autosave on 2026-12-03 00:03:10"])
+    other = result("other", ["flagdata_1 : Flags autosave on 2026-12-02 23:54:00"])
+    assert compare_flagversions(ref, same)["list_equal"]
+    assert not compare_flagversions(ref, other)["list_equal"]
