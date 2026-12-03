@@ -1395,6 +1395,7 @@ class V3Batch:
             raise RuntimeError(f"V3_AOFLAG {self.band}MHz batch{self.batch} failed (rc={rc}): "
                                f"{out_file.read_text()[-2000:]}")
         stats = json.loads((cdir / "aoflag_stats.json").read_text())
+        stats["engine"] = "cpu"
         stats["strategy"] = self.pl.cal.aoflagger_strategy
         stats["short_time_axis"] = len(saved) < self.v3.aoflag_min_snaps
         log.info("V3_AOFLAG %sMHz batch%d: %s", self.band, self.batch, json.dumps(stats))

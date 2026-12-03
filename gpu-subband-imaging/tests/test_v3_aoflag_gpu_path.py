@@ -246,6 +246,23 @@ def test_gpu_success_returns_the_engine_stats():
     assert b._aof_fallback is None
 
 
+def test_cpu_flagger_stats_name_the_engine(tmp_path):
+    """The CPU flagger's stats (the run record's aoflag.stats) carry engine "cpu", as the GPU's carry "gpu"."""
+    fake = tmp_path / "python"                            # stands in for v3.aoflag_python running aoflag_hour
+    fake.write_text('#!/bin/sh\necho \'{"n_snap": 2, "flag_frac_after": 0.1}\' > "$6"\n')
+    fake.chmod(0o755)
+    cdir = tmp_path / "copies"
+    cdir.mkdir()
+    b = SimpleNamespace(band=55, batch=0, _aoflag_proc=None, _kill_aoflag=lambda: None,
+                        v3=SimpleNamespace(aoflag_python=str(fake), aoflag_procs=2, aoflag_timeout_s=60.0,
+                                           aoflag_min_snaps=60),
+                        pl=SimpleNamespace(cal=SimpleNamespace(aoflagger_strategy="s.lua"),
+                                           env=SimpleNamespace(dev_env="/nonexistent")))
+    saved = [SimpleNamespace(slot=tmp_path / f"{k}.slot") for k in range(2)]
+    stats = V3Batch._aoflag_hour(b, cdir, saved)
+    assert (stats["engine"], stats["n_snap"], stats["strategy"], stats["short_time_axis"]) == ("cpu", 2, "s.lua", True)
+
+
 def test_fill_failure_drops_the_buffer(tmp_path):
     p, _ = _write(tmp_path, 0, 0)
     buf = agp.HourFlagBuffer.for_slot(tmp_path / "buf", 1, p)
