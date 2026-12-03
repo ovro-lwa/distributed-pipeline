@@ -138,6 +138,18 @@ def test_cleanup_stale_removes_flag_buffers_of_dead_workers(tmp_path):
     assert live.exists() and other.exists()
 
 
+def test_cleanup_stale_removes_camera_flag_buffers_of_dead_workers(tmp_path):
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    dead = tmp_path / f"gsi_cam_{p.pid}_82_06h"
+    live = tmp_path / f"gsi_cam_{os.getpid()}_82_07h"
+    for d in (dead, live):
+        d.mkdir()
+        (d / "mask.u8").write_bytes(b"x")
+    removed = slots.cleanup_stale(tmp_path)
+    assert removed == [str(dead)] and not dead.exists() and live.exists()
+
+
 def test_cleanup_stale_removes_fresh_files_of_an_interrupted_detach(tmp_path):
     """A worker killed inside SlotRing.detach leaves <slot>.fresh; the next ring's cleanup removes it (dead pid
     only, regular files only)."""

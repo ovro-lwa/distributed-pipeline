@@ -55,8 +55,9 @@ HEADER_ALIGN = 4096
 SHM_ROOT = "/dev/shm"
 # gsi3_<pid>_<ring>_<k>; gsi3_<pid>_<k> (the first layout) is cleaned up as well
 _NAME = re.compile(r"gsi3_(\d+)_(\d+)(?:_(\d+))?")
-# v3.aoflag_engine gpu: a batch's flag buffer and kept slots, gsi_aof_<pid>_<band>_b<batch> (a directory)
-_AOF_NAME = re.compile(r"gsi_aof_(\d+)_\d+_b\d+")
+# v3.aoflag_engine gpu: a batch's flag buffer and kept slots, gsi_aof_<pid>_<band>_b<batch> (a directory); camera
+# mode two-stage: a band-hour's flag buffer, gsi_cam_<pid>_<band>_<LST>h (a directory)
+_AOF_NAME = re.compile(r"gsi_aof_(\d+)_\d+_b\d+|gsi_cam_(\d+)_\d+_\d\dh")
 _RING_IDS = itertools.count()
 
 # SnapArrays array fields, in file order (small first, DATA and FLAG last)
@@ -305,8 +306,9 @@ def _pid_alive(pid: int) -> bool:
 
 def cleanup_stale(root: PathLike = SHM_ROOT) -> List[str]:
     """Remove our gsi3_<pid>_... slot files (with their .peelsol directories and the .fresh files of a
-    SlotRing.detach interrupted by the worker's death) and gsi_aof_<pid>_... flag-buffer directories
-    (v3.aoflag_engine gpu) whose pid is gone; returns the removed paths.
+    SlotRing.detach interrupted by the worker's death), gsi_aof_<pid>_... flag-buffer directories
+    (v3.aoflag_engine gpu) and gsi_cam_<pid>_... flag-buffer directories (camera two-stage) whose pid is gone;
+    returns the removed paths.
 
     Only entries of this uid, with an exact name, whose pid does not run.  Race (accepted):
     if the pid of a crashed worker has been reused by a live process, its stale slots stay
@@ -326,7 +328,7 @@ def cleanup_stale(root: PathLike = SHM_ROOT) -> List[str]:
                 st = os.lstat(p)
             except FileNotFoundError:
                 continue
-            pid = int(a.group(1))
+            pid = int(a.group(1) or a.group(2))
             if (stat.S_ISDIR(st.st_mode) and st.st_uid == uid and pid != os.getpid()
                     and not _pid_alive(pid)):
                 shutil.rmtree(p, ignore_errors=True)

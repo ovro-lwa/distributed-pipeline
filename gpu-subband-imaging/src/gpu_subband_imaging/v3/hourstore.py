@@ -942,6 +942,81 @@ def records_from_snap(snap, ra: Optional[float] = None, dec: Optional[float] = N
     return rec
 
 
+# ----------------------------------------------------------------------------- camera mode (gsi v6)
+# A camera-mode record is built from the peeled snapshot with its INPUT flags (before the streaming flagger's
+# mask) and carries three bit planes over (cross row, channel): cam_bits (the camera's final mask), zero_bits
+# (XX == 0 and YY == 0) and vflag_bits (XY or YX flagged).  derive_record drops a mask's cells from it and gives
+# exactly the record records_from_snap builds from the snapshot with that mask OR-ed into its 4 correlations:
+# the camera's own products use cam_bits, the two-stage products the whole-hour AOFlagger mask.
+CAMERA_PLANES = ("cam_bits", "zero_bits", "vflag_bits")
+
+
+def camera_planes(snap, cam_mask: np.ndarray) -> Dict[str, np.ndarray]:
+    """The bit planes of a camera record: cam_mask (n_cross, nchan) bool is the camera's final mask of the
+    snapshot's cross-correlation rows (in row order)."""
+    keep = np.asarray(snap.antenna1) != np.asarray(snap.antenna2)
+    d = np.asarray(snap.data)[keep]
+    f = np.asarray(snap.flag)[keep]
+    cam = np.asarray(cam_mask, bool)
+    if cam.shape != d.shape[:2]:
+        raise ValueError(f"camera mask {cam.shape} does not match the snapshot's cross rows {d.shape[:2]}")
+    zero = (d[:, :, 0] == 0) & (d[:, :, 3] == 0)
+    return dict(cam_bits=pack_mask(cam), zero_bits=pack_mask(zero), vflag_bits=pack_mask(f[:, :, 1] | f[:, :, 2]))
+
+
+def derive_record(rec: Record, extra: np.ndarray) -> Record:
+    """``rec`` (a camera record: input flags + bit planes) with the (cross row, channel) cells of ``extra``
+    (bool, ok's shape) flagged: I, V and ok reduced, n, flagfrac, zero_frac and extra.n_v_only_flag recomputed
+    (zero_bits / vflag_bits).  The planes are not carried over.  Equal to the record of the snapshot with
+    ``extra`` OR-ed into its 4 correlations."""
+    for k in ("zero_bits", "vflag_bits"):
+        if k not in rec.arrays:
+            raise GSIVError(f"{rec.stem}: not a camera record (no {k})")
+    shape = tuple(rec.meta["ok_shape"])
+    extra = np.asarray(extra, bool)
+    if extra.shape != shape:
+        raise GSIVError(f"{rec.stem}: mask {extra.shape} does not match the record's {shape}")
+    ok = rec.ok()
+    keep = ~extra[ok]                                   # over the kept samples, in their (row, channel) order
+    ok2 = ok & ~extra
+    zero = unpack_mask(rec.arrays["zero_bits"], shape)
+    vflag = unpack_mask(rec.arrays["vflag_bits"], shape)
+    n2 = int(ok2.sum())
+    meta = dict(rec.meta)
+    meta.update(n=n2, flagfrac=float(1.0 - ok2.mean()) if ok2.size else 1.0,
+                zero_frac=float((zero & ok2).sum() / n2) if n2 else 1.0,
+                extra=dict(meta.get("extra") or {}, n_v_only_flag=int((ok2 & vflag).sum())))
+    arrays = {k: v for k, v in rec.arrays.items() if k not in CAMERA_PLANES}
+    arrays["I"] = np.ascontiguousarray(np.asarray(rec.arrays["I"])[keep])
+    if "V" in rec.arrays:
+        arrays["V"] = np.ascontiguousarray(np.asarray(rec.arrays["V"])[keep])
+    arrays["ok_bits"] = pack_mask(ok2)
+    return Record(meta, arrays, dict(rec.entry))
+
+
+def camera_mask(rec: Record) -> np.ndarray:
+    """The camera's final mask (cross row, channel) stored with a camera record."""
+    if "cam_bits" not in rec.arrays:
+        raise GSIVError(f"{rec.stem}: not a camera record (no cam_bits)")
+    return unpack_mask(rec.arrays["cam_bits"], tuple(rec.meta["ok_shape"]))
+
+
+def read_for_products(path: PathLike, stems: Sequence[str]) -> Dict[str, Record]:
+    """The newest record of each of ``stems`` in a GSIV file that a writer may still append to (memory-mapped,
+    without the crc pass; a torn tail -- a record being appended -- is ignored).  Raises GSIVError naming the
+    stems without a record."""
+    _, _, recs = read_records(path, backend="memmap", verify=False, strict=False)
+    want = set(stems)
+    out: Dict[str, Record] = {}
+    for r in recs:
+        if r.stem in want:
+            out[r.stem] = r
+    missing = sorted(want - set(out))
+    if missing:
+        raise GSIVError(f"{path}: no record for {len(missing)} stem(s): {missing[:5]}")
+    return out
+
+
 def header_for(band: int, date: str, group: str, phase_centre: Optional[str], run_label: str = "",
                mode: str = "iv", **extra) -> Dict[str, Any]:
     return dict(format=FORMAT, version=VERSION, mode=mode, band=int(band), date=str(date), group=str(group),

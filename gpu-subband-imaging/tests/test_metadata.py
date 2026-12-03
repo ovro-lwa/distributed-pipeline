@@ -61,7 +61,9 @@ def test_run_metadata_pipeline_block_is_13405ce_at_defaults(tmp_path, monkeypatc
     cfg = replace(cfg, pipeline=replace(cfg.pipeline, output_root=str(tmp_path)))
     monkeypatch.setenv("GSI_CODE_VERSION", "abc123")
     data = json.loads(write_run_metadata(cfg, str(CONFIG), "running").read_text())
-    assert set(data["pipeline"]) == {f.name for f in fields(PipelineConfig)} - {"v3", "dispatch_band_order"}
+    # hour mode: no camera-mode keys ("mode", "camera") either
+    assert set(data["pipeline"]) == {f.name for f in fields(PipelineConfig)} - {"v3", "dispatch_band_order", "mode",
+                                                                                 "camera"}
     assert list(data["pipeline"]["peel"]) == sorted(PEEL_13405CE)          # sort_keys
     assert data["pipeline"]["peel"] == json.loads(json.dumps(cfg.pipeline.peel.as_dict()))
     peel = PeelParams(**dict(vars(cfg.pipeline.peel), fast_kernels=True))
@@ -73,3 +75,11 @@ def test_run_metadata_pipeline_block_is_13405ce_at_defaults(tmp_path, monkeypatc
     cfg3 = replace(cfg, pipeline=replace(cfg.pipeline, dispatch_band_order=[82, 23]))
     assert json.loads(write_run_metadata(cfg3, str(CONFIG), "running").read_text())["pipeline"][
         "dispatch_band_order"] == [82, 23]
+
+
+
+def test_camera_mode_run_record_has_its_settings(tmp_path):
+    from gpu_subband_imaging.metadata import pipeline_dict
+    from test_camera_config import _write
+    d = pipeline_dict(Config.load(_write(tmp_path, camera=dict(two_stage=True))).pipeline)
+    assert d["mode"] == "camera" and d["camera"]["two_stage"] is True
