@@ -246,6 +246,95 @@ def test_gpu_success_returns_the_engine_stats():
     assert b._aof_fallback is None
 
 
+def _setup_batch(engine_request, keep="disk"):
+    b = SimpleNamespace(
+        band=55, batch=3, _aofbuf=None, _aof_keep_dir=None, _aof_root=None, _aof_fills=[], _aof_filler=None,
+        _aof_fallback=None, engine=SimpleNamespace(request=engine_request),
+        v3=SimpleNamespace(ram_reserve_gb=0.0, aoflag_gpu_keep=keep, aoflag_gpu_fill_threads=1,
+                           aoflag_gpu_module="/m/aoflag_gpu.py", aoflag_gpu_pin="cb50580"),
+        pl=SimpleNamespace(cal=SimpleNamespace(aoflagger_strategy="s.lua")))
+    b._aofgpu_drop = lambda why: V3Batch._aofgpu_drop(b, why)
+    b._aofgpu_check = lambda: V3Batch._aofgpu_check(b)
+    return b
+
+
+@pytest.fixture
+def shm(tmp_path, monkeypatch):
+    """slots.SHM_ROOT in tmp_path; the RAM reservation calls recorded instead of written to /dev/shm."""
+    root = tmp_path / "shm"
+    root.mkdir()
+    monkeypatch.setattr(slots, "SHM_ROOT", str(root))
+    extras = []
+    monkeypatch.setattr(memory, "reserve_extra", lambda name, nbytes, root="/dev/shm": extras.append(nbytes))
+    monkeypatch.setattr(memory, "reserved_by_others", lambda *a: 0.0)
+    return root, extras
+
+
+def test_unavailable_flagger_falls_back_before_any_shm_is_allocated(tmp_path, shm, caplog):
+    """The engine's aoflag_check fails (e.g. the venv's TTCalX has no GPU AOFlagger): the CPU flagger runs and
+    no flag buffer is reserved, allocated or filled."""
+    root, extras = shm
+    p, _ = _write(tmp_path, 0, 0)
+    seen = []
+
+    def engine(op, timeout, **req):
+        seen.append(op)
+        raise RuntimeError("gsi v3 engine aoflag_check: FlaggerUnavailable('ttcalx_imager.aoflag_gpu: "
+                           "ModuleNotFoundError: No module named ttcalx_imager.aoflag_gpu')")
+
+    b = _setup_batch(engine)
+    with caplog.at_level(logging.WARNING):
+        V3Batch._aofgpu_setup(b, 360, p, tmp_path / "copies")
+    assert seen == ["aoflag_check"]
+    assert b._aofbuf is None and b._aof_keep_dir is None
+    assert "FlaggerUnavailable" in b._aof_fallback
+    assert list(root.iterdir()) == []                         # nothing allocated in /dev/shm
+    assert all(x == 0 for x in extras)                        # nothing reserved
+    msg = [r.getMessage() for r in caplog.records if "V3_AOFLAG_GPU" in r.getMessage()]
+    assert any("FlaggerUnavailable" in m and "-> the CPU flagger runs" in m for m in msg)
+
+
+def test_available_flagger_gets_the_buffer(tmp_path, shm):
+    root, extras = shm
+    p, _ = _write(tmp_path, 0, 0)
+    seen = {}
+
+    def engine(op, timeout, **req):
+        seen.update(req, op=op)
+        return dict(status="ok", kernels=dict(source_sha256="cb50580775b5" + "0" * 52, package_version="0.5.1"))
+
+    b = _setup_batch(engine)
+    V3Batch._aofgpu_setup(b, 3, p, tmp_path / "copies")
+    assert (seen["op"], seen["module"], seen["pin"], seen["strategy"]) == \
+        ("aoflag_check", "/m/aoflag_gpu.py", "cb50580", "s.lua")
+    assert b._aofbuf is not None and b._aof_fallback is None and b._aof_keep_dir is None
+    assert b._aof_root.parent == root and (b._aof_root / "amp.f32").exists()
+    assert extras == [b._aofbuf.nbytes()]
+    b._aofgpu_drop(None)
+
+
+def test_check_flagger_needs_cupy_and_the_kernel_source(tmp_path, monkeypatch):
+    """check_flagger (the engine's aoflag_check): no CuPy -> FlaggerUnavailable; with CuPy, a module whose kernel
+    source is missing (a wheel without aoflag_gpu.cu) is refused."""
+    import builtins
+    real_import = builtins.__import__
+
+    def no_cupy(name, *a, **k):
+        if name == "cupy" or name.startswith("cupy."):
+            raise ImportError("No module named 'cupy'")
+        return real_import(name, *a, **k)
+
+    monkeypatch.setattr(builtins, "__import__", no_cupy)
+    with pytest.raises(agp.FlaggerUnavailable, match="CuPy"):
+        agp.check_flagger(_fake_module(tmp_path, "good2", FAKE))
+    monkeypatch.setattr(builtins, "__import__", real_import)
+    nocu = _fake_module(tmp_path, "nocu", FAKE.replace(
+        'def source_sha256():\n    return "abcdef0123456789" * 4',
+        'def source_sha256():\n    open(__file__ + ".missing.cu").read()'))
+    with pytest.raises(agp.FlaggerUnavailable, match="kernel source"):
+        agp.load_flagger(nocu)
+
+
 def test_cpu_flagger_stats_name_the_engine(tmp_path):
     """The CPU flagger's stats (the run record's aoflag.stats) carry engine "cpu", as the GPU's carry "gpu"."""
     fake = tmp_path / "python"                            # stands in for v3.aoflag_python running aoflag_hour

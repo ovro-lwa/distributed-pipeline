@@ -43,6 +43,10 @@ from ..config import v3_params
 
 log = logging.getLogger("gsi.worker")
 
+# v3.aoflag_engine gpu: the engine's answer to aoflag_check (a module import, no GPU work) comes in ~1 s; an engine
+# request that times out kills the engine, so this is generous
+AOFLAG_CHECK_TIMEOUT_S = 300.0
+
 
 @dataclass
 class Item:
@@ -1268,12 +1272,28 @@ class V3Batch:
         log.info("timing %sMHz batch%d stamp=%s phase=aoflag_buffer elapsed=%.3f s", self.band, self.batch,
                  stamp, dt)
 
+    def _aofgpu_check(self) -> None:
+        """v3.aoflag_engine gpu: ask the engine whether it can run the GPU flagger (module, kernel source, strategy,
+        pin; no GPU work).  Raises RuntimeError with the engine's reason (e.g. FlaggerUnavailable) if not."""
+        if self.engine is None:
+            raise RuntimeError("GPU flagger unavailable: no engine")
+        try:
+            r = self.engine.request("aoflag_check", timeout=AOFLAG_CHECK_TIMEOUT_S, module=self.v3.aoflag_gpu_module,
+                                    strategy=self.pl.cal.aoflagger_strategy, pin=self.v3.aoflag_gpu_pin)
+        except Exception as e:
+            raise RuntimeError(f"GPU flagger unavailable: {e}") from e
+        k = r.get("kernels") or {}
+        log.info("V3_AOFLAG_GPU %sMHz batch%d: kernels %s (ttcalx_imager %s, commit %s) in %s", self.band,
+                 self.batch, str(k.get("source_sha256"))[:12], k.get("package_version"), k.get("git_commit"),
+                 k.get("module"))
+
     def _aofgpu_setup(self, n: int, slot: Path, cdir: Path) -> None:
         """v3.aoflag_engine gpu, at the first peeled slot: the flag buffer, and where the peeled slots are kept.
 
-        Both live in /dev/shm and are registered with the node's RAM reservations (memory.reserve_extra), so
-        another band-hour on the node counts them; /dev/shm must hold them, plus what the other gsi processes
-        on the node reserved, plus v3.ram_reserve_gb."""
+        First the engine is asked whether it can run the GPU flagger (_aofgpu_check): if not, the CPU flagger
+        runs and nothing is reserved or allocated.  Buffer and kept slots live in /dev/shm and are registered with
+        the node's RAM reservations (memory.reserve_extra), so another band-hour on the node counts them; /dev/shm
+        must hold them, plus what the other gsi processes on the node reserved, plus v3.ram_reserve_gb."""
         from . import aoflag_gpu_path, memory, slots
         t0 = time.perf_counter()
         root = Path(slots.SHM_ROOT) / f"gsi_aof_{os.getpid()}_{self.band}_b{self.batch}"
@@ -1282,6 +1302,7 @@ class V3Batch:
         self._aof_fallback = None
         reserve = self.v3.ram_reserve_gb * 1e9
         try:
+            self._aofgpu_check()
             hdr = slots.read_header(slot)
             slot_bytes = int(hdr["nbytes"])
             n_rows, nchan = (int(x) for x in hdr["arrays"]["data"]["shape"][:2])

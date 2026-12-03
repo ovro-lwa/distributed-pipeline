@@ -294,6 +294,12 @@ def load_flagger(module_file: str = "", strategy: Optional[str] = None, pin: str
         _FLAGGERS[key] = ag
     if not hasattr(ag, "flag_hour_amp"):
         raise FlaggerUnavailable(f"{key} has no flag_hour_amp (TTCalX without the GPU AOFlagger amplitude entry)")
+    if hasattr(ag, "source_sha256"):
+        try:
+            ag.source_sha256()                   # reads aoflag_gpu.py and the CUDA source aoflag_gpu.cu
+        except OSError as e:
+            raise FlaggerUnavailable(f"{key}: kernel source not readable ({e}); an install without aoflag_gpu.cu "
+                                     f"(a TTCalX < 0.5.1 wheel or non-editable install)?") from e
     if strategy and hasattr(ag, "check_strategy"):
         try:
             ag.check_strategy(strategy)
@@ -307,6 +313,21 @@ def load_flagger(module_file: str = "", strategy: Optional[str] = None, pin: str
             raise FlaggerUnavailable(f"{key}: kernels (source {str(prov.get('source_sha256'))[:12]}, commit "
                                      f"{prov.get('git_commit')}) do not match v3.aoflag_gpu_pin {pin!r}")
     return ag
+
+
+def check_flagger(module_file: str = "", strategy: Optional[str] = None, pin: str = "") -> Dict:
+    """Whether this (the engine's) environment can run the GPU flagger, without any GPU work: CuPy imports and
+    sees a device, and load_flagger accepts the module (entry point, kernel source, strategy, pin).  Returns the
+    kernels' provenance; raises FlaggerUnavailable.  The worker asks this before it allocates the band-hour's flag
+    buffer, so a missing or unpinned flagger falls back to the CPU flagger before /dev/shm is filled."""
+    try:
+        import cupy as cp
+        n_dev = cp.cuda.runtime.getDeviceCount()
+    except Exception as e:
+        raise FlaggerUnavailable(f"CuPy / CUDA: {type(e).__name__}: {e}") from e
+    if n_dev < 1:
+        raise FlaggerUnavailable("no CUDA device")
+    return kernel_provenance(load_flagger(module_file, strategy, pin))
 
 
 def use_kernel_cache() -> str:

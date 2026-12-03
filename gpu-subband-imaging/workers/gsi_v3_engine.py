@@ -667,6 +667,14 @@ class Engine:
         stats["engine_s"] = round(time.perf_counter() - t0, 2)
         return dict(status="ok", stats=stats)
 
+    def op_aoflag_check(self, q):
+        """v3.aoflag_engine gpu, before the worker allocates a band-hour's flag buffer: can this engine run the GPU
+        flagger (q.module or the installed ttcalx_imager.aoflag_gpu, checked against q.strategy and q.pin)?  Loads
+        the module only, no GPU work; FlaggerUnavailable goes back to the worker, which then runs the CPU flagger."""
+        from gpu_subband_imaging.v3 import aoflag_gpu_path as agp
+        prov = agp.check_flagger(q.get("module") or "", q.get("strategy"), q.get("pin") or "")
+        return dict(status="ok", kernels=prov)
+
     def op_info(self, q):
         import resource
         with self.store_lock:
@@ -752,7 +760,8 @@ def main() -> int:
     out.reply(dict(id=0, status="ready", pid=os.getpid(), backend=backend.name,
                    imager=getattr(ttcalx_imager, "__file__", "?"), host=os.uname().nodename))
     ops = dict(store_open=eng.op_store_open, image_slot=eng.op_image_slot, spill=eng.op_spill,
-               hour=eng.op_hour, info=eng.op_info, aoflag=eng.op_aoflag)
+               hour=eng.op_hour, info=eng.op_info, aoflag=eng.op_aoflag,
+               aoflag_check=eng.op_aoflag_check)
     for line in sys.stdin:
         if not line.strip():
             continue

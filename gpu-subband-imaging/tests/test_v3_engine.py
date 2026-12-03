@@ -651,3 +651,16 @@ def test_hour_input_does_not_depend_on_the_record_arrival_order(tmp_path, monkey
     assert ref[2][2]["I"] == rerun.arrays["I"].tobytes()     # the newest record of stems[2]
     for name, x in inputs.items():
         assert x == ref, name
+
+
+def test_aoflag_check_reports_an_unavailable_flagger(tmp_path):
+    """v3.aoflag_engine gpu: the worker asks aoflag_check before it allocates a flag buffer; an engine that cannot
+    run the GPU flagger (here: no device, no such module) answers FlaggerUnavailable and keeps serving."""
+    c = _client()
+    try:
+        with pytest.raises(engine_client.EngineError, match="FlaggerUnavailable"):
+            c.request("aoflag_check", timeout=60, module=str(tmp_path / "missing.py"), strategy=None, pin="")
+        assert c.alive and c.restarts == 0
+        assert c.request("info", timeout=60)["status"] == "ok"
+    finally:
+        c.close()
