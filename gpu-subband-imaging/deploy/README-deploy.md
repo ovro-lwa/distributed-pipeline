@@ -13,6 +13,7 @@ control host needs passwordless SSH to every worker in `cluster.yaml`.
 | TTCalX (Julia) | `env.ttcalx`, `env.julia_bin`, `env.shared_depot` in `pipeline.yaml` (`GSI_TTCALX_DIR`, `GSI_JULIA_BIN`, `GSI_SHARED_DEPOT` override) | TTCalX `gsi-v2` (748884a) |
 | imager venv | `hour_imaging.ttcalx_image` (`<venv>/bin/ttcalx-image`); its `python` runs the snapshot imager unless `imaging.gpu_python` is set | `ttcalx_imager` of TTCalX `gsi-v2` |
 | fpack | `env.dev_env` (`<dev_env>/bin/fpack`) | |
+| bad-antenna lookup (MNC anthealth) | `env.badants_python` (default `<dev_env>/bin/python`); `deploy/nightly/etcd_ok.sh`: argument or `GSI_BADANTS_PYTHON` | `/opt/devel/pipeline/envs/deployment/bin/python` (since 2026-12-03) |
 
 The env script (`/opt/devel/pipeline/gsi-v2/gsi_env.sh` in production) activates the conda env and
 exports `GSI_HOME`, `PYTHONPATH=$GSI_HOME/src`, `GSI_WORKER_SH`, the worker pinning

@@ -2,6 +2,29 @@
 
 Earlier versions (v1-v4): the "Versions" table in [README.md](README.md).
 
+## Bad-antenna lookup interpreter (`fix/badants-deployment-python` on gsi-v5; 2026-12-03)
+
+By 2026-12-02 the development env's etcd3 client failed (`ConnectionFailedError: etcd connection failed`), so
+the anthealth lookup through `<env.dev_env>/bin/python` gave no list: a batch that looked it up ran with no bad
+antennas flagged and nothing said so, and `etcd_ok.sh` held the nightly. The deployment env answers.
+
+| change | default | v5, v5.1 and v5.1-aoflag-gpu templates |
+|---|---|---|
+| `env.badants_python`: the interpreter for the MNC anthealth lookup (the workers' per-batch lookup and the nightly's pinned list, `run_nightly_lst.py`) | `""` = `<env.dev_env>/bin/python` (as before) | `/opt/devel/pipeline/envs/deployment/bin/python` |
+| `deploy/nightly/etcd_ok.sh [python]`: the nightly gate's interpreter, the argument, else `GSI_BADANTS_PYTHON` | the deployment env (was the development env) | |
+
+Always on:
+
+- The lookup runs with HOME, XDG_CACHE_HOME and XDG_CONFIG_HOME in `$GSI_BADANTS_HOME`, default
+  `<tmp>/gsi-badants-<user>` (astropy writes `~/.astropy`; a full home made the lookup fail), and each attempt
+  times out after 120 s (the worker's lookup had no timeout).
+- A failed lookup, or one that answers with no bad antennas, is a `WARNING:` line in the worker log (with the
+  tail of the interpreter's output); the batch goes on without bad antennas, as before. A successful lookup
+  logs the list and the anthealth record it came from.
+- v3 `hour_source: memory`: provenance.json `v3.bad_antennas` records where the batch's list came from
+  (`config cal.badants`, or the lookup's interpreter, record MJD, count, error).
+- `pipeline.env.dev_env` is unchanged: AOFlagger's Python bindings (`v3.aoflag_python`) and fpack still use it.
+
 ## Unreleased: GPU AOFlagger (`feature/gsi-aoflag-gpu`, on `gsi-v5.1` d9097cf; TTCalX v0.5.1)
 
 `v3.aoflag: hour` (AOFlagger after peeling on the band-hour) on the GPU. Off by default (`v3.aoflag_engine: cpu`

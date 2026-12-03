@@ -63,6 +63,7 @@ movie:
 env:
   conda_env: /opt/gsi/envs/runtime
   dev_env: /opt/gsi/envs/development
+  # badants_python: /opt/gsi/envs/deployment/bin/python   # MNC anthealth lookup; default <dev_env>/bin/python
   julia_bin: /opt/julia/bin
   ttcalx: /opt/TTCalX
   shared_depot: /opt/julia-depot

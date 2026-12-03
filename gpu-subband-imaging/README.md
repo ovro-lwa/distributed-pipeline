@@ -68,6 +68,7 @@ Defaults keep the original v1 behaviour; the v2 production values are listed at 
 | `stream_hour_images`, `wideband_per_hour` | false | start each band-hour's hour job as soon as its snapshots are done; wideband summary per LST hour |
 | `chanbin` | 4 | `1`: inputs already averaged (night-time `*_averaged.ms`), no averaging; needs `do_aoflag: false` |
 | `cal.badants` | live anthealth | fixed bad-antenna list: CSV, `{band: CSV}` or `{"<LST>h/<band>": CSV}` (re-runs) |
+| `env.badants_python` | `<env.dev_env>/bin/python` | the Python (with `mnc`, `lwa_antpos`) for the live anthealth lookup; it runs with HOME in `$GSI_BADANTS_HOME` (default `<tmp>/gsi-badants-<user>`). A failed or empty lookup is a WARNING in the worker log, the batch goes on without bad antennas; provenance `v3.bad_antennas` says where the list came from |
 | `peel.save_solutions` | off | `sky`, `sky,rfi`: save the final gains; one NPZ per band-hour and pass in `<band dir>/peeling_solutions/` |
 | `hour_imaging.qa_exclude` | true | `false`: keep the V-QA-rejected snapshots in the hour products (QA files still written) |
 | `description` | – | free text for `provenance.json` |
