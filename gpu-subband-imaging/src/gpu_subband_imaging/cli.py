@@ -58,7 +58,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         force=True)
     ap = argparse.ArgumentParser(prog="gsi")
     ap.add_argument("cmd", choices=["run", "resume", "status", "dry-run", "stitch",
-                                    "hour-image", "cleanup-nodes"])
+                                    "hour-image", "cleanup-nodes", "camera"])
     ap.add_argument("--config", required=True, help="config dir or a yaml in it")
     ap.add_argument("--list-node", default=None,
                     help="node used to list lustre (default: first slot's node)")
@@ -67,6 +67,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="comma list of bands for `hour-image` (default: config bands)")
     ap.add_argument("--hours", default=None,
                     help="comma list of hours for `hour-image` (default: config hours)")
+    cam = ap.add_argument_group("camera (mode: camera; runs one band on this node, docs/v6_camera.md)")
+    cam.add_argument("--gpu", type=int, default=0, help="camera: GPU of the stream (default 0)")
+    cam.add_argument("--products-gpu", type=int, default=None,
+                     help="camera: GPU of the products engine (default: camera.products_gpu)")
+    cam.add_argument("--source", choices=["replay", "stream"], default=None,
+                     help="camera: input source (default: camera.source)")
+    cam.add_argument("--manifest", default=None, help="camera replay: file with one input per line")
+    cam.add_argument("--cadence", default=None, help="camera replay: realtime | asap | speed factor")
+    cam.add_argument("--summary", default=None, help="camera: write the run summary JSON here")
     a = ap.parse_args(argv)
 
     cdir = _config_dir(a.config)
@@ -78,6 +87,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(cfg.pipeline.date, led.summary())
         led.close()
         return 0
+
+    if a.cmd == "camera":
+        return _camera(a, cdir)
+    cfg_mode = Config.load(cdir).pipeline.mode
+    if cfg_mode != "hour" and a.cmd in ("run", "resume", "dry-run", "hour-image"):
+        ap.error(f"pipeline.yaml mode is {cfg_mode!r}: `gsi {a.cmd}` runs hour mode; camera mode runs per band with "
+                 "`gsi camera --band B`")
 
     if a.cmd == "dry-run":
         orch = _orch(cdir, a.list_node)
@@ -110,6 +126,28 @@ def main(argv: Optional[List[str]] = None) -> int:
         dispatch.run_worker(slot.node, slot.gpu, orch.worker_sh, orch.config_dir,
                            a.band, -1, "STITCH", env=orch.worker_env)
     return 0
+
+
+def _camera(a, cdir: str) -> int:
+    """`gsi camera`: one band's camera worker on this node through workers/run_camera.sh (the worker
+    environment, log beside the products).  This process becomes the launcher, which becomes the worker (exec):
+    a SIGTERM to `gsi camera` is the worker's graceful stop, Ctrl-C reaches it once."""
+    if a.band is None:
+        raise SystemExit("gsi camera needs --band")
+    cfg = Config.load(cdir)
+    if cfg.pipeline.mode != "camera":
+        raise SystemExit(f"{cdir}/pipeline.yaml: mode is {cfg.pipeline.mode!r}; `gsi camera` needs mode: camera")
+    sh = Path(_worker_sh(cdir)).with_name("run_camera.sh")
+    cmd = [str(sh), str(a.gpu), cdir, str(a.band)]
+    for flag, v in (("--products-gpu", a.products_gpu), ("--source", a.source), ("--manifest", a.manifest),
+                    ("--cadence", a.cadence), ("--summary", a.summary)):
+        if v is not None:
+            cmd += [flag, str(v)]
+    log.info("camera: %s", " ".join(cmd))
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execv(cmd[0], cmd)
+    return 0                                      # not reached (os.execv replaces this process)
 
 
 if __name__ == "__main__":
