@@ -241,3 +241,53 @@ def test_aoflag_gpu_template_uses_the_deployment_python():
     assert d["env"]["badants_python"] == DEPLOYMENT_PYTHON
     assert d["env"]["dev_env"] == "/opt/devel/pipeline/envs/development"     # AOFlagger's bindings: unchanged
     assert d["v3"].get("aoflag_python", "") in ("", None) or "deployment" not in d["v3"]["aoflag_python"]
+
+
+def test_v6_camera_template_uses_the_deployment_python():
+    d = yaml.safe_load((ROOT / "deploy" / "config-lst-v6-camera-template" / "pipeline.yaml").read_text())
+    assert d["env"]["badants_python"] == DEPLOYMENT_PYTHON
+    assert d["env"]["dev_env"] == "/opt/devel/pipeline/envs/development"
+
+
+# -- camera mode: one list per LST hour ----------------------------------------------------------------------------
+def _camera_run(badants=None, badants_python=""):
+    import threading
+    from gpu_subband_imaging.camera import worker as cw
+    run = cw.CameraRun.__new__(cw.CameraRun)
+    run.band = 55
+    run.pl = SimpleNamespace(env=SimpleNamespace(dev_env="/envs/dev", badants_python=badants_python),
+                             cal=CalTables("bp", "xy", "s", "ao", badants=badants), do_badants=True)
+    run._badants, run._badants_info, run._ba_lock = {}, {}, threading.Lock()
+    return run
+
+
+def test_camera_lookup_uses_badants_python_once_per_hour(monkeypatch):
+    seen = []
+
+    def fake_lookup(mjd, python, **kw):
+        seen.append((python, kw["label"]))
+        return flag.BadantsLookup(mjd, python, "13,15", 61376.33)
+
+    monkeypatch.setattr(flag, "lookup_badants", fake_lookup)
+    run = _camera_run(badants_python="/envs/deployment/bin/python")
+    assert run._badants_for("05h", "20261203_061000_55MHz") == "13,15"
+    assert run._badants_for("05h", "20261203_061010_55MHz") == "13,15"           # cached for the hour
+    assert seen == [("/envs/deployment/bin/python", "camera 55MHz 05h")]
+    assert run._badants_info["05h"]["n"] == 2 and run._badants_info["05h"]["record_mjd"] == 61376.33
+    run._forget_badants("05h")
+    assert "05h" not in run._badants and "05h" not in run._badants_info
+
+
+def test_camera_lookup_failure_is_recorded(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", _Run(rc=1, stderr="etcd connection failed"))
+    run = _camera_run()
+    assert run._badants_for("05h", "20261203_061000_55MHz") == ""
+    info = run._badants_info["05h"]
+    assert info["ok"] is False and info["python"] == "/envs/dev/bin/python" and "etcd" in info["error"]
+
+
+def test_camera_configured_list_is_not_looked_up(monkeypatch):
+    monkeypatch.setattr(flag, "lookup_badants", lambda *a, **k: pytest.fail("looked up"))
+    run = _camera_run(badants="3,7")
+    assert run._badants_for("05h", "20261203_061000_55MHz") == "3,7"
+    assert run._badants_info["05h"] == {"source": "config cal.badants", "n": 2}

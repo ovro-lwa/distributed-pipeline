@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from .. import lst
-from ..config import Config, cadence_speed, v3_params
+from ..config import Config, cadence_speed, resolve_badants_python, v3_params
 from . import products as cproducts
 from .metrics import Metrics, high_water, write_json
 from .qa import Sequencer, TrailingQA, TrailingScale, frame_rms, hour_reject, write_camera_qa
@@ -231,6 +231,7 @@ class CameraRun:
         self._pq = ProductsQueue()
         self._fill_ex = ThreadPoolExecutor(max_workers=2, thread_name_prefix="camera-fill")
         self._badants: Dict[str, str] = {}
+        self._badants_info: Dict[str, dict] = {}         # where each hour's list came from (provenance.json)
         self._ba_lock = threading.Lock()               # one bad-antenna lookup per hour (feeder threads)
         self.products_restarts = 0                     # products-engine restarts (retried requests)
         self._n_pushed = 0
@@ -399,13 +400,18 @@ class CameraRun:
             fixed = self.pl.cal.badants_for(self.band, group)
             if fixed is not None:
                 val = fixed
+                info = {"source": "config cal.badants", "n": len([x for x in fixed.split(",") if x.strip()])}
             elif getattr(self.pl, "do_badants", True):
+                # a failed or empty lookup is logged as a warning by flag.lookup_badants; the hour goes on
                 from ..stages import flag
                 from ..worker import _mjd
-                val = flag.badants(_mjd(stamp), f"{self.pl.env.dev_env}/bin/python")
+                python = resolve_badants_python(self.pl.env.dev_env, getattr(self.pl.env, "badants_python", ""))
+                res = flag.lookup_badants(_mjd(stamp), python, label=f"camera {self.band}MHz {group}")
+                val, info = res.csv, res.as_dict()
             else:
-                val = ""
+                val, info = "", {"source": "off (do_badants false)", "n": 0}
             self._badants[group] = val
+            self._badants_info[group] = info
             log.info("bad antennas %sMHz %s (%s): %s", self.band, group, "config" if fixed is not None else "anthealth",
                      val)
         return self._badants[group]
@@ -1202,6 +1208,9 @@ class CameraRun:
             rec["status"] = "incomplete" if hour.incomplete else ("ok" if not h.errors else "errors")
             v3b = dict(mode="camera", snapshot_io=self.v3.snapshot_io, peel_io=self.v3.peel_io,
                        prep_inmem=self.v3.prep_inmem, store_path=str(h.store), camera=vars(self.cam))
+            with self._ba_lock:
+                if hour.group in self._badants_info:
+                    v3b["bad_antennas"] = self._badants_info[hour.group]
             if self._step(h, "provenance", hour_lst.write_provenance, self.cfg, self.band, hour.group, self.gpu, rec,
                           v3b) is None:
                 rec["status"] = "errors"
@@ -1253,6 +1262,7 @@ class CameraRun:
     def _forget_badants(self, group: str) -> None:
         with self._ba_lock:
             self._badants.pop(group, None)               # the same LST hour a sidereal day later looks up again
+            self._badants_info.pop(group, None)
 
     # ------------------------------------------------------------------ two-stage
     def _two_stage_start(self, end: Dict[str, object]) -> bool:

@@ -404,6 +404,12 @@ Camera mode needs the v3 in-memory path: `layout: lst`, `snapshot_phase_centre: 
 load, `ConfigError`). The TTCalX imager venv needs `ttcalx_imager` >= 0.6.0 (`camera_flag`,
 `aoflag_gpu.flag_window_amp`). Template: `deploy/config-lst-v6-camera-template/` (disabled by default).
 
+Bad antennas: `cal.badants` for the band and hour if set, else one MNC anthealth lookup per LST hour (at its
+first snapshot) with `env.badants_python` (default `<env.dev_env>/bin/python`; the template sets the deployment
+python, as the v5.2 templates). A failed or empty lookup is logged as a warning and the hour runs with no bad
+antennas; the list's source and the lookup's details are in provenance `v3.bad_antennas`. `do_badants: false`
+turns the lookup off.
+
 ## 10. Running
 
 ```bash

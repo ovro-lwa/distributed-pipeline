@@ -119,6 +119,10 @@ Earlier versions (v1-v4): the "Versions" table in [README.md](README.md).
     hour mode at the rerun floor (docs section 12);
   - `camera.two_stage` stays off by default (code and template); docs section 1 says how to turn it on, what it
     costs (~6-7 GPU-min per band-hour at 82 MHz, ~19 GB `/dev/shm`) and what it gives.
+- Bad antennas: the camera worker looks up each LST hour's list once through v5.2's `flag.lookup_badants` with
+  `env.badants_python` (default `<env.dev_env>/bin/python`; the template sets the deployment python), so a
+  failed or empty lookup is a warning and the hour goes on; where the list came from (`cal.badants` or the
+  lookup's details) is in provenance `v3.bad_antennas`.
 
 ## v5.2 (`release/gsi-v5.2`, 2026-12-03; on `gsi-v5.1` d9097cf; TTCalX v0.5.1)
 
