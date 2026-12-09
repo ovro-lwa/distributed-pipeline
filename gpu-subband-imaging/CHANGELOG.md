@@ -2,6 +2,15 @@
 
 Earlier versions (v1-v4): the "Versions" table in [README.md](README.md).
 
+## Unreleased: QA-rejected frames marked in the hour movies
+
+`movie.mark_qa_rejected` (default `true`): in the lst layout, the movie step draws a red border and a
+"QA-REJECTED (not in 10-min / 1-h)" label on the frames of the snapshots listed in
+`QA/pilot_qa_rejected.txt`, before stitching. These snapshots were already in the movies, unmarked; they stay
+out of the 10-min and 1-hour images as before. With `hour_imaging.qa_exclude: false` the label reads
+"QA-REJECTED (pilot V QA)". A marking error is logged and the movie is stitched from the unmarked frames.
+Only the movie frames change; no other product changes.
+
 ## v5.2 (`release/gsi-v5.2`, 2026-12-03; on `gsi-v5.1` d9097cf; TTCalX v0.5.1)
 
 v5.1 plus the GPU AOFlagger (opt-in, `deploy/config-lst-v5.1-aoflag-gpu-template`) and the bad-antenna lookup

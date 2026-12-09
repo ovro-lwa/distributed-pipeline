@@ -138,6 +138,42 @@ def _ffmpeg_bin() -> str:
     return imageio_ffmpeg.get_ffmpeg_exe()
 
 
+def mark_frame(png: Path, label: str, border_px: int = 6) -> None:
+    """Draw a red border and a red label box (bottom left) on a rendered frame, in place."""
+    from matplotlib import font_manager
+    from PIL import Image, ImageDraw, ImageFont
+
+    im = Image.open(png).convert("RGB")
+    draw = ImageDraw.Draw(im)
+    w, h = im.size
+    for i in range(border_px):
+        draw.rectangle([i, i, w - 1 - i, h - 1 - i], outline=(255, 0, 0))
+    size = max(10, min(16, w // 40))
+    try:
+        font = ImageFont.truetype(
+            font_manager.findfont(font_manager.FontProperties(family="DejaVu Sans", weight="bold")), size)
+    except OSError:
+        font = ImageFont.load_default()
+    x0, y0, x1, y1 = draw.textbbox((0, 0), label, font=font)
+    pad = 4
+    box = (border_px + 2, h - border_px - 2 - (y1 - y0) - 2 * pad,
+           border_px + 2 + (x1 - x0) + 2 * pad, h - border_px - 2)
+    draw.rectangle(box, fill=(160, 0, 0))
+    draw.text((box[0] + pad - x0, box[1] + pad - y0), label, fill=(255, 255, 255), font=font)
+    im.save(png)
+
+
+def mark_rejected(frame_dir: Path, rejected: set, label: str) -> int:
+    """Mark the frames whose YYYYMMDD_HHMMSS timestamp is in `rejected`; returns the count."""
+    n = 0
+    for png in sorted(frame_dir.glob("*.png")):
+        m = _STAMP_RE.search(png.name)
+        if m and f"{m.group('date')}_{m.group('time')}" in rejected:
+            mark_frame(png, label)
+            n += 1
+    return n
+
+
 def stitch(frame_dir: Path, out_mp4: Path, fps: int, crf: int,
            ffmpeg_bin: Optional[str] = None) -> Optional[Path]:
     frames = sorted(frame_dir.glob("*.png"))

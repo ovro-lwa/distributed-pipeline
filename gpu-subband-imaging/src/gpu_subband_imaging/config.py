@@ -394,6 +394,8 @@ class MovieParams:
     horizon_mask: bool = True
     horizon_radius_fraction: float = 0.49
     keep_frames: bool = True          # if False, delete PNG frames after stitch
+    # red border and label on the frames of the snapshots the pilot V QA rejected (lst layout)
+    mark_qa_rejected: bool = True
 
 
 @dataclass(frozen=True)

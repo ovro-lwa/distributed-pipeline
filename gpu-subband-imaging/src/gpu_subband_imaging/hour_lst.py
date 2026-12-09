@@ -189,15 +189,42 @@ def qa_step(qa_dir: Path, band: int, rows: List[Dict]) -> Tuple[set, Dict]:
     return write_qa(qa_dir, band, rows)
 
 
+def qa_rejected_timestamps(qa_dir: Path) -> set:
+    """YYYYMMDD_HHMMSS of the snapshots listed in QA/pilot_qa_rejected.txt (empty if absent)."""
+    path = qa_dir / "pilot_qa_rejected.txt"
+    out = set()
+    if not path.exists():
+        return out
+    for line in path.read_text().splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        try:
+            out.add(lst.timestamp(line.split()[-1]))
+        except ValueError:
+            log.warning("%s: no timestamp in line %r", path, line)
+    return out
+
+
 def movie_step(cfg: Config, band: int, group: str, bdir: Path,
                rec: Optional[Dict] = None) -> Tuple[Optional[str], float]:
     """Step 4: Movies/<band>MHz_I_Clean.mp4 from the frames; (movie path or None, seconds).
-    rec: also set rec["movie"], only when the stitch did not raise (as 13405ce)."""
+    rec: also set rec["movie"], only when the stitch did not raise (as 13405ce).
+    movie.mark_qa_rejected: the frames of the pilot-V-QA-rejected snapshots (QA/pilot_qa_rejected.txt,
+    written by qa_step before this step) get a red border and label; a marking error is logged and the
+    movie is stitched from the frames as they are."""
     from .stages import movie
     pl = cfg.pipeline
     t0 = time.perf_counter()
     frames = bdir / "Movies" / "frames"
     out = None
+    if getattr(pl.movie, "mark_qa_rejected", False) and frames.is_dir():
+        try:
+            label = ("QA-REJECTED (not in 10-min / 1-h)" if getattr(pl.hour_imaging, "qa_exclude", True)
+                     else "QA-REJECTED (pilot V QA)")
+            n = movie.mark_rejected(frames, qa_rejected_timestamps(bdir / "QA"), label)
+            log.info("movie %sMHz %s: %d QA-rejected frames marked", band, group, n)
+        except Exception as e:
+            log.warning("movie %sMHz %s: QA-rejected frames not marked: %s", band, group, e)
     try:
         m = movie.stitch(frames, bdir / "Movies" / f"{band}MHz_I_Clean.mp4", pl.movie.fps, pl.movie.crf)
         out = str(m) if m else None

@@ -95,3 +95,76 @@ def test_stitch_crops_odd_dimensions_and_replaces_atomically(tmp_path, monkeypat
     assert "crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p" in cmd
     assert out.read_text() == "movie"
     assert not (tmp_path / ".movie.mp4.tmp.mp4").exists()
+
+
+def _png(path, value):
+    from PIL import Image
+    Image.new("RGB", (200, 150), (value, value, value)).save(path)
+
+
+def test_mark_rejected_marks_only_listed_frames(tmp_path):
+    from PIL import Image
+    _png(tmp_path / "20261209_030401_41MHz.png", 0)
+    _png(tmp_path / "20261209_030411_41MHz.png", 0)
+    n = movie.mark_rejected(tmp_path, {"20261209_030401"}, "QA-REJECTED (not in 10-min / 1-h)")
+    assert n == 1
+    marked = Image.open(tmp_path / "20261209_030401_41MHz.png").convert("RGB")
+    plain = Image.open(tmp_path / "20261209_030411_41MHz.png").convert("RGB")
+    assert marked.size == plain.size == (200, 150)
+    assert marked.getpixel((0, 0)) == (255, 0, 0)          # border
+    assert marked.getpixel((100, 75)) == (0, 0, 0)         # image centre untouched
+    assert plain.getpixel((0, 0)) == (0, 0, 0)
+
+
+def test_qa_rejected_timestamps_reads_the_qa_file(tmp_path):
+    from gpu_subband_imaging import hour_lst
+    (tmp_path / "pilot_qa_rejected.txt").write_text(
+        "# pilot V snapshot QA rejections (analyze_snapshot_quality): 2/358; ...\n"
+        "139 140 2026-12-09T03:04:01Z 0.73 41MHz-Pilot-Snapshot-20261209_030401-image.fits\n"
+        "145 146 2026-12-09T03:05:01Z 0.69 41MHz-Pilot-Snapshot-20261209_030501-image.fits\n")
+    assert hour_lst.qa_rejected_timestamps(tmp_path) == {"20261209_030401", "20261209_030501"}
+    assert hour_lst.qa_rejected_timestamps(tmp_path / "missing") == set()
+
+
+def test_movie_step_marks_rejected_frames_before_stitch(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from PIL import Image
+    from gpu_subband_imaging import hour_lst
+    frames = tmp_path / "Movies" / "frames"
+    frames.mkdir(parents=True)
+    (tmp_path / "QA").mkdir()
+    (tmp_path / "QA" / "pilot_qa_rejected.txt").write_text(
+        "# header\n0 1 2026-12-09T03:04:01Z 0.7 41MHz-Pilot-Snapshot-20261209_030401-image.fits\n")
+    _png(frames / "20261209_030401_41MHz.png", 0)
+    _png(frames / "20261209_030411_41MHz.png", 0)
+    seen = {}
+
+    def fake_stitch(frame_dir, out_mp4, fps, crf):
+        seen["corner"] = Image.open(frame_dir / "20261209_030401_41MHz.png").convert("RGB").getpixel((0, 0))
+        out_mp4.write_bytes(b"")
+        return out_mp4
+
+    monkeypatch.setattr(movie, "stitch", fake_stitch)
+    cfg = SimpleNamespace(pipeline=SimpleNamespace(
+        movie=SimpleNamespace(fps=20, crf=28, keep_frames=True, mark_qa_rejected=True),
+        hour_imaging=SimpleNamespace(qa_exclude=True)))
+    out, _ = hour_lst.movie_step(cfg, 41, "00h", tmp_path)
+    assert out and seen["corner"] == (255, 0, 0)
+
+
+def test_movie_step_without_marking_leaves_frames(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from PIL import Image
+    from gpu_subband_imaging import hour_lst
+    frames = tmp_path / "Movies" / "frames"
+    frames.mkdir(parents=True)
+    (tmp_path / "QA").mkdir()
+    (tmp_path / "QA" / "pilot_qa_rejected.txt").write_text(
+        "0 1 2026-12-09T03:04:01Z 0.7 41MHz-Pilot-Snapshot-20261209_030401-image.fits\n")
+    _png(frames / "20261209_030401_41MHz.png", 0)
+    monkeypatch.setattr(movie, "stitch", lambda d, o, fps, crf: None)
+    cfg = SimpleNamespace(pipeline=SimpleNamespace(
+        movie=SimpleNamespace(fps=20, crf=28, keep_frames=True, mark_qa_rejected=False),
+        hour_imaging=SimpleNamespace(qa_exclude=True)))
+    hour_lst.movie_step(cfg, 41, "00h", tmp_path)
+    assert Image.open(frames / "20261209_030401_41MHz.png").convert("RGB").getpixel((0, 0)) == (0, 0, 0)
