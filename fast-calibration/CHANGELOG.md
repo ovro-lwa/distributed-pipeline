@@ -15,6 +15,8 @@ All notable changes to fast-calibration.  Dates are UTC.
 - The set replaces the contents of `dest_dir` (one set only): it is written and checked against the
   source in `<dest_dir>.tmp-<pid>` and then renamed into place; if writing or checking fails the previous
   set stays.  2026-12-10 23h result on Lustre: 15 tables, 19 MB, 50-75 s.
+- A table with fewer SPWs than `--min-bands` (default 15, all subbands) is refused (`TooFewBands`, CLI
+  exit status 3) and the current set stays, so a run without some subbands never replaces a full set.
 - The daily driver publishes after a successful role (a change of the deployed driver, which is not in
   this tree).
 

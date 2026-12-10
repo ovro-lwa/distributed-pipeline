@@ -9,12 +9,14 @@ subtables, keywords and table info as in the source.  All other values are the s
 
 ``publish`` replaces the contents of a directory with one such set (the directory holds nothing
 else): the set is written and checked in a sibling directory, which then takes the directory's
-place.  If writing or checking fails the previous set stays.
+place.  If writing or checking fails the previous set stays; a table with fewer than ``min_bands``
+SPWs (default 15) is refused and the previous set stays as well.
 
 The band name is the first channel frequency rounded to MHz (17.99 -> 18, ..., 68.52 -> 69, as the
 archive's subband directories), the stamp the result directory name (``<stamp>/tables/<table>``).
 
     python -m ovro_fastcal.beamformer <result>/tables/<name>.B.flagged <dest_dir> [--stamp STAMP]
+        [--min-bands N]    (exit status 3: refused, too few SPWs)
 """
 from __future__ import annotations
 
@@ -34,6 +36,12 @@ log = logging.getLogger("ovro_fastcal.beamformer")
 SUFFIX = ".bcal"
 SUBTABLES = ("OBSERVATION", "ANTENNA", "FIELD", "SPECTRAL_WINDOW", "HISTORY")
 STAMP_RE = re.compile(r"^\d{8}_\d{6}$")
+MIN_BANDS = 15                 # a run with all subbands (18-82 MHz); fewer would replace a full set by a partial one
+EXIT_TOO_FEW_BANDS = 3         # CLI exit status when publish refuses a table with too few SPWs
+
+
+class TooFewBands(ValueError):
+    """The bandpass table has fewer SPWs than required; the current set is kept."""
 
 
 def default_stamp(btable: str) -> str:
@@ -177,14 +185,19 @@ def _remove_stale(dest: str) -> None:
         shutil.rmtree(os.path.join(parent, entry), ignore_errors=True)
 
 
-def publish(btable: str, dest_dir: str, stamp: Optional[str] = None) -> List[str]:
+def publish(btable: str, dest_dir: str, stamp: Optional[str] = None, min_bands: int = MIN_BANDS) -> List[str]:
     """Replace the contents of `dest_dir` with the split tables of `btable`; returns their paths.
 
-    The set is written and checked in <dest_dir>.tmp-<pid>, then the current <dest_dir> (if any) is
-    renamed to <dest_dir>.old-<pid>, the new set renamed to <dest_dir> and the old set deleted.  On a
-    failure before the switch <dest_dir> is left as it was.  Such directories of earlier publishes
-    that were killed are deleted first.
+    A table with fewer than `min_bands` SPWs (a run without some subbands) raises TooFewBands and
+    leaves <dest_dir> as it is.  The set is written and checked in <dest_dir>.tmp-<pid>, then the
+    current <dest_dir> (if any) is renamed to <dest_dir>.old-<pid>, the new set renamed to <dest_dir>
+    and the old set deleted.  On a failure before the switch <dest_dir> is left as it was.  Such
+    directories of earlier publishes that were killed are deleted first.
     """
+    chan_freq, _ = _read_spw(os.path.abspath(btable))
+    if chan_freq.shape[0] < min_bands:
+        raise TooFewBands(f"{btable} has {chan_freq.shape[0]} SPWs ({', '.join(map(str, band_names(chan_freq)))} "
+                          f"MHz), fewer than {min_bands}; {dest_dir} not replaced")
     stamp = stamp or default_stamp(btable)
     dest = os.path.abspath(dest_dir.rstrip("/"))
     tmp, old = f"{dest}.tmp-{os.getpid()}", f"{dest}.old-{os.getpid()}"
@@ -219,9 +232,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("btable", help="bandpass table (.B.flagged) of a result, <stamp>/tables/<name>")
     parser.add_argument("dest_dir", help="directory to hold the set (its contents are replaced)")
     parser.add_argument("--stamp", help="file name prefix (default: the result directory name)")
+    parser.add_argument("--min-bands", type=int, default=MIN_BANDS,
+                        help=f"refuse a table with fewer SPWs, keeping the current set (exit {EXIT_TOO_FEW_BANDS})")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    for path in publish(args.btable, args.dest_dir, args.stamp):
+    try:
+        paths = publish(args.btable, args.dest_dir, args.stamp, args.min_bands)
+    except TooFewBands as exc:
+        log.error("Refused: %s", exc)
+        return EXIT_TOO_FEW_BANDS
+    for path in paths:
         print(path)
     return 0
 

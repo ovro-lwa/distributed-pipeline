@@ -131,10 +131,10 @@ def test_split_refuses_a_missing_antenna_row(btable, tmp_path):
 def test_publish_creates_the_directory_and_replaces_the_set(btable, tmp_path):
     path, _ = btable
     dest = str(tmp_path / "caltables" / "latest_night")
-    first = beamformer.publish(path, dest, stamp="20261209_021500")
+    first = beamformer.publish(path, dest, stamp="20261209_021500", min_bands=NSPW)
     assert sorted(os.listdir(dest)) == _names("20261209_021500")
     assert first[0] == os.path.join(dest, "20261209_021500_18MHz.bcal")
-    paths = beamformer.publish(path, dest + "/")
+    paths = beamformer.publish(path, dest + "/", min_bands=NSPW)
     assert sorted(os.listdir(dest)) == _names()
     assert os.listdir(str(tmp_path / "caltables")) == ["latest_night"]
     with casacore_tables.table(paths[0], ack=False) as t:
@@ -145,11 +145,11 @@ def test_publish_creates_the_directory_and_replaces_the_set(btable, tmp_path):
 def test_publish_failure_keeps_the_previous_set(btable, tmp_path):
     path, _ = btable
     dest = str(tmp_path / "latest_night")
-    beamformer.publish(path, dest, stamp="20261209_021500")
+    beamformer.publish(path, dest, stamp="20261209_021500", min_bands=NSPW)
     with casacore_tables.table(path, readonly=False, ack=False) as t:
         t.removerows([0])
     with pytest.raises(ValueError):
-        beamformer.publish(path, dest)
+        beamformer.publish(path, dest, min_bands=NSPW)
     assert sorted(os.listdir(dest)) == _names("20261209_021500")
     assert not [n for n in os.listdir(str(tmp_path)) if n.startswith("latest_night.")]
 
@@ -157,7 +157,7 @@ def test_publish_failure_keeps_the_previous_set(btable, tmp_path):
 def test_publish_restores_the_previous_set_when_the_switch_fails(btable, tmp_path, monkeypatch):
     path, _ = btable
     dest = str(tmp_path / "latest_night")
-    beamformer.publish(path, dest, stamp="20261209_021500")
+    beamformer.publish(path, dest, stamp="20261209_021500", min_bands=NSPW)
     rename = os.rename
 
     def failing_rename(src, dst):
@@ -167,7 +167,7 @@ def test_publish_restores_the_previous_set_when_the_switch_fails(btable, tmp_pat
 
     monkeypatch.setattr(beamformer.os, "rename", failing_rename)
     with pytest.raises(OSError):
-        beamformer.publish(path, dest)
+        beamformer.publish(path, dest, min_bands=NSPW)
     monkeypatch.undo()
     assert sorted(os.listdir(dest)) == _names("20261209_021500")
     assert not [n for n in os.listdir(str(tmp_path)) if n.startswith("latest_night.")]
@@ -180,15 +180,27 @@ def test_publish_removes_what_a_killed_publish_left(btable, tmp_path):
     alive = dest + f".tmp-{os.getppid()}"                             # a running process's
     for d in stale + [alive]:
         os.makedirs(d)
-    beamformer.publish(path, dest)
+    beamformer.publish(path, dest, min_bands=NSPW)
     assert sorted(os.listdir(dest)) == _names()
     assert [n for n in os.listdir(str(tmp_path)) if n.startswith("latest_night.")] == [os.path.basename(alive)]
+
+
+def test_publish_refuses_a_partial_set(btable, tmp_path, capsys):
+    path, _ = btable
+    dest = str(tmp_path / "latest_night")
+    beamformer.publish(path, dest, stamp="20261209_021500", min_bands=NSPW)
+    with pytest.raises(beamformer.TooFewBands, match="3 SPWs .*fewer than 15"):
+        beamformer.publish(path, dest)                                   # default: all 15 subbands
+    assert beamformer.main([path, dest]) == beamformer.EXIT_TOO_FEW_BANDS
+    assert capsys.readouterr().out == ""
+    assert sorted(os.listdir(dest)) == _names("20261209_021500")
+    assert not [n for n in os.listdir(str(tmp_path)) if n.startswith("latest_night.")]
 
 
 def test_cli(btable, tmp_path, capsys):
     path, _ = btable
     dest = str(tmp_path / "latest_night")
-    assert beamformer.main([path, dest]) == 0
+    assert beamformer.main([path, dest, "--min-bands", str(NSPW)]) == 0
     assert sorted(os.listdir(dest)) == _names()
     assert capsys.readouterr().out.split() == [os.path.join(dest, n) for n in
                                                [beamformer.bcal_name(STAMP, b) for b in (18, 23, 27)]]
