@@ -61,6 +61,12 @@ Main options:
 | `--from-stage solve --resume-scratch <dir>` | rerun from the solve using a `--keep-scratch` run |
 | `--no_move_results`, `--keep-scratch`, `--write-calibrated-ms` | as named |
 
+Beamformer tables: `python -m ovro_fastcal.beamformer <result>/tables/<name>.B.flagged <dest_dir>` writes
+one CASA bandpass table per subband, `<stamp>_<band>MHz.bcal` (352 antennas x 192 channels x 2
+polarisations, the run's values unchanged), and replaces the set in `<dest_dir>` with it. The `.B.flagged`
+holds the full per-channel gains (the bandpass is solved on uncorrected data; the `.K` table is a
+diagnostic and is not applied anywhere), so the beamformer needs no other table.
+
 Production's MNC lookup has failed since 2026-11-28: the `development` env's `dsautils` config still
 names the old etcd host, so production flags only the ADDITIONAL list. The default lookup here uses
 the `deployment` env, which works, so its products differ from production's on those nights.

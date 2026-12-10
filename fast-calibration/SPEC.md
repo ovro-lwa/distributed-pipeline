@@ -185,6 +185,20 @@ kernels (single-precision residuals, double-precision sums); `solvedata.average_
 
 `gaincal(gaintype='K', scan='1', solint='inf', refant, uvrange, spw >= 41 MHz, minsnr=3)` on DATA
 (with the applycal flags), then `qa.analyze_and_plot_delays` against the reference delay table.
+The `.K` table is not applied to anything: the bandpass (step 3, `gaintable=[]`) is solved on DATA
+before it, so the `.B.flagged` alone carries the per-channel gains.
+
+## Beamformer tables (not part of production's calibration_master.py)
+
+`ovro_fastcal.beamformer` splits `.B.flagged` into one table per SPW, `<stamp>_<band>MHz.bcal`, in the
+format the beamformer reads (the solar pipeline's `caltables_beam_latest` tables): the SPW's 352 rows in
+ANTENNA1 order with SPECTRAL_WINDOW_ID 0, columns, keywords (subtable keywords naming the new table's
+subtables) and table info of the source, SPECTRAL_WINDOW reduced to the SPW's row, OBSERVATION,
+ANTENNA, FIELD and HISTORY copied.  Band = first channel frequency rounded to MHz.  Differences from
+the solar tables of 2026-12-02 (CASA era): FIELD and OBSERVATION have 1 row instead of 6 (see "Not
+reproduced exactly"), the scalar columns' storage option is 0 instead of 5 (as in every fast `.B`),
+and there is no 13 MHz table (13 MHz is not calibrated).  The beamformer reads only CPARAM, FLAG
+and CHAN_FREQ.
 
 ## Step 5/6: imaging and QA
 

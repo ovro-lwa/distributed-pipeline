@@ -2,6 +2,22 @@
 
 All notable changes to fast-calibration.  Dates are UTC.
 
+## Unreleased (`feature/fastcal-bcal-export`)
+
+### Beamformer tables (`ovro_fastcal.beamformer`)
+
+- `python -m ovro_fastcal.beamformer <result>/tables/<name>.B.flagged <dest_dir> [--stamp STAMP]` splits a
+  run's bandpass table into one CASA table per subband, `<stamp>_<band>MHz.bcal` (stamp: the result
+  directory name; band: first channel frequency rounded to MHz, 18 ... 82), the format the beamformer
+  reads: 352 rows sorted by ANTENNA1, SPECTRAL_WINDOW_ID 0, CPARAM/FLAG (352, 192, 2), a one-row
+  SPECTRAL_WINDOW, the other subtables, keywords and table info of the source.  All values are the
+  source's.
+- The set replaces the contents of `dest_dir` (one set only): it is written and checked against the
+  source in `<dest_dir>.tmp-<pid>` and then renamed into place; if writing or checking fails the previous
+  set stays.  2026-12-10 23h result on Lustre: 15 tables, 19 MB, 50-75 s.
+- The daily driver publishes after a successful role (a change of the deployed driver, which is not in
+  this tree).
+
 ## Unreleased (`feature/fastcal-v1.1`, on main 2f64cc2)
 
 Three speed-ups of the same products: AOFlagger on the GPU, a preparation without the concatenated subband
